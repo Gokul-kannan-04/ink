@@ -1,29 +1,4 @@
-//! The model rule (the kernel's crates/ink-cli/tests/cli/models.rs, over
-//! examples and benchmarks): every model passes when `ink check` gives no warning it does not declare and every
-//! claim written in it holds, at the resolution ink picks (one that needs
-//! another says `(res r)`). A file declares, in comment lines:
-//!
-//!   ; expect-status: NAME STATUS    a claim meant to fail, or one with no
-//!                                   guaranteed accuracy: holds, fails or
-//!                                   unknown, `estimate` after holds or fails
-//!                                   whose accuracy is null; matched exactly
-//!   ; expect-warning: TEXT          a warning starting with TEXT, given
-//!   ; expect-error: TEXT            `ink check` refuses it with an error
-//!                                   starting with TEXT (a benchmark of a
-//!                                   form not yet supported, refused by name)
-//!   ; optional-input: PATH          a file it reads, relative to it, kept
-//!                                   out of the repository: absent, the
-//!                                   model is skipped
-//!
-//! A model using a package this build lacks is skipped. The quick
-//! benchmarks are checked here too; the slow ones (fine studies:
-//! minutes) are validation, not tests: benchmarks/run.sh
-//! checks them (INK_MODELS names the files to check instead). `SLOW` (over
-//! ~20 s each cold) are checked by this rule in the slow set
-//! (`./cpu-test.sh --slow`).
-
 use crate::common::*;
-// What it checks, the area's own (main.rs).
 use crate::{ALONE, QUICK_AT_LEAST, SHAPED_BY_A_STUDY, SLOW};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -66,7 +41,6 @@ fn message(d: &Value) -> String {
     }
 }
 
-/// What is wrong with one model, its claims too where `claims`; None when it is skipped.
 fn problems(path: &Path, claims: bool) -> Option<Vec<String>> {
     let dec = declarations(path);
     let file = path.to_str().unwrap();
@@ -85,7 +59,6 @@ fn problems(path: &Path, claims: bool) -> Option<Vec<String>> {
     if let Some(e) = &dec.error {
         return Some(vec![format!("expected error not given: {e}")]);
     }
-    // A warning naming a file in this area names it from the area's root, as its declaration does.
     let root = format!("{ROOT}/");
     let warnings: Vec<&str> = check["warnings"].as_array().map_or(vec![], |w| w.iter().filter_map(Value::as_str).map(|w| w.strip_prefix(root.as_str()).unwrap_or(w)).collect());
     let mut out: Vec<String> = warnings.iter().filter(|w| !dec.warnings.iter().any(|e| w.starts_with(e.as_str()))).map(|w| format!("warning: {w}")).collect();
@@ -103,7 +76,6 @@ fn problems(path: &Path, claims: bool) -> Option<Vec<String>> {
             return Some(out);
         }
         let rows = a["requirements"].as_array().cloned().unwrap_or_default();
-        // Its counts are of its rows' verdicts.
         let mut counts = BTreeMap::<String, u64>::new();
         for r in &rows {
             *counts.entry(r["verdict"].as_str().unwrap_or("no answer").to_string()).or_default() += 1;
@@ -135,7 +107,6 @@ fn problems(path: &Path, claims: bool) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// The models checked: examples' quick ones, else (`slow`) SLOW.
 fn models(slow: bool) -> Vec<String> {
     if let Ok(list) = std::env::var("INK_MODELS") {
         return list.split_whitespace().map(|f| if Path::new(f).is_absolute() { f.to_string() } else { root(f) }).collect();
@@ -155,8 +126,6 @@ fn models(slow: bool) -> Vec<String> {
     out
 }
 
-/// How long each model took on the last run here: the slowest start first,
-/// so the run ends with short ones, not one long one alone.
 const SECONDS: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/model-seconds.json");
 
 #[test]
@@ -166,9 +135,6 @@ fn every_model_passes_the_model_rule() {
 
 #[test]
 fn every_slow_model_gives_only_the_warnings_it_declares() {
-    // Their claims take minutes, their check seconds (24 s cold for these 13,
-    // 2026-11-23): a new warning firing on one is found the day it lands,
-    // not in the slow set.
     let mut slow: Vec<String> = models(true).into_iter().filter(|f| !SHAPED_BY_A_STUDY.iter().any(|s| f.starts_with(&root(s)))).collect();
     slow.extend(ALONE.iter().map(|a| root(a)));
     check(slow, SLOW.len() + ALONE.len() - SHAPED_BY_A_STUDY.len(), 4, false);
@@ -177,18 +143,17 @@ fn every_slow_model_gives_only_the_warnings_it_declares() {
 #[test]
 #[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
 fn slow_models_pass_the_model_rule() {
-    // (Half as many at once as the quick ones: eight of these together
-    // took the slow set past the memory one job is given.)
-    check(models(true), SLOW.len(), 8, true);
+    // Cap concurrency to 2 at once: heaviest pair peaks ~11.5 GiB cold against 16 GiB job limit.
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    check(models(true), SLOW.len(), (cores / 2).max(8), true);
 }
 
 #[test]
-#[ignore = "needs 18 GB and 8 minutes: run alone, by name, with that memory"]
+#[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
 fn the_snap_fit_passes_the_model_rule_alone() {
     check(ALONE.iter().map(|a| root(a)).collect(), ALONE.len(), 4, true);
 }
 
-/// `share`: the cores to each model solved at once; `claims`: its claims too, not its warnings alone.
 pub(super) fn check(mut files: Vec<String>, at_least: usize, share: usize, claims: bool) {
     assert!(files.len() >= at_least || std::env::var_os("INK_MODELS").is_some(), "found only {} models", files.len());
     let before: BTreeMap<String, f64> = std::fs::read(SECONDS).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -219,7 +184,6 @@ pub(super) fn check(mut files: Vec<String>, at_least: usize, share: usize, claim
     for (f, t) in before {
         seconds.entry(f).or_insert(t);
     }
-    // (a check alone is no measure of what the model takes)
     if claims {
         _ = std::fs::write(SECONDS, serde_json::to_vec(&seconds).unwrap());
     }

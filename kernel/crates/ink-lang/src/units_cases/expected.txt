@@ -253,3 +253,14 @@
 (min 5N (floor (* 2N 3mm)))  =>  ERROR 'min' takes values of one quantity, but 5N (t
 (* (max (sin 30mm) 1N) 1mm)  =>  1 ?
 (+ 1N 2)  =>  ERROR '+' takes values of one quantity, but 1N (t
+(* factor p20)  =>  4 MPa
+(* p20 factor)  =>  4 MPa
+(/ p20 factor)  =>  1 MPa
+(* (+ factor 0.5) p20)  =>  5 MPa
+(* (/ 10mm 5mm) p20)  =>  4 MPa
+(* (twice) p20)  =>  4 MPa
+(let ((a factor)) (* a p20))  =>  4 MPa
+(* L p20)  =>  20 N/mm
+(* 10mm p20)  =>  20 N/mm
+(* p20 p20)  =>  4000000000000 ?
+(* 2s p20)  =>  4000000 Pa*s

@@ -1,9 +1,3 @@
-//! A zip archive read from its central directory, each entry inflated
-//! (RFC 1951) and its CRC-32 checked: the 3MF container, read without
-//! ink-io's writer.
-
-/// Each entry's name and contents; panics on a bad CRC or a method other
-/// than stored or deflate.
 pub fn entries(data: &[u8]) -> Vec<(String, Vec<u8>)> {
     let u16_at = |o: usize| u16::from_le_bytes(data[o..o + 2].try_into().unwrap()) as usize;
     let u32_at = |o: usize| u32::from_le_bytes(data[o..o + 4].try_into().unwrap()) as usize;
@@ -58,7 +52,6 @@ impl Bits<'_> {
     }
 }
 
-/// A canonical Huffman code: counts per length and symbols by code.
 struct Huff {
     counts: [u16; 16],
     symbols: Vec<u16>,
@@ -103,7 +96,6 @@ const LEN_EXTRA: [u32; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3,
 const DIST_BASE: [usize; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
 const DIST_EXTRA: [u32; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
 
-/// Raw deflate, every block kind.
 pub fn inflate(data: &[u8]) -> Vec<u8> {
     let mut b = Bits { data, pos: 0 };
     let mut out = Vec::new();

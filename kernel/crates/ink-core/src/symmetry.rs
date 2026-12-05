@@ -1,108 +1,17 @@
-//! A field's turn symmetry about the z axis of its own coordinates, shown
-//! from how the field is built: never sampled.
-//!
-//! `turn_symmetry(g, f)` gives the largest order n it can show: f, as a
-//! function of real numbers (each node its operation on reals, under the
-//! core's value rules: x / 0 = 0, sqrt of a negative 0, ...; each constant
-//! the float it is), is unchanged by a turn of 2 pi / n about z through the
-//! origin of f's own coordinates. `Order::Every` is every turn (a function
-//! of x^2 + y^2, z, t and params); `Of(1)` is nothing shown. For every
-//! point p, integer k and every t and param value:
-//!
-//!   f(R(2 pi k / n) p) = f at p with each angular fold's argument moved by
-//!   at most `slack` radians (`Symmetry::slack`; 0 with no fold).
-//!
-//! A fold is `mod(a, P)` (std's `(- a (* P (floor (/ a P))))`) of an angle
-//! a about z (atan2 of a turning pair, plus anything invariant), with P a
-//! constant within 1e-9 rad of 2 pi / m: P is a float, not 2 pi / m, so m
-//! folds of it close the circle short or long by |m P - 2 pi|, and a turn
-//! by 2 pi k / n crossing atan2's seam lands that much off a whole number
-//! of folds. `slack` is the |m P - 2 pi| (rounded up) of the fold the
-//! field reads: about 1e-15 rad. It reads one fold (one angle, one pitch,
-//! however many times), or nothing is shown: two folds are each off by
-//! their own error after a turn, and what combines them (a select of
-//! their difference) may change by any amount, so no one rotation of the
-//! point bounds the change. A caller that needs a distance turns
-//! it into one. With one fold, moving its argument by e is turning the
-//! point by e, but across atan2's seam, which costs another slack: so
-//! f(R(2 pi k / n) p) = f(R(e) p) with |e| <= 2 slack, a point moved at
-//! most 2 r slack along its circle (3e-13 mm at r = 100); a field with a
-//! slope bound L changes by L times that.
-//!
-//! Each rule is an identity in real numbers:
-//! - constants, params, z, t: every turn;
-//! - x, y: linear forms A x + B y (coefficients products of invariant
-//!   values, compared as written, never computed: a product of constants
-//!   and params alone is its float, one value, not its factors); a turn
-//!   about z, a mirror or a scale of them stays one;
-//! - two forms u = A x + B y, v = -B x + A y (or v = B x - A y): u^2 + v^2
-//!   = (A^2 + B^2)(x^2 + y^2), every turn their coefficients keep (so
-//!   `len2 x y`, a cylinder, a rotated one);
-//! - atan2 v u of such a pair: an angle, which a turn by a shifts by +-a
-//!   (mod 2 pi; at u = v = 0 it is 0 and stays 0);
-//! - mod(angle, P) with P within 1e-9 of 2 pi / m: order m (above);
-//! - |u| of a form u, and the product u v of two: a half turn (order 2)
-//!   negates each form, which neither sees (a box centred on the axis, turned
-//!   about it or not; a slot through it);
-//! - sin and cos of n times an angle (plus anything invariant), n a whole
-//!   number as written: order |n| (a turn by 2 pi / |n| moves n angles by
-//!   whole turns; a ring of teeth written by its tooth count);
-//! - any operation whose operands are all invariant: the gcd of their
-//!   orders (`Every` neutral): a function of invariant values is
-//!   invariant (of one fold, above: a 12-fold and an 8-fold part together
-//!   show nothing); a fold's turned coordinates r cos a, r sin a (std's repeat-polar) are
-//!   m-fold, and so is anything warped by them.
-//! - tag, lipschitz, a derivative's mark and a sampled field's read are
-//!   their values.
-//!
-//! Anything else (a form plus a constant: a move off the axis;
-//! a pitch in degrees or not 2 pi / m; a fold of a param) is order 1.
-//! Copies at float angles (std's pattern-polar, a bolt circle) are not
-//! exactly symmetric in reals: order 1.
-//!
-//! Whether a placed body turns about this axis (its joint's axis is its own
-//! z through its origin) is the caller's question: this is about the field
-//! in the coordinates it is given in.
-//!
-//! `carried(g, f, centre, drive)` shows what of f every turn about the
-//! vertical axis through `centre` leaves unchanged with an input, the
-//! drive, moved with it: a belt's teeth round its pulley, each tooth's
-//! station its angle about the centre times the pitch radius, less the
-//! belt's shift, which its drive moves. Its rules are the ones above,
-//! and:
-//! - x - cx and y - cy are the linear forms (bare x where cx is 0); an
-//!   angle a phase reads with a drive value is of forms with nonzero
-//!   constant coefficients (one that is a value may be 0 somewhere, where
-//!   atan2 is 0 and does not turn);
-//! - the drive, and any function of it and values every turn keeps, is a
-//!   drive value: the turn does not keep it;
-//! - a phase is k angle + sum_i c_i S_i + a value every turn keeps (an
-//!   angle is k = +-1), S_i drive values, k and c_i bounds of the real
-//!   coefficients the field's constants make (products and quotients by
-//!   constants, rounded outward); two angles are not added (each crosses
-//!   atan2's seam where the other does not);
-//! - cos or sin of a phase that reads a drive value, with k within 1e-9 of
-//!   a whole n != 0, is a function of the phase alone (`Coupling`). Across
-//!   atan2's seam the angle jumps by 2 pi and the phase by 2 pi k, 2 pi n
-//!   give or take 2 pi |k - n|: `Coupling::seam`, radians of the phase per
-//!   crossing. One phase is read so (one node): two would each be off by
-//!   their own seam.
-//!
-//! So each node of `Carried::invariant` reads the angle and the drive only
-//! through the phase: for every point p off the axis, b and values S, S' of the drive
-//! values, it is the same at (R_c(b) p, S') as at (p, S) with the phase
-//! moved by k b + sum_i c_i (S'_i - S_i), and by at most `seam` per
-//! crossing of atan2's seam the turn makes; and the phase moved by e is
-//! the point turned by e / k. With no drive (None) nothing reads one, and
-//! the nodes are those every turn about the centre leaves unchanged.
+//! `turn_symmetry` gives the largest n such that f, as a function of reals, is
+//! unchanged by a turn of 2 pi / n about z, up to `slack`: a fold mod(a, P) has P
+//! a float within 1e-9 of 2 pi / m, so m folds miss the circle by |m P - 2 pi|
+//! (about 1e-15 rad). A turn crossing atan2's seam costs another slack, so the
+//! point moves at most 2 r slack along its circle. Only one fold is allowed: two
+//! are each off by their own error, and what combines them may change by any
+//! amount. Copies at float angles are not exactly symmetric in reals: order 1.
 
 use crate::V3;
 use crate::graph::{BinOp, Graph, Node, NodeId, UnOp, Var};
 use crate::interval::{self, I};
+use num_rational::BigRational as Q;
 use std::collections::HashMap;
 
-/// Turns about z that leave a field unchanged: every multiple of 2 pi / n
-/// (`Of(n)`, n >= 1), or every turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Order {
     Of(u64),
@@ -110,7 +19,6 @@ pub enum Order {
 }
 
 impl Order {
-    /// The turns both keep.
     pub fn gcd(self, o: Order) -> Order {
         match (self, o) {
             (Order::Every, o) | (o, Order::Every) => o,
@@ -126,22 +34,14 @@ impl Order {
 
 const NONE: Order = Order::Of(1);
 
-/// What `turn_symmetry` shows (see the module's contract).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Symmetry {
     pub order: Order,
-    /// Radians each fold's argument may be off after a turn of the order
-    /// (0 without folds, or of order 1).
     pub slack: f64,
-    /// The angle the field's one fold reads (its argument a in mod(a, P)),
-    /// where it has one: every turn of the order is the field with that
-    /// angle moved by at most `slack` (and its multiple of the pitch), so a
-    /// caller covers the turns by ranging a shift added to it.
+    /// A caller covers the turns of the order by ranging a shift added to it.
     pub fold: Option<NodeId>,
 }
 
-/// `root`'s turn symmetry about z in its own coordinates (the module's
-/// contract).
 pub fn turn_symmetry(g: &Graph, root: NodeId) -> Symmetry {
     let mut a = Analysis::new(g, [0.0; 2], None);
     for id in value_nodes(g, root) {
@@ -149,10 +49,8 @@ pub fn turn_symmetry(g: &Graph, root: NodeId) -> Symmetry {
         a.class.insert(id, c);
     }
     let order = match a.class[&root] {
-        // Two folds (of other angles or pitches) are each off by their own
-        // error after a turn, and what combines them (a select of their
-        // difference) may change by any amount: no one rotation of the
-        // point bounds the change, so nothing is shown.
+        // Two folds are each off by their own error after a turn, and what combines
+        // them may change by any amount.
         Class::Inv(_) if a.folds.len() > 1 => NONE,
         Class::Inv(o) => o,
         _ => NONE,
@@ -164,21 +62,12 @@ pub fn turn_symmetry(g: &Graph, root: NodeId) -> Symmetry {
     Symmetry { order, slack: if order == NONE { 0.0 } else { a.slack }, fold }
 }
 
-/// What `carried` shows (the module's contract).
 #[derive(Clone, Debug)]
 pub struct Carried {
-    /// The nodes reading x or y that every turn about the axis leaves
-    /// unchanged but for the one phase they read (the module's contract).
     pub invariant: std::collections::HashSet<NodeId>,
-    /// That phase, where they read the drive.
     pub coupling: Option<Coupling>,
 }
 
-/// The one phase k angle + sum_i c_i S_i + c that `Carried::invariant`
-/// reads periodically: k and each drive value S_i (a node reading the
-/// drive and values every turn keeps) with c_i, bounds of the real
-/// coefficients, and `seam`, radians the phase is off a whole turn of it
-/// per crossing of atan2's seam.
 #[derive(Clone, Debug)]
 pub struct Coupling {
     pub k: I,
@@ -186,8 +75,6 @@ pub struct Coupling {
     pub seam: f64,
 }
 
-/// What of `root` turns about the vertical axis through `centre` with
-/// `drive` (the module's contract; None: no input is one).
 pub fn carried(g: &Graph, root: NodeId, centre: [f64; 2], drive: Option<Var>) -> Carried {
     let mut a = Analysis::new(g, centre, drive);
     let ids = value_nodes(g, root);
@@ -199,9 +86,6 @@ pub fn carried(g: &Graph, root: NodeId, centre: [f64; 2], drive: Option<Var>) ->
     Carried { invariant, coupling: a.coupling.map(|c| c.1) }
 }
 
-/// The centres `root`'s parts are written about, on each axis (x - c and
-/// y - c, a bare x or y about 0), ascending: where `carried` may find
-/// parts every turn about a vertical axis leaves unchanged.
 pub fn centres(g: &Graph, root: NodeId) -> [Vec<f64>; 2] {
     let mut out = [vec![0.0], vec![0.0]];
     for id in value_nodes(g, root) {
@@ -216,7 +100,6 @@ pub fn centres(g: &Graph, root: NodeId) -> [Vec<f64>; 2] {
     out
 }
 
-/// x - c or y - c (x + -c ...): the axis (0 or 1) and c.
 fn about(g: &Graph, id: NodeId) -> Option<(usize, f64)> {
     let axis = |v: NodeId| match g.nodes[v as usize] {
         Node::Var(Var::X) => Some(0),
@@ -234,8 +117,6 @@ fn about(g: &Graph, id: NodeId) -> Option<(usize, f64)> {
     }
 }
 
-/// The operands a node's value is made of (a promise's frame and a
-/// derivative's field only bound it).
 fn value_children(n: Node) -> ([NodeId; 3], usize) {
     match n {
         Node::Tag(_, a) | Node::Lipschitz(a, ..) | Node::Deriv(a, ..) | Node::Read(_, _, a, _) | Node::Real(a) => ([a, 0, 0], 1),
@@ -244,7 +125,6 @@ fn value_children(n: Node) -> ([NodeId; 3], usize) {
     }
 }
 
-/// The nodes `root`'s value reads, ascending (operands first).
 fn value_nodes(g: &Graph, root: NodeId) -> Vec<NodeId> {
     let mut seen = std::collections::HashSet::new();
     let mut stack = vec![root];
@@ -267,16 +147,6 @@ fn value_nodes(g: &Graph, root: NodeId) -> Vec<NodeId> {
     out
 }
 
-/// Whether `id` is a constants-and-params value, taken in floats
-/// (Tape::fixed): every node it reads is a constant, a param, or an
-/// operation or tag of those.
-fn fixed(g: &Graph, id: NodeId) -> bool {
-    g.reachable(&[id]).iter().all(|&n| matches!(g.nodes[n as usize], Node::Const(_) | Node::Var(Var::Param(_)) | Node::Un(..) | Node::Bin(..) | Node::Select(..) | Node::Tag(..)))
-}
-
-/// A factor of a coefficient: a constant's magnitude (its bits) or an
-/// invariant node, or (`true`) its reciprocal under the value rules (0 at 0);
-/// or pi / 180 exactly (UnOp::Rad; `true`: 180 / pi, UnOp::Deg).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Factor {
     Num(u64, bool),
@@ -284,8 +154,6 @@ enum Factor {
     Pi180(bool),
 }
 
-/// A real coefficient as written: its sign times the product of its
-/// factors (sorted, so equal products compare equal).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Coef {
     neg: bool,
@@ -301,8 +169,6 @@ impl Coef {
     }
 }
 
-/// A x + B y (`None`: a coefficient 0), whose coefficients every turn of
-/// `order` keeps.
 #[derive(Clone, Debug, PartialEq)]
 struct Lin {
     a: Option<Coef>,
@@ -318,52 +184,75 @@ impl Lin {
     fn negated(&self) -> Lin {
         Lin { a: neg_coef(&self.a), b: neg_coef(&self.b), order: self.order }
     }
-    /// Whether (u, v) = (self, v) turns with the point (v = -B x + A y) or
-    /// against it (v = B x - A y): either way u^2 + v^2 = (A^2 + B^2)(x^2 +
-    /// y^2), and atan2 v u moves by the turn's angle, one way or the other.
+    fn scale(self, neg: bool, fs: &[Factor], order: Order) -> Lin {
+        let s = |c: Option<Coef>| {
+            c.map(|mut c| {
+                c.neg ^= neg;
+                c.factors.extend_from_slice(fs);
+                c.factors.sort_unstable();
+                c
+            })
+        };
+        Lin { a: s(self.a), b: s(self.b), order: self.order.gcd(order) }
+    }
+    /// Either way u^2 + v^2 = (A^2 + B^2)(x^2 + y^2), and atan2 v u moves by the
+    /// turn's angle.
     fn pairs(&self, v: &Lin) -> bool {
         (self.a.is_some() || self.b.is_some()) && ((v.a == neg_coef(&self.b) && v.b == self.a) || (v.a == self.b && v.b == neg_coef(&self.a)))
     }
 }
 
+fn combine_inv<'a>(items: impl IntoIterator<Item = &'a Class>) -> Option<Class> {
+    let (mut all, mut drive) = (Order::Every, false);
+    for c in items {
+        match c {
+            Class::Inv(p) => all = all.gcd(*p),
+            Class::Drive => drive = true,
+            _ => return None,
+        }
+    }
+    Some(match all {
+        Order::Every if drive => Class::Drive,
+        _ if drive => Class::Inv(NONE),
+        o => Class::Inv(o),
+    })
+}
+
 #[derive(Clone, Debug)]
 enum Class {
-    /// Unchanged by the turns of the order.
     Inv(Order),
     Lin(Lin),
-    /// A value unchanged by the turns of the order, plus sign * lin^2 for
-    /// each term (never empty: what pairs up is invariant).
     Squares(Order, Vec<(bool, Lin)>),
-    /// k angle + ks S + a value unchanged by the turns of the order
-    /// (`Phase`); an angle about the axis is k = +-1 with no S.
     Phase(Phase),
-    /// x or y where the centre's is not 0: only x - cx is a form.
     Raw,
-    /// A drive value: the drive, or a function of it and values every turn
-    /// keeps.
     Drive,
 }
 
-/// k angle + sum_i c_i S_i + an invariant value: a turn by b moves it by
-/// k b, and across atan2's seam by 2 pi k more; each drive value S_i moved
-/// moves it by c_i times that. k and c_i bound the real coefficients.
-/// `fixed`: its angle's forms have nonzero constant coefficients (one
-/// that is a value could be 0 somewhere, where atan2 is 0 and turns not).
+/// `exact`: k exactly, where it is q (180 / pi)^e: a whole turn of an angle read
+/// in degrees moves it by exactly 360 q.
 #[derive(Clone, Debug)]
 struct Phase {
     k: I,
     drives: Vec<(NodeId, I)>,
     order: Order,
     fixed: bool,
+    exact: Option<(Q, i8)>,
+}
+
+fn by(q: f64, e: i8) -> Option<(Q, i8)> {
+    Q::from_float(q).map(|q| (q, e))
 }
 
 impl Phase {
-    fn scaled(self, c: I) -> Phase {
+    fn scaled(self, c: I, exact: Option<(Q, i8)>) -> Phase {
         let m = |x: I| interval::mul_o(x, c);
-        Phase { k: m(self.k), drives: self.drives.into_iter().map(|(s, ks)| (s, m(ks))).collect(), ..self }
+        let exact = match (self.exact, exact) {
+            (Some((q, e)), Some((r, f))) => e.checked_add(f).map(|e| (q * r, e)).filter(|(q, _)| q.numer().bits().max(q.denom().bits()) <= 256),
+            _ => None,
+        };
+        Phase { k: m(self.k), drives: self.drives.into_iter().map(|(s, ks)| (s, m(ks))).collect(), exact, ..self }
     }
 
-    /// Plus drive value `s` times c.
     fn plus(mut self, s: NodeId, c: I) -> Phase {
         match self.drives.iter_mut().find(|d| d.0 == s) {
             Some(d) => d.1 = interval::add_o(d.1, c),
@@ -372,7 +261,6 @@ impl Phase {
         self
     }
 
-    /// An angle (k = +-1, no drive value): what a fold reads.
     fn angle(&self) -> bool {
         self.drives.is_empty() && self.k.lo == self.k.hi && self.k.lo.abs() == 1.0
     }
@@ -382,12 +270,9 @@ struct Analysis<'g> {
     g: &'g Graph,
     class: HashMap<NodeId, Class>,
     slack: f64,
-    /// The folds read: each one's angle and pitch (its bits).
     folds: Vec<(NodeId, u64)>,
-    /// The axis's point (x, y), and the input that is a drive (`carried`).
     centre: [f64; 2],
     drive: Option<Var>,
-    /// The phase read periodically (its node) and its coupling.
     coupling: Option<(NodeId, Coupling)>,
 }
 
@@ -408,33 +293,12 @@ impl Analysis<'_> {
                 return self.class[&value_children(node).0[0]].clone();
             }
             Node::CornerReach(ci, r, guard, at) => {
-                // Exact ball-clearance is an isometry invariant: if the frame's
-                // coordinates are all invariant (e.g. repeat-polar), or if (fx, fy)
-                // turn as an orthogonal pair about the axis and fz is invariant
-                // (e.g. move-z, rotate-z, scale, identity) with `a` and `b` invariant
-                // in their local coordinates, the corner test keeps the gcd order.
+                // Exact ball-clearance is an isometry invariant: with the frame's coordinates
+                // invariant, or (fx, fy) turning as a pair and fz invariant, the corner test
+                // keeps the gcd order.
                 let Node::Frame([fx, fy, fz]) = self.g.nodes[at as usize] else { return Class::Raw };
-                let combine = |items: &[Class]| -> Class {
-                    let (mut all, mut drive) = (Some(Order::Every), false);
-                    for c in items {
-                        all = match (all, c) {
-                            (Some(o), Class::Inv(p)) => Some(o.gcd(*p)),
-                            (Some(o), Class::Drive) => {
-                                drive = true;
-                                Some(o)
-                            }
-                            _ => None,
-                        };
-                    }
-                    match all {
-                        Some(Order::Every) if drive => Class::Drive,
-                        Some(_) if drive => Class::Inv(NONE),
-                        Some(o) => Class::Inv(o),
-                        None => Class::Raw,
-                    }
-                };
-                if let (Class::Inv(ox), Class::Inv(oy), Class::Inv(oz)) = (&self.class[&fx], &self.class[&fy], &self.class[&fz]) {
-                    return combine(&[self.class[&r].clone(), self.class[&guard].clone(), Class::Inv(*ox), Class::Inv(*oy), Class::Inv(*oz)]);
+                if let (Class::Inv(_), Class::Inv(_), Class::Inv(_)) = (&self.class[&fx], &self.class[&fy], &self.class[&fz]) {
+                    return combine_inv([&self.class[&r], &self.class[&guard], &self.class[&fx], &self.class[&fy], &self.class[&fz]]).unwrap_or(Class::Raw);
                 }
                 if let (Class::Lin(lx), Class::Lin(ly), Class::Inv(oz)) = (&self.class[&fx], &self.class[&fy], &self.class[&fz])
                     && lx.pairs(ly)
@@ -450,62 +314,33 @@ impl Analysis<'_> {
                         }
                         (Class::Inv(sa.order), Class::Inv(sb.order))
                     };
-                    return combine(&[ca, cb, self.class[&r].clone(), self.class[&guard].clone(), Class::Inv(lx.order), Class::Inv(ly.order), Class::Inv(*oz)]);
+                    let (olx, oly, ooz) = (Class::Inv(lx.order), Class::Inv(ly.order), Class::Inv(*oz));
+                    return combine_inv([&ca, &cb, &self.class[&r], &self.class[&guard], &olx, &oly, &ooz]).unwrap_or(Class::Raw);
                 }
                 return Class::Raw;
             }
             _ => {}
         }
-        // x - cx: the form about the centre.
         if let Some((i, c)) = about(self.g, id)
             && c == self.centre[i]
         {
             return form(i);
         }
-        // A function of invariant values; of them and drive values, a drive
-        // value (of values every turn keeps: a phase reads it whole).
         let (ch, k) = value_children(node);
-        let (mut all, mut drive) = (Some(Order::Every), false);
-        for c in &ch[..k] {
-            all = match (all, &self.class[c]) {
-                (Some(o), Class::Inv(p)) => Some(o.gcd(*p)),
-                (Some(o), Class::Drive) => {
-                    drive = true;
-                    Some(o)
-                }
-                _ => None,
-            };
-        }
-        match all {
-            Some(Order::Every) if drive => return Class::Drive,
-            Some(_) if drive => return Class::Inv(NONE),
-            Some(o) => return Class::Inv(o),
-            None => {}
+        if let Some(c) = combine_inv(ch[..k].iter().map(|c| &self.class[c])) {
+            return c;
         }
         let class = |n: NodeId| self.class[&n].clone();
         match node {
             Node::Un(op, a) => match (op, class(a)) {
-                (UnOp::Neg, Class::Lin(l)) => Class::Lin(l.negated()),
-                (UnOp::Neg, Class::Squares(o, t)) => Class::Squares(o, t.into_iter().map(|(s, l)| (!s, l)).collect()),
-                (UnOp::Neg, Class::Phase(p)) => Class::Phase(p.scaled(I::point(-1.0))),
+                (UnOp::Neg, c @ (Class::Lin(_) | Class::Squares(..) | Class::Phase(_))) => negate(c),
                 (UnOp::Square, Class::Lin(l)) => Class::Squares(Order::Every, vec![(false, l)]),
-                // A half turn negates a form (of order Every; one of an even order it keeps): its size it keeps.
+                // A half turn negates a form; its size it keeps.
                 (UnOp::Abs, Class::Lin(l)) => Class::Inv(Order::Of(2).gcd(l.order)),
                 (UnOp::Cos | UnOp::Sin, Class::Phase(p)) => self.periodic(a, p),
-                // An exact scaling, one factor for every form it scales.
-                (UnOp::Rad | UnOp::Deg, Class::Lin(l)) => {
-                    let f = Factor::Pi180(op == UnOp::Deg);
-                    let times = |c: Option<Coef>| {
-                        c.map(|mut c| {
-                            c.factors.push(f);
-                            c.factors.sort_unstable();
-                            c
-                        })
-                    };
-                    Class::Lin(Lin { a: times(l.a), b: times(l.b), order: l.order })
-                }
-                (UnOp::Rad, Class::Phase(p)) => Class::Phase(p.scaled(interval::RAD)),
-                (UnOp::Deg, Class::Phase(p)) => Class::Phase(p.scaled(interval::DEG)),
+                (UnOp::Rad | UnOp::Deg, Class::Lin(l)) => Class::Lin(l.scale(false, &[Factor::Pi180(op == UnOp::Deg)], Order::Every)),
+                (UnOp::Rad, Class::Phase(p)) => Class::Phase(p.scaled(interval::RAD, by(1.0, -1))),
+                (UnOp::Deg, Class::Phase(p)) => Class::Phase(p.scaled(interval::DEG, by(1.0, 1))),
                 _ => Class::Inv(NONE),
             },
             Node::Bin(op, a, b) => self.bin(op, a, b),
@@ -523,11 +358,10 @@ impl Analysis<'_> {
                 {
                     return c;
                 }
-                // A phase plus a drive value.
                 let sign = I::point(if op == BinOp::Sub { -1.0 } else { 1.0 });
                 match (ca, cb) {
                     (Class::Phase(p), Class::Drive) => Class::Phase(p.plus(b, sign)),
-                    (Class::Drive, Class::Phase(q)) => Class::Phase(q.scaled(sign).plus(a, I::point(1.0))),
+                    (Class::Drive, Class::Phase(q)) => Class::Phase(q.scaled(sign, by(sign.lo, 0)).plus(a, I::point(1.0))),
                     (ca, cb) => add(ca, if op == BinOp::Sub { negate(cb) } else { cb }),
                 }
             }
@@ -537,20 +371,18 @@ impl Analysis<'_> {
                 (Class::Lin(l), Class::Lin(m)) => Class::Inv(Order::Of(2).gcd(l.order).gcd(m.order)),
                 (Class::Lin(l), Class::Inv(o)) => self.scaled(l, b, o, false),
                 (Class::Inv(o), Class::Lin(l)) => self.scaled(l, a, o, false),
-                (Class::Phase(p), Class::Inv(_)) if constant(b).is_some() => Class::Phase(p.scaled(constant(b).unwrap())),
-                (Class::Inv(_), Class::Phase(p)) if constant(a).is_some() => Class::Phase(p.scaled(constant(a).unwrap())),
+                (Class::Phase(p), Class::Inv(_)) if constant(b).is_some() => Class::Phase(p.scaled(constant(b).unwrap(), by(constant(b).unwrap().lo, 0))),
+                (Class::Inv(_), Class::Phase(p)) if constant(a).is_some() => Class::Phase(p.scaled(constant(a).unwrap(), by(constant(a).unwrap().lo, 0))),
                 _ => Class::Inv(NONE),
             },
             BinOp::Div => match (ca, cb) {
                 (Class::Lin(l), Class::Inv(o)) => self.scaled(l, b, o, true),
                 (Class::Phase(p), Class::Inv(_)) => match constant(b) {
-                    Some(c) if c.lo != 0.0 => Class::Phase(p.scaled(interval::bin(BinOp::Div, I::point(1.0), c).0)),
+                    Some(c) if c.lo != 0.0 => Class::Phase(p.scaled(interval::bin(BinOp::Div, I::point(1.0), c).0, by(c.lo, 0).map(|(q, e)| (q.recip(), e)))),
                     _ => Class::Inv(NONE),
                 },
                 _ => Class::Inv(NONE),
             },
-            // atan2 v u of forms that turn together: an angle, moved by the
-            // turn (k = 1) or against it (-1).
             BinOp::Atan2 => match (ca, cb) {
                 (Class::Lin(v), Class::Lin(u)) if u.pairs(&v) => {
                     let with = v.a == neg_coef(&u.b) && v.b == u.a;
@@ -558,7 +390,8 @@ impl Analysis<'_> {
                         .into_iter()
                         .flatten()
                         .all(|c| c.factors.iter().all(|f| matches!(f, Factor::Num(x, _) if f64::from_bits(*x) != 0.0) || matches!(f, Factor::Pi180(_))));
-                    Class::Phase(Phase { k: I::point(if with { 1.0 } else { -1.0 }), drives: Vec::new(), order: u.order.gcd(v.order), fixed })
+                    let k = if with { 1.0 } else { -1.0 };
+                    Class::Phase(Phase { k: I::point(k), drives: Vec::new(), order: u.order.gcd(v.order), fixed, exact: by(k, 0) })
                 }
                 _ => Class::Inv(NONE),
             },
@@ -566,14 +399,9 @@ impl Analysis<'_> {
         }
     }
 
-    /// cos or sin of phase `arg` (`p`): a function of the phase alone, where
-    /// it reads a drive value, its angle's coefficient is a whole number
-    /// but for 1e-9 and its invariant part keeps every turn; the one phase
-    /// so read (`Coupling`).
     fn periodic(&mut self, arg: NodeId, p: Phase) -> Class {
-        // A whole number n of the angle, and what every turn of an order keeps: a turn by 2 pi / |n|
-        // moves it by a whole turn (and atan2's seam by n of them), which a sine and a cosine do not
-        // see. Exactly n, as written: a float n is that number.
+        // A turn by 2 pi / |n| moves n angles by a whole turn, which sine and cosine do
+        // not see. Exactly n, as written: a float n is that number.
         if p.drives.is_empty() {
             let n = p.k.lo;
             return match p.k.lo == p.k.hi && n != 0.0 && n.fract() == 0.0 && n.abs() < 1e9 {
@@ -583,8 +411,7 @@ impl Analysis<'_> {
         }
         let n = p.k.mid().round();
         let off = (p.k.lo - n).abs().max((p.k.hi - n).abs());
-        let finite = |x: I| x.lo.is_finite() && x.hi.is_finite();
-        if p.drives.is_empty() || !p.fixed || p.order != Order::Every || n == 0.0 || !(off <= 1e-9) || !p.drives.iter().all(|d| finite(d.1)) {
+        if !p.fixed || p.order != Order::Every || n == 0.0 || !(off <= 1e-9) || !p.drives.iter().all(|d| d.1.is_finite()) {
             return Class::Inv(NONE);
         }
         match &self.coupling {
@@ -598,28 +425,16 @@ impl Analysis<'_> {
         }
     }
 
-    /// l times (or divided by) the invariant k.
     fn scaled(&self, l: Lin, k: NodeId, order: Order, recip: bool) -> Class {
         let mut neg = false;
         let mut fs = Vec::new();
         self.factors(k, recip, &mut neg, &mut fs);
-        let scale = |c: Option<Coef>| {
-            c.map(|mut c| {
-                c.neg ^= neg;
-                c.factors.extend(&fs);
-                c.factors.sort_unstable();
-                c
-            })
-        };
-        Class::Lin(Lin { a: scale(l.a), b: scale(l.b), order: l.order.gcd(order) })
+        Class::Lin(l.scale(neg, &fs, order))
     }
 
-    /// k as a sign and factors: constants by magnitude, negations and
-    /// products of real numbers taken apart (not under a reciprocal: 1 /
-    /// (a b) is written as one factor). A product of constants and params
-    /// alone is its f64 value (the core's value rules), which reordering
-    /// its factors can change (one order underflows to 0, another not):
-    /// it is one factor, equal only to itself.
+    /// A product of constants and params alone is its f64 value, which reordering
+    /// its factors can change (one order underflows to 0): one factor, equal only to
+    /// itself.
     fn factors(&self, k: NodeId, recip: bool, neg: &mut bool, out: &mut Vec<Factor>) {
         match self.g.nodes[k as usize] {
             Node::Const(v) => {
@@ -632,7 +447,7 @@ impl Analysis<'_> {
                 *neg ^= true;
                 self.factors(a, recip, neg, out);
             }
-            Node::Bin(BinOp::Mul, a, b) if !recip && !fixed(self.g, k) => {
+            Node::Bin(BinOp::Mul, a, b) if !recip && !self.g.fixed_scalar(k) => {
                 self.factors(a, false, neg, out);
                 self.factors(b, false, neg, out);
             }
@@ -640,28 +455,46 @@ impl Analysis<'_> {
         }
     }
 
-    /// `a - m`, where m is P floor(a / P): mod(a, P), of an angle a and a
-    /// constant P within 1e-9 of 2 pi / n, is a function of a periodic
-    /// in P, so of order n (with the slack of the module's contract).
     fn fold(&mut self, a: NodeId, m: NodeId) -> Option<Class> {
-        let o = match &self.class[&a] {
-            Class::Phase(p) if p.angle() => p.order,
+        let p = match &self.class[&a] {
+            Class::Phase(p) if p.drives.is_empty() => p.clone(),
             _ => return None,
         };
-        let Node::Bin(BinOp::Mul, m1, m2) = self.g.nodes[m as usize] else { return None };
+        let o = p.order;
         let n = &self.g.nodes;
-        let pitch = [(m1, m2), (m2, m1)].into_iter().find_map(|(p, f)| {
-            let Node::Un(UnOp::Floor, d) = n[f as usize] else { return None };
-            matches!(n[d as usize], Node::Bin(BinOp::Div, a2, p2) if a2 == a && p2 == p).then_some(())?;
-            self.g.as_const(p)
-        })?;
+        let unit = |d: NodeId| match n[d as usize] {
+            _ if d == a => true,
+            Node::Bin(BinOp::Add, u, v) => (u == a && self.g.as_const(v).is_some()) || (v == a && self.g.as_const(u).is_some()),
+            Node::Bin(BinOp::Sub, u, c) => u == a && self.g.as_const(c).is_some(),
+            _ => false,
+        };
+        let pitch = match n[m as usize] {
+            Node::Un(UnOp::Floor, d) if unit(d) => Some(1.0),
+            Node::Bin(BinOp::Mul, m1, m2) => [(m1, m2), (m2, m1)].into_iter().find_map(|(p, f)| {
+                let Node::Un(UnOp::Floor, d) = n[f as usize] else { return None };
+                matches!(n[d as usize], Node::Bin(BinOp::Div, a2, p2) if a2 == a && p2 == p).then_some(())?;
+                self.g.as_const(p)
+            }),
+            _ => None,
+        }?;
+        if let (Some((q, 1)), Some(pq)) = (&p.exact, Q::from_float(pitch.abs()))
+            && pq != Q::from_integer(0.into())
+        {
+            let turns = q * Q::from_integer(360.into()) / pq;
+            let turns = if turns < Q::from_integer(0.into()) { -turns } else { turns };
+            let whole = turns.is_integer() && turns >= Q::from_integer(1.into()) && turns.numer().bits() < 52;
+            return whole.then(|| Class::Inv(Order::Of(turns.to_integer().try_into().expect("under 2^52")).gcd(o)));
+        }
+        if !p.angle() {
+            return None;
+        }
         let p = pitch.abs();
         let turns = (std::f64::consts::TAU / p).round();
         if !(turns >= 1.0 && turns < 2f64.powi(52)) {
             return None;
         }
-        // |n P - 2 pi|, rounded up: n P rounds by at most half an ulp of
-        // 2 pi, TAU is within half of one, and their difference is exact.
+        // |n P - 2 pi|, rounded up: n P rounds by at most half an ulp of 2 pi, TAU is
+        // within half of one, and their difference is exact.
         let off = (turns * p - std::f64::consts::TAU).abs() + 2.0 * f64::EPSILON * std::f64::consts::TAU;
         if off > 1e-9 {
             return None;
@@ -678,12 +511,11 @@ fn negate(c: Class) -> Class {
     match c {
         Class::Lin(l) => Class::Lin(l.negated()),
         Class::Squares(o, t) => Class::Squares(o, t.into_iter().map(|(s, l)| (!s, l)).collect()),
-        Class::Phase(p) => Class::Phase(p.scaled(I::point(-1.0))),
-        c => c, // an invariant's negation is one
+        Class::Phase(p) => Class::Phase(p.scaled(I::point(-1.0), by(-1.0, 0))),
+        c => c,
     }
 }
 
-/// The sum of two classes (a difference: the second negated).
 fn add(a: Class, b: Class) -> Class {
     match (a, b) {
         (Class::Lin(p), Class::Lin(q)) => {
@@ -707,8 +539,6 @@ fn add(a: Class, b: Class) -> Class {
     }
 }
 
-/// Pair up terms of one sign whose forms turn together: each pair is
-/// invariant under the turns its coefficients keep.
 fn squares(mut order: Order, terms: Vec<(bool, Lin)>) -> Class {
     let mut left: Vec<(bool, Lin)> = Vec::new();
     for (s, l) in terms {
@@ -723,26 +553,14 @@ fn squares(mut order: Order, terms: Vec<(bool, Lin)>) -> Class {
     if left.is_empty() { Class::Inv(order) } else { Class::Squares(order, left) }
 }
 
-/// A field's turn symmetry about its own axis: a line along its coordinate
-/// `axis` (0, 1, 2: x, y, z) that need not pass through its origin. A shape
-/// moved off the origin reads x and y less a constant each (`(move s a b
-/// 0)`: every read of x is the one node x - a), which `turn_symmetry` shows
-/// nothing of; with those two nodes read as x and y it is the shape about
-/// the line through (a, b), and its symmetry there is exact, as
-/// `turn_symmetry`'s is. Gives where the line crosses the plane of the
-/// other two coordinates (0 along `axis`), and the symmetry about it; None
-/// where a coordinate across the axis is read both moved and not, or moved
-/// by two amounts, or by what is no constant.
 pub fn own_axis(g: &mut Graph, f: NodeId, axis: usize) -> Option<(V3, Symmetry)> {
     let [x, y, z] = [Var::X, Var::Y, Var::Z].map(|k| g.var(k));
-    // The axis onto z: the field's other two coordinates, in order, read as x and y.
     let onto_z = match axis {
         0 => [(Var::X, z), (Var::Y, x), (Var::Z, y)],
         1 => [(Var::X, y), (Var::Y, z), (Var::Z, x)],
         _ => [(Var::X, x), (Var::Y, y), (Var::Z, z)],
     };
     let h = if axis == 2 { f } else { g.subst(f, &onto_z) };
-    // The one node every read of `v` passes through, where it is v less a constant, and the constant.
     let moved = |g: &Graph, v: NodeId| -> Option<Option<(NodeId, f64)>> {
         let mut found: Option<(NodeId, f64)> = None;
         let mut bare = false;
@@ -778,12 +596,6 @@ pub fn own_axis(g: &mut Graph, f: NodeId, axis: usize) -> Option<(V3, Symmetry)>
     Some((at, turn_symmetry(g, about)))
 }
 
-/// A shape that repeats about its own axis but for small parts: a wheel with a set screw's hole, a
-/// bore with a flat. `core` repeats about the line through `at` along `axis` by `symmetry` (order 2
-/// or more), and the shape is `core`, with `added` (a part of the shape outside the core, where
-/// there is one) and less `cut` (a part of those two that is not in the shape). Each a field in the
-/// shape's coordinates: what the shape is of the one is exact by its symmetry, and of the others
-/// whatever a measure of them gives.
 pub struct Nearly {
     pub at: V3,
     pub symmetry: Symmetry,
@@ -792,9 +604,6 @@ pub struct Nearly {
     pub cut: Option<NodeId>,
 }
 
-/// `f` as a core that repeats about its own line along `axis` and the parts that do not (`Nearly`),
-/// from how it is built: the solids it is a union of, less each solid cut from that, every one that
-/// keeps the symmetry taken into the core. None: no part of it is shown to repeat.
 pub fn nearly_about(g: &mut Graph, f: NodeId, axis: usize) -> Option<Nearly> {
     fn peel(g: &Graph, mut n: NodeId) -> NodeId {
         while let Node::Tag(_, a) = g.nodes[n as usize] {
@@ -802,29 +611,18 @@ pub fn nearly_about(g: &mut Graph, f: NodeId, axis: usize) -> Option<Nearly> {
         }
         n
     }
-    fn union(g: &Graph, n: NodeId, out: &mut Vec<NodeId>) {
+    fn flatten(g: &Graph, op: BinOp, n: NodeId, out: &mut Vec<NodeId>) {
         match g.nodes[peel(g, n) as usize] {
-            Node::Bin(BinOp::Min, a, b) => {
-                union(g, a, out);
-                union(g, b, out);
-            }
-            _ => out.push(n),
-        }
-    }
-    fn maxes(g: &Graph, n: NodeId, out: &mut Vec<NodeId>) {
-        match g.nodes[peel(g, n) as usize] {
-            Node::Bin(BinOp::Max, a, b) => {
-                maxes(g, a, out);
-                maxes(g, b, out);
+            Node::Bin(o, a, b) if o == op => {
+                flatten(g, op, a, out);
+                flatten(g, op, b, out);
             }
             _ => out.push(n),
         }
     }
     let shown = |s: &Symmetry| s.order != NONE;
-    // The solids cut from it and what they are cut from: the max it is, however it nests (a three-way
-    // `subtract`, max(a, max(-b, -c)), as two cuts of a), its negated operands cut, the rest the base.
     let mut operands = Vec::new();
-    maxes(g, f, &mut operands);
+    flatten(g, BinOp::Max, f, &mut operands);
     let cut = |n: NodeId| match g.nodes[peel(g, n) as usize] {
         Node::Un(UnOp::Neg, c) => Some(c),
         _ => None,
@@ -838,11 +636,9 @@ pub fn nearly_about(g: &mut Graph, f: NodeId, axis: usize) -> Option<Nearly> {
         [first, rest @ ..] => rest.iter().fold(*first, |m, &n| g.max(m, n)),
     };
     let mut cut_solids = Vec::new();
-    cuts.iter().for_each(|&c| union(g, c, &mut cut_solids));
+    cuts.iter().for_each(|&c| flatten(g, BinOp::Min, c, &mut cut_solids));
     let mut solids = Vec::new();
-    union(g, base, &mut solids);
-    // The first solid that repeats about a line of its own is the core's start; each other that keeps
-    // that line and a symmetry with it joins it.
+    flatten(g, BinOp::Min, base, &mut solids);
     let seed = (0..solids.len()).find(|&i| own_axis(g, solids[i], axis).is_some_and(|(_, s)| shown(&s)))?;
     let (mut at, mut symmetry) = own_axis(g, solids[seed], axis)?;
     let mut core = solids[seed];
@@ -867,7 +663,6 @@ pub fn nearly_about(g: &mut Graph, f: NodeId, axis: usize) -> Option<Nearly> {
         }
     }
     at = own_axis(g, core, axis)?.0;
-    // What is added is outside the core; what is cut is cut from the two together.
     let added = added.map(|p| {
         let out = g.neg(core);
         g.max(p, out)
@@ -894,7 +689,6 @@ mod tests {
         g.un(UnOp::Sqrt, s)
     }
 
-    /// std's (mod a m).
     fn modulo(g: &mut Graph, a: NodeId, m: NodeId) -> NodeId {
         let d = g.bin(BinOp::Div, a, m);
         let f = g.un(UnOp::Floor, d);
@@ -902,8 +696,21 @@ mod tests {
         g.sub(a, k)
     }
 
-    /// std's repeat-polar of f(x, y, z): f at the point turned into the
-    /// first of n wedges.
+    fn polar_subst(g: &mut Graph, f: NodeId, a: NodeId) -> NodeId {
+        let (x, y) = xy(g);
+        let r = len2(g, x, y);
+        let (c, s) = (g.un(UnOp::Cos, a), g.un(UnOp::Sin, a));
+        let (rx, ry) = (g.mul(r, c), g.mul(r, s));
+        g.subst(f, &[(Var::X, rx), (Var::Y, ry)])
+    }
+
+    fn rotate_z(g: &mut Graph, rad: f64) -> (NodeId, NodeId) {
+        let (x, y) = xy(g);
+        let (c, s) = (g.constant(rad.cos()), g.constant(rad.sin()));
+        let (cx, sy, cy, sx) = (g.mul(c, x), g.mul(s, y), g.mul(c, y), g.mul(s, x));
+        (g.add(cx, sy), g.sub(cy, sx))
+    }
+
     fn repeat_polar(g: &mut Graph, f: NodeId, n: f64) -> NodeId {
         let (x, y) = xy(g);
         let p = g.constant(2.0 * PI / n);
@@ -912,13 +719,60 @@ mod tests {
         let shifted = g.add(at, half);
         let m = modulo(g, shifted, p);
         let a = g.sub(m, half);
-        let r = len2(g, x, y);
-        let (c, s) = (g.un(UnOp::Cos, a), g.un(UnOp::Sin, a));
-        let (rx, ry) = (g.mul(r, c), g.mul(r, s));
-        g.subst(f, &[(Var::X, rx), (Var::Y, ry)])
+        polar_subst(g, f, a)
     }
 
-    /// A box 2 x 1 centred at (5, 0): no symmetry about z of its own.
+    fn repeat_polar_deg(g: &mut Graph, f: NodeId, n: f64, pitch: Option<f64>) -> NodeId {
+        let (x, y) = xy(g);
+        let at = g.bin(BinOp::Atan2, y, x);
+        let deg = g.un(UnOp::Deg, at);
+        let wedge = match pitch {
+            None => {
+                let (k, full, half) = (g.constant(n), g.constant(360.0), g.constant(0.5));
+                let kd = g.mul(k, deg);
+                let s = g.bin(BinOp::Div, kd, full);
+                let sh = g.add(s, half);
+                let near = g.un(UnOp::Floor, sh);
+                let u = g.sub(s, near);
+                let uf = g.mul(full, u);
+                g.bin(BinOp::Div, uf, k)
+            }
+            Some(p) => {
+                let (pc, half) = (g.constant(p), g.constant(0.5 * p));
+                let shifted = g.add(deg, half);
+                let m = modulo(g, shifted, pc);
+                g.sub(m, half)
+            }
+        };
+        let a = g.un(UnOp::Rad, wedge);
+        polar_subst(g, f, a)
+    }
+
+    #[test]
+    fn a_fold_counted_in_copies_through_degrees_is_exact() {
+        let mut g = Graph::new();
+        let t = tooth(&mut g);
+        for n in [1.0, 2.0, 7.0, 12.0, 45.0, 360.0, 1001.0] {
+            let f = repeat_polar_deg(&mut g, t, n, None);
+            assert_eq!(turn_symmetry(&g, f), Symmetry { order: Order::Of(n as u64), slack: 0.0, fold: None }, "{n}");
+        }
+        let (twelve, eight) = (repeat_polar_deg(&mut g, t, 12.0, None), repeat_polar_deg(&mut g, t, 8.0, None));
+        let both = g.min(twelve, eight);
+        assert_eq!(turn_symmetry(&g, both), Symmetry { order: Order::Of(4), slack: 0.0, fold: None });
+        let radians = repeat_polar(&mut g, t, 6.0);
+        let mixed = g.min(twelve, radians);
+        let m = turn_symmetry(&g, mixed);
+        assert!(m.order == Order::Of(6) && m.slack > 0.0 && m.slack < 1e-13, "{m:?}");
+        let odd = repeat_polar_deg(&mut g, t, 7.5, None);
+        assert_eq!(order(&g, odd), Order::Of(1));
+        let thirty = repeat_polar_deg(&mut g, t, 12.0, Some(30.0));
+        assert_eq!(turn_symmetry(&g, thirty), Symmetry { order: Order::Of(12), slack: 0.0, fold: None });
+        for pitch in [360.0 / 7.0, 359.9] {
+            let f = repeat_polar_deg(&mut g, t, 1.0, Some(pitch));
+            assert_eq!(order(&g, f), Order::Of(1), "{pitch}");
+        }
+    }
+
     fn tooth(g: &mut Graph) -> NodeId {
         let (x, y) = xy(g);
         let five = g.constant(5.0);
@@ -933,8 +787,6 @@ mod tests {
         turn_symmetry(g, f).order
     }
 
-    /// A box centred on the axis repeats every half turn, turned about it or not (std's rotate-z), and so
-    /// does x y; moved off the axis, or |x| beside a round part of an odd order, it does not.
     #[test]
     fn a_centred_box_keeps_a_half_turn() {
         let mut g = Graph::new();
@@ -946,9 +798,7 @@ mod tests {
         let m = g.max(qx, qy);
         let bx = g.max(m, qz);
         assert_eq!(order(&g, bx), Order::Of(2));
-        let (co, si) = (g.constant(17f64.to_radians().cos()), g.constant(17f64.to_radians().sin()));
-        let (cx, sy, cy, sx) = (g.mul(co, x), g.mul(si, y), g.mul(co, y), g.mul(si, x));
-        let (u, v) = (g.add(cx, sy), g.sub(cy, sx));
+        let (u, v) = rotate_z(&mut g, 17f64.to_radians());
         let turned = g.subst(bx, &[(Var::X, u), (Var::Y, v)]);
         assert_eq!(order(&g, turned), Order::Of(2));
         let xy_ = g.mul(x, y);
@@ -959,7 +809,6 @@ mod tests {
         assert_eq!(order(&g, off), Order::Of(1));
         let lone = tooth(&mut g);
         assert_eq!(order(&g, lone), Order::Of(1));
-        // With three teeth round it (a 3-fold part), the half turn is not kept.
         let t = tooth(&mut g);
         let three = repeat_polar(&mut g, t, 3.0);
         let both = g.min(bx, three);
@@ -977,21 +826,16 @@ mod tests {
         let dz = g.un(UnOp::Abs, z);
         let cyl = g.bin(BinOp::Emax, dr, dz);
         assert_eq!(order(&g, cyl), Order::Every);
-        // Turned about z by 30 degrees (std's rotate-z) and mirrored, still round.
-        let (c, s) = (g.constant((PI / 6.0).cos()), g.constant((PI / 6.0).sin()));
-        let (cx, sy, cy, sx) = (g.mul(c, x), g.mul(s, y), g.mul(c, y), g.mul(s, x));
-        let (u, v) = (g.add(cx, sy), g.sub(cy, sx));
+        let (u, v) = rotate_z(&mut g, PI / 6.0);
         let nu = g.neg(u);
         let turned = g.subst(cyl, &[(Var::X, nu), (Var::Y, v)]);
         assert_eq!(order(&g, turned), Order::Every);
-        // Moved off the axis, or squashed: not.
         let moved = g.sub(x, three);
         let off = g.subst(cyl, &[(Var::X, moved)]);
         assert_eq!(order(&g, off), Order::Of(1));
         let squashed = g.mul(three, x);
         let oval = g.subst(cyl, &[(Var::X, squashed)]);
         assert_eq!(order(&g, oval), Order::Of(1));
-        // x or y alone, and a D-flat (the cylinder cut by x < 2).
         assert_eq!(order(&g, x), Order::Of(1));
         let two = g.constant(2.0);
         let flat = g.sub(x, two);
@@ -1001,8 +845,6 @@ mod tests {
 
     #[test]
     fn a_ring_written_by_its_tooth_count_keeps_a_tooth_of_turn() {
-        // r - 5 - cos(n (atan2(y, x) - 0.1)) / 2: std's timing teeth, a
-        // wave of n teeth round the axis.
         let mut g = Graph::new();
         let ring = |g: &mut Graph, n: f64| {
             let (x, y) = xy(g);
@@ -1018,9 +860,7 @@ mod tests {
         let (twenty, back, half) = (ring(&mut g, 20.0), ring(&mut g, -6.0), ring(&mut g, 2.5));
         assert_eq!(order(&g, twenty), Order::Of(20));
         assert_eq!(order(&g, back), Order::Of(6));
-        // Two and a half teeth do not close: the seam of the angle shows.
         assert_eq!(order(&g, half), Order::Of(1));
-        // Cut by a keyway the ring keeps nothing.
         let (x, two) = (g.var(Var::X), g.constant(2.0));
         let flat = g.sub(x, two);
         let keyed = g.max(twenty, flat);
@@ -1029,10 +869,8 @@ mod tests {
 
     #[test]
     fn a_fixed_product_is_its_float_not_its_factors() {
-        // u = x ((p a) b) c and v = y (p b) a c: the same factors, but
-        // (p a) b and p b are floats of params and constants, and at p =
-        // 1e-200 the first underflows to 0 while the second is 1e100. The
-        // strip sqrt(u^2 + v^2) is then |v|: not round.
+        // (p a) b and p b are floats of params and constants: at p = 1e-200 the first
+        // underflows to 0 while the second is 1e100.
         let mut g = Graph::new();
         let (x, y) = xy(&mut g);
         let p = g.var(Var::Param(0));
@@ -1047,8 +885,6 @@ mod tests {
         let v = g.mul(yka, c);
         let r = len2(&mut g, u, v);
         assert_eq!(order(&g, r), Order::Of(1));
-        // Products of real numbers (a form times each factor in turn) may
-        // be reordered, and one fixed product is equal to itself.
         let (xp, yp) = (g.mul(x, p), g.mul(y, p));
         let (xpa, ypb) = (g.mul(xp, a), g.mul(yp, b));
         let (u, v) = (g.mul(xpa, b), g.mul(ypb, a));
@@ -1069,21 +905,15 @@ mod tests {
             let s = turn_symmetry(&g, f);
             assert_eq!(s.order, Order::Of(n as u64), "{n}");
             if n > 1.0 {
-                // At least the real |n P - 2 pi| of the float pitch, and tiny.
                 let p = 2.0 * PI / n;
                 assert!(s.slack >= (n * p - TAU).abs() && s.slack < 1e-13, "{n}: {}", s.slack);
             }
         }
         let (twelve, eight) = (repeat_polar(&mut g, t, 12.0), repeat_polar(&mut g, t, 8.0));
-        // Two folds: each is off by its own error after a turn, which no
-        // one rotation of the point bounds.
         let both = g.min(twelve, eight);
         assert_eq!(order(&g, both), Order::Of(1));
-        // A fold whose pitch closes no circle (2 pi / 7.5) shows nothing.
         let odd = repeat_polar(&mut g, t, 7.5);
         assert_eq!(order(&g, odd), Order::Of(1));
-        // The angle itself turns with the point, and so does the fold's
-        // cell index (which tooth): only the fold is invariant.
         let (x, y) = xy(&mut g);
         let at = g.bin(BinOp::Atan2, y, x);
         let p = g.constant(2.0 * PI / 12.0);
@@ -1093,11 +923,6 @@ mod tests {
         assert_eq!([at, cell, folded].map(|f| order(&g, f)), [Order::Of(1), Order::Of(1), Order::Of(12)]);
     }
 
-    /// A ring of n teeth of pitch 2 about (cx, 0) whose stations run with
-    /// drive value `s` (`speed` mm of station per mm of s), as std's
-    /// path-repeat-at places a belt's teeth round a wrap: each a band of
-    /// the ring where cos of the station's phase is near 1, cut by the
-    /// wedge x < cx (the wrap's half). The cut ring and its teeth.
     fn ring(g: &mut Graph, n: f64, cx: f64, speed: f64, s: NodeId) -> (NodeId, NodeId) {
         let (x, y) = xy(g);
         let c = g.constant(cx);
@@ -1123,11 +948,6 @@ mod tests {
         (g.max(tooth, qx), tooth)
     }
 
-    /// The teeth of a ring that runs with its drive are carried by a turn
-    /// about its centre with the drive moved at the rate their phase gives
-    /// (the pitch radius, mm per radian); about another
-    /// centre, at a pitch that closes no circle, still, or with no drive,
-    /// nothing is.
     #[test]
     fn a_ring_of_teeth_running_with_its_drive_is_carried() {
         let mut g = Graph::new();
@@ -1140,13 +960,10 @@ mod tests {
             let (cut, tooth) = ring(&mut g, 20.0, cx, 1.0, s);
             let c = carried(&g, cut, [cx, 0.0], drive);
             let k = c.coupling.expect("carried");
-            // Phase 20 a - pi s: s moves r per radian of turn.
             let ([(d, cs)], n) = (&k.drives[..], 20.0) else { panic!("{:?}", k.drives) };
             let rate = -k.k.mid() / cs.mid();
             assert!(g.depends_on(*d, |v| v == Var::Param(0)) && k.k.lo <= n && n <= k.k.hi && (rate - r).abs() < 1e-12, "{k:?}");
             assert!(k.seam > 0.0 && k.seam < 1e-12, "{}", k.seam);
-            // Turned by b about the centre with u moved by rate b / 3: the
-            // same, in floats to their rounding.
             let tape = crate::tape::Tape::new(&g, tooth);
             let at = |u: f64| crate::eval::Ctx { t: 0.0, params: vec![u], t_span: None, p_spans: Default::default() };
             for i in 0..200 {
@@ -1164,8 +981,6 @@ mod tests {
         let zero = g.constant(0.0);
         let (still, _) = ring(&mut g, 20.0, 0.0, 1.0, zero);
         assert!(carried(&g, still, [0.0, 0.0], drive).coupling.is_none());
-        // cos(20 atan2(A y, A x) - s): carried for a constant A; not for A a
-        // value (a param), 0 somewhere, where atan2 is 0 and does not turn.
         let (x, y) = xy(&mut g);
         let teeth = |g: &mut Graph, a: NodeId| {
             let (ax, ay) = (g.mul(a, x), g.mul(a, y));

@@ -1,6 +1,3 @@
-//! `ink require`: failing claims with their witness, unknowns with where
-//! and what decides them, and which claims a file's own are (--own).
-
 use super::*;
 use serde_json::json;
 
@@ -132,11 +129,6 @@ fn failing_claims_fail_an_overlap_with_its_witness() {
 
 #[test]
 fn a_failed_clearance_gives_its_gap_and_a_failed_overlap_its_depth() {
-    // A 3 mm shank in a 6.2 mm hole: a true gap of 0.1, under the 0.2
-    // claimed. The gap is the witness pair's distance, at least the true
-    // one and under the clearance. Two balls of 10 at 15 apart overlap 5
-    // deep: the witness lies -value into both (field values), and depth is
-    // the overlap's, walked down from it to its middle, 2.5.
     let s = Scratch::new("gap");
     let m = s.model(
         "gap.ink",
@@ -155,8 +147,6 @@ fn a_failed_clearance_gives_its_gap_and_a_failed_overlap_its_depth() {
 
 #[test]
 fn assert_exits_3_when_a_claim_does_not_hold_and_0_when_all_do() {
-    // A script reads the exit status: 0 every claim holds, 3 answered with
-    // one that fails or is unknown, 1 an error (no answer).
     let s = Scratch::new("exit");
     let m = s.model("exit.ink", "(import \"std\")\n(body a (shape (sphere 10)))\n(require big (volume (shape-of a) > 1000))\n(require small (volume (shape-of a) < 1000))\n");
     let code = |args: &[&str]| s.ink(args).run().code;
@@ -167,10 +157,6 @@ fn assert_exits_3_when_a_claim_does_not_hold_and_0_when_all_do() {
 
 #[test]
 fn an_unknown_exact_claim_gives_an_undecided_cell_and_a_res_hint() {
-    // An unknown says where, as a failure does; one asked exactly (a range
-    // at its bound on the face x = 0.5, the box reading x as (x + 3 y) -
-    // 3 y, so its face and the bound share nothing to split at) is told
-    // what a res can decide, not to state an accuracy it refuses.
     let s = Scratch::new("at-bound");
     let m = s.model("at-bound.ink", "(import \"std\")\n(require at-bound (range x -1 0.5 (warp (box 1 1 1) (- (+ x (* 3 y)) (* 3 y)) y z)))\n");
     let d = ink(["require", &m]);
@@ -182,8 +168,6 @@ fn an_unknown_exact_claim_gives_an_undecided_cell_and_a_res_hint() {
 
 #[test]
 fn own_runs_only_the_files_claims_and_check_imports_says_where_each_is_written() {
-    // --own checks the claims written in the file, not the ones it imports
-    // (here a false one), and says so. The model rule relies on it.
     let s = Scratch::new("own");
     let base = s.model("own-base.ink", "(import \"std\")\n(body b (shape (box 10 10 10)))\n(require too-big (volume (shape-of b) > 2000))\n");
     let top = s.model("own-top.ink", "(import \"own-base.ink\" as base)\n(require fits (within (shape-of base.b) (-6 -6 -6) (6 6 6)))\n");
@@ -191,7 +175,6 @@ fn own_runs_only_the_files_claims_and_check_imports_says_where_each_is_written()
     let own: Vec<(String, bool, String)> =
         d["requirements"].as_array().unwrap().iter().map(|a| (a["name"].as_str().unwrap().into(), a["own"] == true, a["source"].as_str().unwrap().into())).collect();
     assert!(own == [("base.too-big".into(), false, format!("{base}:3")), ("fits".into(), true, format!("{top}:2"))], "{own:?}");
-    // With --imports, the claims its imports require too.
     let d = Ink::new(["require", &top, "--imports"]).any();
     let names: Vec<&str> = d["requirements"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
     assert!(names == ["base.too-big", "fits"] && d["all_yes"] == false && d.get("imported_not_run").is_none(), "--imports asks imported claims too: {}", pretty(&d));
@@ -204,8 +187,6 @@ fn own_runs_only_the_files_claims_and_check_imports_says_where_each_is_written()
 
 #[test]
 fn a_pin_raised_off_its_seat_is_not_seated() {
-    // examples/frames.ink with the plate's bore-top frame 100 mm up: the
-    // pin floats, and its seated probe fails (a tiny box passed here).
     let src = std::fs::read_to_string(root("examples/frames.ink")).unwrap();
     let (seat, aloft) = ("(at (move hole-x hole-y 4))", "(at (move hole-x hole-y 104))");
     assert!(src.contains(seat));
@@ -217,9 +198,6 @@ fn a_pin_raised_off_its_seat_is_not_seated() {
 
 #[test]
 fn a_bearing_afloat_above_its_shoulder_does_not_rest() {
-    // examples/frames.ink's 608 bearing (a 22 x 8 x 7 ring) on a
-    // seat 0.4 above the shoulder: the bearing floats in a bore closer than
-    // the accuracy, and its rests claim fails (the example's control).
     let s = Scratch::new("afloat");
     let m = s.model(
         "bearing-afloat.ink",
@@ -237,8 +215,6 @@ fn a_bearing_afloat_above_its_shoulder_does_not_rest() {
 
 #[test]
 fn an_overlapping_clearance_fails_with_value_and_gap_zero() {
-    // The pair's distance is not rounded up per coordinate where the two
-    // points are one: that gives 1.5e-323 beside a gap of 0.
     let s = Scratch::new("clearance-overlap");
     let m = s.model(
         "overlap.ink",
@@ -251,9 +227,6 @@ fn an_overlapping_clearance_fails_with_value_and_gap_zero() {
 
 #[test]
 fn a_probe_is_decided_up_to_the_arithmetics_rounding_of_a_surface() {
-    // docs/IR.md said a point within about 0.0025 of a surface is unknown;
-    // it is decided, exactly, down to the field's rounding: past a face
-    // fails a subset, inside holds, on it is outside.
     let s = Scratch::new("probe-near");
     let rows = |x: &str| {
         let m = s.model(
@@ -271,18 +244,12 @@ fn a_probe_is_decided_up_to_the_arithmetics_rounding_of_a_surface() {
 
 #[test]
 fn a_file_with_no_claims_says_so_and_guarantees_nothing() {
-    // It said all_proven: true, vacuously.
     let s = Scratch::new("no-claims");
     let m = s.model("none.ink", "(import \"std\")\n(body b (shape (sphere 2)))\n");
     let d = ink(["require", &m]);
     assert!(d["all_yes"].is_null() && d["all_proven"].is_null() && d["nothing_required"].is_string(), "{}", pretty(&d));
 }
 
-/// Two polygons' allowances in one claim, each asked at its own worst end:
-/// a box cut by polygon A lies in polygon B, its top `gap` below B's edge,
-/// each allowance about 1.1e-5. A grown and B shrunk meet at 1.5e-5 (not
-/// settled); every allowance at one end, low or high, leaves the gap open.
-/// At 3e-5 it holds.
 #[test]
 fn a_claim_reading_two_allowances_asks_each_at_its_own_worst_end() {
     let s = Scratch::new("two-allowances");
@@ -302,10 +269,6 @@ fn a_claim_reading_two_allowances_asks_each_at_its_own_worst_end() {
     assert_eq!(verdict(3e-5), "holds");
 }
 
-/// A box deep in a polygon built within its allowance, moved by a ranged
-/// param, fails: the point found in it is read over the allowance at its
-/// own value of the param, not over the param's whole range, where the box
-/// leaves the polygon. It was not settled.
 #[test]
 fn a_moving_box_deep_in_a_polygon_built_within_its_allowance_fails() {
     let s = Scratch::new("moving-in-allowance");
@@ -317,10 +280,6 @@ fn a_moving_box_deep_in_a_polygon_built_within_its_allowance_fails() {
     assert_eq!(statuses(&d)["moving-in"], "fails", "{}", pretty(&d));
 }
 
-/// A clearance between a polygon built within its allowance and a block
-/// 0.1 away fails at 0.11 and holds at 0.09: proven both ways, the shapes
-/// read at their smallest where it fails. It was not settled at 0.11 (a
-/// failing clearance had no point to find over the allowance).
 #[test]
 fn a_clearance_to_a_polygon_built_within_its_allowance_fails_where_it_is_short() {
     let s = Scratch::new("clearance-allowance");
@@ -333,10 +292,6 @@ fn a_clearance_to_a_polygon_built_within_its_allowance_fails_where_it_is_short()
     assert!(st["short"] == "fails" && st["clear"] == "holds", "{}", pretty(&d));
 }
 
-/// A record's number and the same number written are one number in a value
-/// claim: a record's thread depth 3.2 against a written 3.2 is a proven yes
-/// at <= 0 (it was a proven no: the record's the nearest double, the written
-/// the decimal, 1e-16 apart), and 3.25 a proven no.
 #[test]
 fn a_records_number_is_the_number_its_digits_write() {
     let s = Scratch::new("record-digits");
@@ -350,8 +305,6 @@ fn a_records_number_is_the_number_its_digits_write() {
     assert!(st["same"] == "holds" && st["sum"] == "holds" && st["other"] == "fails", "{}", pretty(&d));
 }
 
-/// A drafted polygon's claims at a point: each claim's verdict, or why the
-/// polygon is refused.
 fn drafted_verdicts(tag: &str, defs: &str, claims: &[(&str, &str)]) -> Result<std::collections::BTreeMap<String, String>, String> {
     let s = Scratch::new(tag);
     let mut text = format!("(import \"std\")\n{defs}\n(body part (shape (max f (slab-z -1 1))))\n");
@@ -368,14 +321,6 @@ fn drafted_verdicts(tag: &str, defs: &str, claims: &[(&str, &str)]) -> Result<st
 
 #[test]
 fn a_drafted_reflex_join_turning_in_past_its_allowance_is_not_read_wrong() {
-    // A shallow arc (radius 3.1e7) meets a
-    // line at a join turned in 1e-6 rad at z = 0, the 45 degree draft
-    // turning it in to 8.1e-6 at z = 0.001, two metres across. An
-    // unconditional 1e-5 rad tolerance read the join as convex: the line's
-    // half-plane cut the arc's material at (1100, 0.00115, 0.001), 3.9e-4
-    // inside its circle (the allowance 2.2e-4), read outside at accuracy 0;
-    // drafted the other way and reflected in z, the same geometry read it
-    // inside. It is read inside both ways, or refused.
     let pts = "(vec (vec 0 0 7.9999999999999996e-06) (vec 1000 0) (vec 2000 0.015000000000783664) (vec 2000 1000) (vec 0 1000))";
     let defs = format!("(def f (polygon {pts} (vec 45 0 0 0 0) 0 0.0013))\n(def g (warp (polygon {pts} (vec -45 0 0 0 0) -0.0013 0) x y (neg z)))");
     let p = "(probe 1100 0.00115 0.001)";
@@ -391,19 +336,11 @@ fn a_drafted_reflex_join_turning_in_past_its_allowance_is_not_read_wrong() {
 
 #[test]
 fn a_drafted_polygon_s_box_holds_its_moving_wall() {
-    // A square whose right wall leans out 45 degrees over z 0..0.1: clipped
-    // at the float 10.1, it would exclude (10.1, 5, 0.1), which is inside the
-    // wall in real arithmetic. The clipping box is rounded outward, so this
-    // probe must not be proven disjoint at accuracy 0.
     let defs = "(def f (polygon (vec (vec 0 0) (vec 10 0) (vec 10 10) (vec 0 10)) (vec 0 45 0 0) 0 0.1))";
     let v = drafted_verdicts("box-boundary", defs, &[("out", "(disjoint (probe 10.1 5 0.1) f)")]).unwrap();
     assert!(v["out"] != "holds", "{v:?}");
 }
 
-/// A straight polygon is built within its allowance of its drawn corners
-/// (1.4e-4 for a 1414 mm square): a point 2.5e-7 inside a corner 5e-7
-/// below the line through its neighbours, and one as far outside, are not
-/// settled at accuracy 0, never read the wrong way.
 #[test]
 fn a_straight_polygon_is_its_drawn_corners() {
     let defs = "(def f (polygon (vec (vec 0 0) (vec 500 -0.0000005) (vec 1000 0) (vec 1000 1000) (vec 0 1000))))";
@@ -413,11 +350,6 @@ fn a_straight_polygon_is_its_drawn_corners() {
     assert_eq!((v["in"].as_str(), v["out"].as_str()), ("unknown", "unknown"), "{v:?}");
 }
 
-/// A flanged sleeve's section, its corners rounded by quarter-turn arcs
-/// 0.024 across: a low term of an exact circle's sums can fall outside
-/// ink's range (-5.4e-101 here), and then every claim on the model reads
-/// unknown. A circle is written as bounds on its centre less its arc's end
-/// and on its radius, numbers of the arc's own size.
 #[test]
 fn an_exact_arc_writes_no_number_outside_ink_s_range() {
     let defs = "(def f (revolve-z (polygon (vec (vec 1.5875 0.0793751) (vec 1.666875 1e-07) (vec 3.9449375 1e-07 0.41421356) (vec 3.96875 0.0238126) (vec 3.96875 1.5636876 0.41421356) (vec 3.9449375 1.5875001) (vec 3.1988125 1.5875001 -0.41421356) (vec 3.175 1.6113126) (vec 3.175 6.1118751) (vec 2.936875 6.3500001) (vec 1.666875 6.3500001) (vec 1.5875 6.2706251)))))";
@@ -427,10 +359,6 @@ fn an_exact_arc_writes_no_number_outside_ink_s_range() {
 
 #[test]
 fn a_drafted_corner_off_its_neighbours_line_is_kept() {
-    // Drafted, a corner 5e-7 below the line through its neighbours (within
-    // 1e-7 of the 1414 mm diagonal) is within the profile's allowance: the
-    // point 2.5e-7 inside the drawn profile is not settled either way at
-    // accuracy 0, never read outside. So too with its far corners rounded.
     let p = "(probe 500 -2.4999999999999999e-07 0.5)";
     let (i, o) = (format!("(subset {p} f)"), format!("(disjoint {p} f)"));
     for (tag, defs) in [
@@ -442,13 +370,6 @@ fn a_drafted_corner_off_its_neighbours_line_is_kept() {
     }
 }
 
-/// A drafted section that changes within its span is refused, saying where:
-/// one whose construction changes near
-/// z = 0.0130 (two corners' walls crossing), a chamfer drafted 45 degrees
-/// that runs out at z = 0.7071, and a square 1e70 across rounded 0.1,
-/// whose round vanishes under its allowance. polygon's construction holds
-/// one construction over its span; the exact drafted builder, which cut
-/// its span where the construction changed, is gone.
 #[test]
 fn a_drafted_section_that_changes_within_its_span_is_refused() {
     let pts = "(vec (vec 0.029209085768858924 0.012671456905397274 0 0) (vec -8.581149304262623e-05 0.02682450207275581 0 0) (vec -0.006701061811055517 0.01742338768871102 0 0) (vec -0.012781097462207888 0.01327952064104351 0 0) (vec -0.020837383092469172 -0.003692253093367565 0 0) (vec -0.009568482445898521 -0.031182100045671863 0 0) (vec 0.03463492335699023 -0.015127474559352197 0 0) (vec 0.01884209069273787 -0.0020143964319454728 0 0)) (vec -20 0 -20 5 -20 -20 0 0)";
@@ -470,26 +391,16 @@ fn a_drafted_section_that_changes_within_its_span_is_refused() {
     }
 }
 
-/// A promise is taken only for its constants as computed for the query:
-/// at --param p=1e200 (fixed, or a range of one value) k = 0.001 + q / q
-/// is 0.001 (q overflows, inf / inf is 0), and the promise taken as
-/// written would guarantee a clearance between points 0.042 apart.
 #[test]
 fn a_promise_is_not_taken_where_its_params_overflow() {
     let f = fixture("promise-param-overflow.ink");
     assert_eq!(statuses(&ink(["require", &f, "--param", "p=1"]))["gap"], "fails");
-    // 1e200 is outside ink's range: unknown, never the false holds.
     for p in ["p=1e200", "p=1e200:1e200", "p=1:1e200"] {
         let s = statuses(&ink(["require", &f, "--param", p]));
         assert_eq!(s["gap"], "unknown", "--param {p}");
     }
 }
 
-/// A value over ranged params left unknown says where its proof stopped
-/// (the refinement limit: each ranged param halved 32 times) and where its
-/// hunt for a violation did (its cap), never that no halving decides it:
-/// narrower ranges prove it. It read "stays undecided however finely
-/// halved".
 #[test]
 fn a_value_left_unknown_says_where_its_proof_and_its_hunt_stopped() {
     let s = Scratch::new("value-limits");
@@ -509,16 +420,10 @@ fn a_value_left_unknown_says_where_its_proof_and_its_hunt_stopped() {
     assert!(hint.contains("refinement limit (32 halvings of each ranged param)") && !hint.contains("however finely"), "{hint}");
     assert!(a["hunt"]["cells"].as_u64().is_some_and(|n| n > 0) && a["hunt"]["stopped_by"] == "cap", "{}", pretty(a));
     assert!(hint.contains("without finding a certified violation, stopped at its cap"), "{hint}");
-    // Ranges as narrow as the 32 halvings reach prove it.
     let d = s.ink(["require", &model("narrow.ink", "0", "0 2.3283064365386963e-10")]).ok();
     assert_eq!(verdict(&d["requirements"][0]), "holds", "{}", pretty(&d));
 }
 
-/// `ink check` says what each claim will cost before it is asked, from
-/// what it knows cheaply: a thickness on coarse cells and a value are under
-/// a second on any machine, and a thickness on cells of a micron over a
-/// 100 mm box over ten minutes on any; a proof's cost, which no cheap look
-/// predicts, is counted by its budget and given no class.
 #[test]
 fn check_estimates_what_each_claim_will_cost() {
     let s = Scratch::new("cost");
@@ -544,9 +449,6 @@ fn check_estimates_what_each_claim_will_cost() {
     );
 }
 
-/// A cost estimate reads only what `ink check` surveys already, the
-/// bodies' surfaces: thicknesses of 30 shapes no body is (distinct spheres)
-/// are not counted, and say so, rather than sampled by check.
 #[test]
 fn a_cost_estimate_samples_nothing_check_does_not() {
     let s = Scratch::new("cost-unsurveyed");
@@ -560,10 +462,6 @@ fn a_cost_estimate_samples_nothing_check_does_not() {
     );
 }
 
-/// A claim's estimate is of what `ink require` will do with it: a value
-/// over a ranged param, or over the motion, is a search (not classed), not
-/// one evaluation; and a stoppable assert's estimates (its progress),
-/// after check, are check's.
 #[test]
 fn a_cost_estimate_is_of_what_assert_does_and_assert_says_the_same() {
     let s = Scratch::new("cost-ranged");
@@ -585,9 +483,6 @@ fn a_cost_estimate_is_of_what_assert_does_and_assert_says_the_same() {
     assert!(searched("c") && searched("moved") && cost("plain")["class"] == "under a second" && same, "check: {}\nassert: {}", pretty(&d["requirements"]), pretty(&said));
 }
 
-/// Cases are counted without overflow, at most as many as a run asks: 64
-/// text params with a case each are 2^64 combinations, which the run
-/// refuses. Set by --param, a param's cases are not asked.
 #[test]
 fn many_cases_are_counted_without_overflow() {
     let s = Scratch::new("cost-cases");
@@ -596,7 +491,7 @@ fn many_cases_are_counted_without_overflow() {
     let d = s.ink(["check", &m]).ok();
     let refused = d["requirements"][0]["cost_estimate"]["basis"].as_str().is_some_and(|b| b.contains("asked at most 257 times"));
     let e = s.ink(["require", &m]).err();
-    let mut pinned = vec!["check".to_string(), m.clone()];
+    let mut pinned = vec!["check".to_string(), m];
     for i in 0..64 {
         pinned.extend(["--param".to_string(), format!("n{i}=a")]);
     }
@@ -612,11 +507,6 @@ fn many_cases_are_counted_without_overflow() {
     );
 }
 
-/// A stoppable assert (INK_PROGRESS) is never slowed by its estimates: on
-/// a cold cache it computes no more than one without (counted as the
-/// answers each stores: the same), and its thickness, whose body no check
-/// has surveyed yet, is not classed; once `ink check` has surveyed it, the
-/// estimate is check's.
 #[test]
 fn a_stoppable_assert_surveys_nothing_for_its_estimates() {
     let s = Scratch::new("cost-cold");
@@ -719,7 +609,6 @@ fn physical_density_checks_values_and_the_whole_requested_band() {
     let data = s.model("data.ink", &format!("(import \"std\") (import \"material.ink\" as m) (def rho (* 1g/mm3 m.rho)) {cube}"));
     assert!(says_density(&s.ink(["require", &data]).err()));
 
-    // Density in the hollow centre of a part is never used.
     let shell =
         |r| s.model("shell.ink", &format!("(import \"std\") (body shell (shape (max (sphere 5) (- (sphere 3)))) (attr density (* 1g/mm3 (select (sphere {r}) 2700 0.0027))))"));
     s.ink(["check", &shell(2)]).ok();
@@ -736,16 +625,21 @@ fn physical_density_checks_values_and_the_whole_requested_band() {
     let why = d["requirements"][0]["unavailable"].as_str().unwrap();
     assert!(["rho=0.002..1.002", "density (g/mm^3)", "0.00000005..0.023", "unit"].iter().all(|t| why.contains(t)), "{why}");
     assert_eq!(d["requirements"][1]["status"], "fails");
-    // The CLI loads the midpoint before installing the requested band.
-    // Its bad density may only stop the claim that reads the density.
     let d = s.ink(["require", &band, "--param", "rho=0.01g/mm3:0.09g/mm3"]).any();
     assert_eq!(d["requirements"][0]["status"], "unknown");
     assert!(d["requirements"][0]["unavailable"].as_str().unwrap().contains("rho=0.01..0.09"));
     assert_eq!(d["requirements"][1]["status"], "fails");
 
-    // Density reaches a plausible value only outside the body.
     let m = s.model("peak.ink", r#"(import "std") (body b (shape (box 2 2 2)) (attr density (* 1g/mm3 (select (box 3 3 3) 1e-12 0.01))))"#);
     assert!(says_density(&s.ink(["check", &m]).err()));
+    let m = s.model("far-peak.ink", "(body sheet (shape (- x 1)) (attr density (select (- 2000 y) 0.001g/mm3 0)))");
+    s.ink(["check", &m]).ok();
+    let m = s.model("neg-far.ink", "(body sheet (shape (- x 1)) (attr density (select (- 2000 y) 0.001g/mm3 -0.001g/mm3)))");
+    assert!(says_density(&s.ink(["check", &m]).err()));
+    let m = s.model("outside-far.ink", "(body sheet (shape (- x 1)) (attr density (select (- 1 x) 0.001g/mm3 0)))");
+    assert!(says_density(&s.ink(["check", &m]).err()));
+    let m = s.model("zero-sheet.ink", "(body sheet (shape (- x 1)) (attr density 0))");
+    s.ink(["check", &m]).ok();
     let m = s.model("named.ink", "(import \"std\") (param rho 2700) (body part (shape (box 10 10 10)) (attr gross rho))");
     let d = s.ink(["mass", &m, "--density", "gross"]).err();
     let why = d["error"]["message"].as_str().unwrap();
@@ -825,8 +719,6 @@ fn a_moved_density_is_checked_by_the_claim_that_weighs_it() {
     assert_eq!(d["requirements"][0]["status"], "unknown");
     assert!(d["requirements"][0]["unavailable"].as_str().unwrap().contains("0.00000005..0.023"));
     assert_eq!(d["requirements"][1]["status"], "fails");
-    // A density the claim itself moves or turns is the same density: checked as where it was written (it
-    // answered yes at 10 kg, a thousand times the part).
     for k in [2, 3] {
         assert_eq!(d["requirements"][k]["status"], "unknown", "{}", pretty(&d["requirements"][k]));
         assert!(d["requirements"][k]["unavailable"].as_str().unwrap().contains("0.00000005..0.023"));

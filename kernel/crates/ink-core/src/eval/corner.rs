@@ -1,8 +1,6 @@
-//! Point values and bounds for corner reach.
-
 use super::context::Ctx;
 use super::gradient::eval_interval_grad;
-use super::point::{eval_grads, eval_point};
+use super::point::{eval_grads, eval_points};
 use super::range::eval_interval;
 use crate::V3;
 use crate::graph::{BinOp, UnOp, defined, div_f64};
@@ -10,17 +8,23 @@ use crate::interval::{self, I};
 use crate::tape::Tape;
 
 pub(super) fn corner_reach_point(ta: &Tape, tb: &Tape, ctx: &Ctx, r: f64, q: V3) -> f64 {
-    let ga = eval_grads(ta, ctx, &[q])[0];
-    let gb = eval_grads(tb, ctx, &[q])[0];
-    let na = (ga[1] * ga[1] + ga[2] * ga[2] + ga[3] * ga[3]).sqrt();
-    let nb = (gb[1] * gb[1] + gb[2] * gb[2] + gb[3] * gb[3]).sqrt();
-    let ra = r - ga[0];
-    let rb = r - gb[0];
-    let qa = [q[0] + rb * div_f64(gb[1], nb), q[1] + rb * div_f64(gb[2], nb), q[2] + rb * div_f64(gb[3], nb)];
-    let qb = [q[0] + ra * div_f64(ga[1], na), q[1] + ra * div_f64(ga[2], na), q[2] + ra * div_f64(ga[3], na)];
-    let am = eval_point(ta, ctx, qa);
-    let bm = eval_point(tb, ctx, qb);
-    defined(r - am.max(bm))
+    corner_reach_points(ta, tb, ctx, &[r], &[q])[0]
+}
+
+pub(super) fn corner_reach_points(ta: &Tape, tb: &Tape, ctx: &Ctx, r: &[f64], q: &[V3]) -> Vec<f64> {
+    let ga = eval_grads(ta, ctx, q);
+    let gb = eval_grads(tb, ctx, q);
+    let shift = |k: usize, g: [f64; 4]| {
+        let n = (g[1] * g[1] + g[2] * g[2] + g[3] * g[3]).sqrt();
+        let d = r[k] - g[0];
+        [q[k][0] + d * div_f64(g[1], n), q[k][1] + d * div_f64(g[2], n), q[k][2] + d * div_f64(g[3], n)]
+    };
+    let qa: Vec<V3> = (0..q.len()).map(|k| shift(k, gb[k])).collect();
+    let qb: Vec<V3> = (0..q.len()).map(|k| shift(k, ga[k])).collect();
+    let (mut am, mut bm) = (Vec::new(), Vec::new());
+    eval_points(ta, ctx, &qa, &mut am);
+    eval_points(tb, ctx, &qb, &mut bm);
+    (0..q.len()).map(|k| defined(r[k] - am[k].max(bm[k]))).collect()
 }
 
 fn prune_corner(t: &std::sync::Arc<Tape>, ctx: &Ctx, b: [I; 3]) -> std::sync::Arc<Tape> {
@@ -32,13 +36,10 @@ fn prune_corner(t: &std::sync::Arc<Tape>, ctx: &Ctx, b: [I; 3]) -> std::sync::Ar
     t.narrowed(&ch)
 }
 
-/// Sound box enclosing `q + (r - g.v) * (g.d / |g.d|)` over `q` (where `g.d / 0 = 0`),
-/// even when `|g.d|` contains `0` (at a crease/corner of a sub-shape).
-/// Uses the first-order centered form around `mid(q)` (`v_mid = eval_interval(sub, mid)`)
-/// so along a flat face `q[k]` and `-v * u[k]` cancel instead of doubling box width
-/// (e.g. a flush face where `reach == 0` stays tight on large boxes).
+/// A centred form about mid(q), so along a flat face q[k] and -v u[k] cancel
+/// instead of doubling the width. Sound where |g.d| holds 0 (g.d / 0 = 0).
 fn corner_shifted_box(sub: &Tape, ctx: &Ctx, q: [I; 3], r: I, g: interval::G) -> Option<[I; 3]> {
-    if !(g.v.lo.is_finite() && g.v.hi.is_finite() && g.d.iter().all(|c| c.lo.is_finite() && c.hi.is_finite())) {
+    if !(g.v.is_finite() && g.d.iter().all(|c| c.is_finite())) {
         return None;
     }
     let s2 = interval::add_o(interval::add_o(interval::un(UnOp::Square, g.d[0]), interval::un(UnOp::Square, g.d[1])), interval::un(UnOp::Square, g.d[2]));
@@ -47,16 +48,15 @@ fn corner_shifted_box(sub: &Tape, ctx: &Ctx, q: [I; 3], r: I, g: interval::G) ->
     let mid = [0, 1, 2].map(|k| (0.5 * (q[k].lo + q[k].hi)).clamp(q[k].lo, q[k].hi));
     let delta = [0, 1, 2].map(|k| interval::sub_o(q[k], I::point(mid[k])));
     let v_mid = eval_interval(sub, ctx, mid.map(I::point), None);
-    let dr_mid = (v_mid.lo.is_finite() && v_mid.hi.is_finite()).then(|| interval::sub_o(r, v_mid));
+    let dr_mid = v_mid.is_finite().then(|| interval::sub_o(r, v_mid));
     let mut out = [I::ENTIRE; 3];
     for k in 0..3 {
-        // |div_f64(g.d[k], n)| <= 1 + 2e-15 for every finite gradient vector
-        // (and 0 when n == 0 or n == inf), with the same sign as g.d[k].
+        // |g.d[k] / n| <= 1 + 2e-15 for every finite gradient (0 where n is 0 or inf).
         let mut u_lo: f64 = if g.d[k].lo >= 0.0 { 0.0 } else { -1.000000000001 };
         let mut u_hi: f64 = if g.d[k].hi <= 0.0 { 0.0 } else { 1.000000000001 };
         if n.lo > 0.0 && n.hi.is_finite() {
             let qn = interval::div_o(g.d[k], n);
-            if qn.lo.is_finite() && qn.hi.is_finite() {
+            if qn.is_finite() {
                 u_lo = u_lo.max(qn.lo);
                 u_hi = u_hi.min(qn.hi);
             }
@@ -78,7 +78,7 @@ fn corner_shifted_box(sub: &Tape, ctx: &Ctx, q: [I; 3], r: I, g: interval::G) ->
         } else {
             plain
         };
-        if !(c.lo.is_finite() && c.hi.is_finite()) {
+        if !c.is_finite() {
             return None;
         }
         out[k] = c;
@@ -86,11 +86,57 @@ fn corner_shifted_box(sub: &Tape, ctx: &Ctx, q: [I; 3], r: I, g: interval::G) ->
     Some(out)
 }
 
+/// Holds its tapes, so no other tape takes their address.
+struct Bound {
+    shapes: [std::sync::Arc<Tape>; 2],
+    ctx: Ctx,
+    at: [u64; 10],
+    reach: I,
+}
+
+struct Bounds {
+    kept: Vec<Bound>,
+    next: usize,
+}
+
+const BOUNDS_KEPT: usize = 32;
+
+thread_local! {
+    static BOUNDS: std::cell::RefCell<Bounds> = const { std::cell::RefCell::new(Bounds { kept: Vec::new(), next: 0 }) };
+}
+
 pub(super) fn corner_reach_interval(ta: &std::sync::Arc<Tape>, tb: &std::sync::Arc<Tape>, ctx: &Ctx, r: I, q: [I; 3], guard: I) -> I {
     if guard.lo >= 0.0 {
         return I::point(0.0);
     }
-    let reach = if q.iter().all(|c| c.lo.is_finite() && c.hi.is_finite()) && r.lo.is_finite() && r.hi.is_finite() {
+    let ends = [r, q[0], q[1], q[2], guard];
+    let at: [u64; 10] = std::array::from_fn(|k| if k % 2 == 0 { ends[k / 2].lo.to_bits() } else { ends[k / 2].hi.to_bits() });
+    let same = |b: &Bound| b.at == at && std::sync::Arc::ptr_eq(&b.shapes[0], ta) && std::sync::Arc::ptr_eq(&b.shapes[1], tb) && b.ctx.same(ctx);
+    if let Some(reach) = BOUNDS.with(|m| m.borrow().kept.iter().find(|b| same(b)).map(|b| b.reach)) {
+        return reach;
+    }
+    let before = super::fork::throttled_count();
+    let reach = corner_reach_bound(ta, tb, ctx, r, q, guard);
+    // A bound cut by the fork depth limit depends on the caller's depth: keeping it
+    // would hand it to a later caller without moving throttled_count().
+    if super::fork::throttled_count() == before {
+        BOUNDS.with(|m| {
+            let mut m = m.borrow_mut();
+            let b = Bound { shapes: [ta.clone(), tb.clone()], ctx: ctx.clone(), at, reach };
+            let next = m.next;
+            if m.kept.len() < BOUNDS_KEPT {
+                m.kept.push(b)
+            } else {
+                m.kept[next] = b
+            }
+            m.next = (next + 1) % BOUNDS_KEPT;
+        });
+    }
+    reach
+}
+
+fn corner_reach_bound(ta: &std::sync::Arc<Tape>, tb: &std::sync::Arc<Tape>, ctx: &Ctx, r: I, q: [I; 3], guard: I) -> I {
+    let reach = if q.iter().all(|c| c.is_finite()) && r.is_finite() {
         let ta_q = prune_corner(ta, ctx, q);
         let tb_q = prune_corner(tb, ctx, q);
         let ga = eval_interval_grad(&ta_q, ctx, q);
@@ -104,4 +150,59 @@ pub(super) fn corner_reach_interval(ta: &std::sync::Arc<Tape>, tb: &std::sync::A
         I::ENTIRE
     };
     if guard.hi < 0.0 { reach } else { interval::hull(reach, I::point(0.0)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::{Graph, Var};
+    use std::sync::Arc;
+
+    #[test]
+    fn throttled_corner_bound_is_not_cached() {
+        let mut g = Graph::new();
+        let x = g.var(Var::X);
+        let y = g.var(Var::Y);
+        let z = g.var(Var::Z);
+        let t = g.var(Var::T);
+        let fx = g.un(UnOp::Floor, x);
+        let half = g.constant(0.5);
+        let fz = g.un(UnOp::Floor, z);
+        let wz = g.bin(BinOp::Sub, z, fz);
+        let qz = g.bin(BinOp::Sub, wz, half);
+        let qz = g.un(UnOp::Abs, qz);
+        let fx_qz = g.bin(BinOp::Add, fx, qz);
+        let wx = g.bin(BinOp::Sub, x, fx);
+        let a_root = g.bin(BinOp::Add, fx_qz, wx);
+        let ta = Arc::new(Tape::new(&g, a_root));
+        let tb = Arc::new(Tape::new(&g, y));
+
+        let ft = g.un(UnOp::Floor, t);
+        let r_node = g.constant(1.0);
+        let neg_one = g.constant(-1.0);
+        let cr = g.corner_reach(a_root, y, r_node, neg_one);
+        let ft_cr = g.bin(BinOp::Add, ft, cr);
+        let wt = g.bin(BinOp::Sub, t, ft);
+        let root = g.bin(BinOp::Add, ft_cr, wt);
+        let outer_tape = Tape::new(&g, root);
+
+        let mut ctx = Ctx::new(1.0, vec![]);
+        ctx.t_span = Some((0.5, 1.5));
+        let bx = [I::new(0.5, 1.5), I::new(-0.1, 0.1), I::new(0.875, 1.125)];
+
+        BOUNDS.with(|m| {
+            m.borrow_mut().kept.clear();
+            m.borrow_mut().next = 0;
+        });
+        let before = super::super::fork::throttled_count();
+        let _ = eval_interval_grad(&outer_tape, &ctx, bx);
+        assert!(super::super::fork::throttled_count() > before, "expected inner corner_reach to throttle");
+        assert!(BOUNDS.with(|m| m.borrow().kept.is_empty()), "throttled corner bound must not be cached");
+
+        let before = super::super::fork::throttled_count();
+        let tight = corner_reach_interval(&ta, &tb, &ctx, I::point(1.0), bx, I::point(-1.0));
+        assert_eq!(super::super::fork::throttled_count(), before);
+        assert!(tight.is_finite(), "{tight:?}");
+        assert_eq!(BOUNDS.with(|m| m.borrow().kept.len()), 1);
+    }
 }

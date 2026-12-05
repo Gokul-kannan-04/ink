@@ -39,24 +39,44 @@ fn near(got: Option<f64>, want: f64) {
     assert!(got.is_some_and(|got| (got - want).abs() <= 1e-9 * want.abs()), "{got:?}, not {want}");
 }
 
+/// A design whose one rule is `ok`: |`what` on `on`| under `limit` `unit`.
+fn at_most(what: &str, on: &str, limit: f64, unit: &str) -> Design {
+    let rule = Rule { about: about("ok", ""), says: Says::Ordered(vec![Term::Size(about(what, on)), Term::Number(limit, unit.into())]), from: "test".into() };
+    Design { facts: vec![], rules: vec![rule] }
+}
+
+/// A deep-groove bearing record, either of which may locate the shaft, written as `name`.
+fn deep_groove(dir: &Path, name: &str) {
+    let record = r#"{"load-ratings": {"direction": "radial", "thrust": "double-direction", "C-N": 3300, "C0-N": 1370, "life-exponent": 3}}"#;
+    std::fs::write(dir.join(name), record).unwrap();
+}
+
+/// root/h/ba's axial load at t = 0 of design `src` written to `file`, and `ok` against 1e-10 N.
+fn axial_rating(file: &Path, src: &str) -> (Option<Verdict>, Fact) {
+    std::fs::write(file, src).unwrap();
+    let effort = load(file);
+    let moment = effort.at(0).unwrap();
+    let design = at_most("axial-load", "root/h/ba", 1e-10, "N");
+    let tools: &[&dyn Tool] = &[&moment];
+    let mut claims = Claims::new(&design, tools);
+    let fact = claims.answer(&about("axial-load", "root/h/ba"));
+    (claims.answer(&about("ok", "")).held, fact)
+}
+
 #[test]
 fn the_motor_gets_its_peak_torque_and_its_story_from_one_run() {
     let (effort, design) = (plug("arm.ink"), Design::default());
     let tools: &[&dyn Tool] = &[&effort];
     let mut claims = Claims::new(&design, tools);
 
-    // Loading the design and plugging the tool in start nothing; nor does a question it does not offer.
     let none = Some(Verdict::NotAvailable(Unavailable::NoSource));
     assert_eq!(claims.answer(&about("peak-torque", "root/j")).held, none);
     assert_eq!(claims.answer(&about("mass", ARM)).held, none);
     assert_eq!(claims.answer(&about("peak-force", ARM)).held, none, "the joint turns: it has no force");
     assert_eq!(effort.runs(), 0);
 
-    // The number is the printed one, as a size, in N mm. The story: an estimate, at the span's two ends and
-    // 40 middles, nothing left out, no band.
     let torque = claims.answer(&about("peak-torque", ARM));
-    // Its band: either way what the arm's proven mass, centre and inertia can move it (no body is read
-    // round here), and upward the 4% a peak between the moments may be read low by.
+    // Band: the arm's proven mass bounds either way, plus OFF_LINE upward.
     let mass = -PRINTED.0 - torque.band.unwrap().0;
     assert!(mass > 0.0 && mass < 0.01 * -PRINTED.0, "{torque:?}");
     near(torque.value, -PRINTED.0);
@@ -69,7 +89,6 @@ fn the_motor_gets_its_peak_torque_and_its_story_from_one_run() {
     assert!(torque.from == "ink effort on root" && torque.notes[0].starts_with("inverse dynamics of the rigid mechanism"), "{torque:?}");
     assert_eq!(effort.runs(), 1);
 
-    // A second fact of the same motion, and a second round of asking, read the run already made.
     let speed = claims.answer(&about("speed-at-peak-torque", ARM));
     near(speed.value, PRINTED.1);
     assert_eq!((speed.unit.as_str(), speed.strength, &speed.covers), ("deg/s", torque.strength, &torque.covers));
@@ -126,20 +145,18 @@ fn motor_ok(design: &Design, by_hand: bool) -> (Fact, usize) {
 
 #[test]
 fn the_solver_starts_only_when_the_formula_leaves_the_torque_open() {
-    // The formula settles it (105.9 N mm held level, under 150): the solver never starts. Nothing was proven:
-    // the answer rests on the weight and the lever as stated.
+    // By hand 105.9 N mm, under 150: settled without the solver, resting on the stated weight and lever.
     let design = sketch(Some(weight()));
     let (ok, runs) = motor_ok(&design, true);
     assert_eq!((ok.held, ok.strength, runs), (Some(Verdict::Yes), None, 0));
     near(Some(ok.terms[0].1), 0.108 * 9.81 * 100.0);
 
-    // No formula: the solver answers, and the yes carries its story.
     let (ok, runs) = motor_ok(&design, false);
     assert_eq!((ok.held, ok.strength, runs), (Some(Verdict::Yes), Some(Strength::Estimated), 1));
     assert_eq!(ok.covers, [("t".to_string(), Covers::These(PRINTED.2 + 2))]);
     near(Some(ok.terms[0].1), -PRINTED.0);
 
-    // A formula that cannot be worked out (nothing states the weight) leaves it open: the solver answers.
+    // Nothing states the weight: the formula is open.
     let (ok, runs) = motor_ok(&sketch(None), true);
     assert_eq!((ok.held, ok.strength, runs), (Some(Verdict::Yes), Some(Strength::Estimated), 1));
 }
@@ -153,7 +170,6 @@ fn a_band_across_the_limit_goes_on_to_the_solver() {
     let (ok, runs) = motor_ok(&design, true);
     assert_eq!((ok.held, ok.strength, runs), (Some(Verdict::Yes), Some(Strength::Estimated), 1));
     near(Some(ok.terms[0].1), -PRINTED.0);
-    // A band clear of the limit is the answer, and the solver is not started.
     let design = sketch(Some(Fact { band: Some((0.9, 1.2)), ..weight() }));
     assert_eq!(motor_ok(&design, true).1, 0);
 }
@@ -174,12 +190,11 @@ fn what_the_solver_read_loosely_is_left_out() {
     // where their ratings may cross their efforts inside a step. Each is left out of that actuator's facts alone.
     assert!(slow.left_out.is_empty(), "{:?}", slow.left_out);
     let mut left = |on: &str| claims.answer(&about("peak-torque", on)).left_out;
-    // Said as every answer from moments says a step that is not covered (ink_lang::motion::not_followed).
     let fast = left("root/fast/s/output");
     assert!(fast.len() == 1 && fast[0].starts_with("not settled between the moments read, over t 0.409") && fast[0].contains(ink_lang::motion::MODEL_GAP), "{fast:?}");
     let quick = left("root/quick/s/output");
     assert!(quick.len() == 1 && quick[0].contains("over 3 steps from t "), "{quick:?}");
-    // The gate's hinge has no effort limits: it is no actuator, and nothing is offered on it.
+    // No effort limits: no actuator.
     assert_eq!(claims.answer(&about("peak-torque", "root/gate/leaf")).held, Some(Verdict::NotAvailable(Unavailable::NoSource)));
     assert_eq!(effort.runs(), 1);
 }
@@ -214,7 +229,6 @@ fn a_design_with_no_span_is_read_at_one_moment_and_one_with_no_gravity_lacks_it(
     let (effort, design) = (arm_without("(t-span 0 2s)"), Design::default());
     let level = Claims::new(&design, &[&effort]).answer(&about("peak-torque", ARM));
     assert!(level.value.is_some_and(|v| (v - 105.9).abs() < 0.1), "{level:?}");
-    // No motion was asked: there is no between, and its band is what its proven masses allow either way.
     assert_eq!((&level.covers, level.strength), (&vec![("t".to_string(), Covers::One)], Some(Strength::Estimated)));
     assert!(level.band.is_some_and(|(lo, hi)| lo < 105.948 && 105.948 < hi && hi - lo < 0.02 * 105.948), "{level:?}");
 
@@ -244,7 +258,6 @@ fn a_parts_torque_rating_is_answered_by_the_solver() {
     // Against a motor of 100 N mm: no. Its speed at that peak, 139.3 deg/s, under 30 rpm (180 deg/s): yes.
     assert_eq!(claims.answer(&about("weak-motor", ARM)).held, Some(Verdict::No));
     assert_eq!(claims.answer(&about("motor-speed", ARM)).held, Some(Verdict::Yes));
-    // The requirement is no, decided by the rating that fails; and all of it came from one run.
     let all = claims.answer(&about("motor-ok", ""));
     assert_eq!((all.held, all.strength, effort.runs()), (Some(Verdict::No), Some(Strength::Estimated), 1));
 }
@@ -307,13 +320,10 @@ fn each_moment_read_gives_its_torque_and_speed() {
     let mass = band.1 - first.value.unwrap();
     assert!(mass > 0.0 && mass < 0.01 * -PRINTED.0, "{first:?}");
     near(Some(band.0), first.value.unwrap() - mass + ink_dynamics::OFF_LINE * PRINTED.0);
-    // Its speed, and as its band every speed from there to the next moment's.
     let speed = at(0, "speed", ARM);
     near(speed.value, 45.0 * std::f64::consts::PI);
     near(speed.band.map(|b| b.1), 45.0 * std::f64::consts::PI);
     assert!(speed.unit == "deg/s" && speed.band.is_some_and(|b| b.0 < b.1 && b.0 == at(1, "speed", ARM).value.unwrap()), "{speed:?}");
-    // What it does not offer: a force on a joint that turns, anything on another part, a peak (the run's own),
-    // a torque on a frame the arm does not have.
     let none = Some(Verdict::NotAvailable(Unavailable::NoSource));
     assert_eq!((at(0, "force", ARM).held, at(0, "torque", "root/j").held, at(0, "peak-torque", ARM).held), (none, none, none));
     assert_eq!((at(0, "torque", &format!("{ARM} missing")).held, at(0, "torque", &format!("{ARM} shaft")).held), (none, none));
@@ -328,6 +338,32 @@ fn each_moment_read_gives_its_torque_and_speed() {
     // 0.0548358 s (sin theta = I pi^2 / m g L).
     let at_t: f64 = most.notes[0].strip_prefix("at t = ").and_then(|t| t.parse().ok()).unwrap_or(f64::NAN);
     assert!((at_t - 0.0548358).abs() < 1e-7 && effort.runs() == 1, "{:?}", most.notes[0]);
+}
+
+/// A load rated on a frame of a joint's part is the joint's reaction across and along the joint's own axis,
+/// however the frame turns: tests/data/frame-torque.ink's frame `other-axis` has its z across the joint's y, and
+/// with gravity along y too (3 m/s^2) the arm, held by no supports, pushes both ways. At t = 0 it is level and at
+/// rest in angle, turning at pi^2/4 rad/s: by hand, its 108 g weighs 1.0595 N across and 0.324 N along y, and
+/// is pulled 0.0658 N in at its 100 mm centre, 1.0615 N across in all. Read along the frame's z they would be
+/// 0.331 N across and 1.0595 N along.
+#[test]
+fn a_load_on_a_turned_frame_is_the_joints_across_and_along_its_axis() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let src = std::fs::read_to_string(dir.join("frame-torque.ink")).unwrap();
+    let tilted = src.replace("(gravity 0 0 -9.81m/s2)", "(gravity 0 -3m/s2 -9.81m/s2)").replace("(attr ratings (read-json \"frame-torque.json\"))", "");
+    assert!(!tilted.contains("read-json") && tilted.contains("-3m/s2"), "{tilted}");
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("frame-loads.ink");
+    std::fs::write(&file, tilted).unwrap();
+    let (effort, design) = (load(&file), Design::default());
+    let moment = effort.at(0).unwrap();
+    let tools: &[&dyn Tool] = &[&moment];
+    let mut claims = Claims::new(&design, tools);
+    let mut fact = |what: &str, on: &str| claims.answer(&about(what, on));
+    let frame = format!("{ARM} other-axis");
+    let (across, along) = (fact("radial-load", &frame), fact("axial-load", &frame));
+    assert!(across.value.is_some_and(|v| (v - 1.0615).abs() < 0.01) && across.notes.iter().any(|n| n.contains("across its axis")), "{across:?}");
+    assert!(along.value.is_some_and(|v| (v - 0.324).abs() < 0.003) && along.notes.iter().any(|n| n.contains("along its axis")), "{along:?}");
+    assert_eq!((across.value, along.value), (fact("radial-load", ARM).value, fact("axial-load", ARM).value));
 }
 
 /// A speed is the written motion's: it needs no mass and no gravity, and starts no run. An effort is given
@@ -360,7 +396,6 @@ fn a_speed_needs_no_mass_and_a_body_without_one_blocks_only_the_efforts_it_would
     // The arm with its mass: the torque `ink effort` prints for arm.ink, to the digit. The bodies without
     // one are on other joints and change nothing of it.
     near(Claims::new(&design, &[&effort]).answer(&about("peak-torque", ARM)).value, -PRINTED.0);
-    // The two a massless body moves on: no torque, at a moment or as a peak, and which body.
     for on in ["root/k/arm", "root/c/arm"] {
         for fact in [at(0, "torque", on), Claims::new(&design, &[&effort]).answer(&about("peak-torque", on))] {
             assert_eq!((fact.held, fact.value, fact.strength), (lacks, None, None), "{fact:?}");
@@ -369,7 +404,6 @@ fn a_speed_needs_no_mass_and_a_body_without_one_blocks_only_the_efforts_it_would
         assert!(at(5, "speed", on).value.is_some());
     }
 
-    // No gravity declared: every speed still, as it was; no effort.
     let effort = arm_without("(gravity 0 0 -9.81m/s2)");
     let moment = effort.at(0).unwrap();
     near(Claims::new(&design, &[&moment]).answer(&about("speed", ARM)).value, 45.0 * std::f64::consts::PI);
@@ -399,7 +433,6 @@ fn a_run_is_over_the_span_asked_and_refuses_a_ranged_param_it_reads() {
     assert_eq!(Claims::new(&design, &[&last]).answer(&about("speed", ARM)).notes[0], "at t = 0.1");
     assert!(moments != PRINTED.2 + 2 && effort.at(moments).is_none(), "{moments}");
 
-    // The arm's length as a param, asked from 150 to 250 mm: its weight and so its torque read it.
     let arm = include_str!("../../examples/arm.ink");
     let long = arm.replace("(body arm (shape (move (box 200 20 10) 100 0 0))", "(param long 200)\n(body arm (shape (move (box long 20 10) (/ long 2) 0 0))");
     assert_ne!(long, arm);
@@ -429,11 +462,9 @@ fn a_refused_effort_does_not_take_the_speed_with_it() {
         let tool = effort.at(moment).unwrap();
         Claims::new(&design, &[&tool]).answer(&about(what, place))
     };
-    // Some moment's torque is refused, and its speed is a number.
     let refused = (0..).map_while(|m| effort.at(m).map(|_| m)).find(|&m| at(m, "torque").open()).expect("a refused moment");
     assert_eq!(at(refused, "torque").held, Some(Verdict::NotSettled(Unsettled::Undecided)));
     assert!(at(refused, "speed").value.is_some_and(|v| v > 1.0), "{:?}", at(refused, "speed"));
-    // The rating, a speed of at most 1 deg/s, over the motion: no.
     let tools: &[&dyn Tool] = &[&tables, &effort];
     let moments = |m: usize| effort.at(m).map(|tool| Box::new(tool) as Box<dyn Tool + '_>);
     let (free, _) = over(&design, &about("free-speed", "root/j/arm"), "t", tools, 1, &moments);
@@ -469,8 +500,7 @@ fn a_supports_share_and_a_joints_load_are_offered_at_each_moment() {
         assert_eq!((share.unit.as_str(), share.held, share.strength, &share.covers), ("N", None, Some(Strength::Estimated), &vec![("t".to_string(), Covers::One)]));
         assert_eq!(share.notes[0], "at t = 0");
         assert_eq!(share.notes[1], "its share of what root/s/pan carries, by statics: (supports root/s/pan root/s/ba root/s/bb root/s/th)");
-        // As good as the masses under it: what each body's measured moments, within their proven bounds, can
-        // move it, the same either way (the pan's and the block's, under 1% here).
+        // The masses' proven bounds, symmetric, under 1% here.
         let (value, band) = (share.value.unwrap(), share.band.unwrap());
         let reach = value - band.0;
         assert!(reach > 0.0 && reach < 0.01 * value && (band.1 - value - reach).abs() < 1e-9 * value, "{share:?}");
@@ -484,16 +514,224 @@ fn a_supports_share_and_a_joints_load_are_offered_at_each_moment() {
     printed(low.value, "24.6478");
     printed(high.value, "25.7436");
     printed(high.value.zip(low.value).map(|(h, l)| h - l), "1.0959");
-    // A radial bearing carries nothing along its axis, the thrust bearing nothing across.
     assert_eq!((fact("axial-load", "root/s/ba").value, fact("radial-load", "root/s/th").value), (Some(0.0), Some(0.0)));
     // The bearings turn as the pan does: 90 sin(pi t) degrees is 90 pi deg/s at the start.
     near(fact("speed", "root/s/bb").value, 90.0 * std::f64::consts::PI);
-    // The pan's own part: its reaction is held by the supports the design names.
     let own = fact("radial-load", "root/s/pan");
     assert_eq!(own.value, Some(0.0));
     assert!(own.notes[1].starts_with("what root/s/pan carries is held by its supports, which the design names"), "{:?}", own.notes);
-    // What is no load, and a place that is neither a support nor a joint's part, are not offered.
     assert_eq!(fact("tilt", "root/s/ba").held, Some(Verdict::NotAvailable(Unavailable::NoSource)));
     assert_eq!(fact("radial-load", "root/s/camera").held, Some(Verdict::NotAvailable(Unavailable::NoSource)));
     assert_eq!(start.measures(), Some(Worse::More));
+}
+
+/// A motor's pinion driving a rack, which turns an output pinion held by 50 N mm, between radial loads
+/// of 1e18 N and -1e18 N through the output's axis (ink-dynamics' `rack_train`). Their sum rounds the
+/// 50 N mm away: read alone, the motor's reaction, its mesh's tension and the moment of its reaction
+/// about a frame across its axis are some newtons; with the pair each reads 0. A rating under half of
+/// what each is alone is a no alone, and with the pair not settled, never a yes: each fact carries its
+/// rounding (the reaction's sums' and what each balance's rounding moves it by through the couplings).
+#[test]
+fn a_load_a_tension_and_a_moment_across_the_axis_carry_their_rounding() {
+    let src = |pair: bool| {
+        let pair = if pair { "(load a root/tr/o (force 0 1e18N 0)) (load b root/tr/o (force 0 -1e18N 0))" } else { "" };
+        format!(
+            r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
+            (body pinion (shape (subtract (extrude-z (involute-gear-2d 20 1 20 0) -4 4) (cylinder-z 2 20))) (attr density 7.85g/cm3)
+              (frame side (axes (origin 0 0 10) (x 1 0 0) (z 0 1 0))))
+            (body rack (shape (max (extrude-z (involute-rack-2d 1 20 0) -4 4) (slab-x -100 100) (- -4 y))) (attr density 7.85g/cm3))
+            (assembly (train (a 0))
+              (instance m pinion (at (move 0 10 0)) (turn z a) (effort-limits -1000N*mm 1000N*mm))
+              (instance r rack (at) (slide x (* (/ (* pi 20) 360) a)))
+              (instance o pinion (at (move 40 10 0)) (turn z a))
+              (relate m r (rack-mesh 20 1 20 0 0.5))
+              (relate o r (rack-mesh 20 1 20 0 0.5)))
+            (assembly root (instance tr (train (* 90 (/ t 1s)))))
+            (load l0 root/tr/o (torque 0 0 50N*mm))
+            {pair}"#
+        )
+    };
+    let side = "root/tr/m side";
+    let asked = [("radial-load", "root/tr/m", "N"), ("tension", "root/tr/m", "N"), ("torque", side, "N*mm")];
+    let facts = |pair: bool| {
+        let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rack-pair-{pair}.ink"));
+        std::fs::write(&file, src(pair)).unwrap();
+        let effort = load(&file);
+        let moment = effort.at(0).unwrap();
+        let design = Design::default();
+        let tools: &[&dyn Tool] = &[&moment];
+        let mut claims = Claims::new(&design, tools);
+        asked.map(|(what, on, _)| claims.answer(&about(what, on)))
+    };
+    let alone = facts(false);
+    let paired = facts(true);
+    for (((what, on, unit), alone), paired) in asked.iter().zip(&alone).zip(&paired) {
+        let size = alone.value.map(f64::abs).unwrap_or_else(|| panic!("{what} on {on}: {alone:?}"));
+        assert!(size > 1.0, "{what} on {on} alone: {alone:?}");
+        assert!(paired.value.is_some_and(|v| v.abs() < 1e-6 * size), "{what} on {on}: the pair reads it 0: {paired:?}");
+        let rating = |pair: bool| {
+            let design = at_most(what, on, size / 2.0, unit);
+            let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rack-pair-{pair}.ink"));
+            let effort = load(&file);
+            let moment = effort.at(0).unwrap();
+            let tools: &[&dyn Tool] = &[&moment];
+            Claims::new(&design, tools).answer(&about("ok", "")).held
+        };
+        assert_eq!(rating(false), Some(Verdict::No), "{what} on {on} alone: {alone:?}");
+        let held = rating(true);
+        assert!(held.is_some_and(|v| v.open()), "{what} on {on} with the pair: {held:?}, {paired:?}");
+    }
+}
+
+/// A belt's driven pulley with a 12 mm steel hole 12 mm off its axis, turning steadily at 6000 rpm with no
+/// load, its weight across its shaft, the belt losing 15% (ink-dynamics' spin_band.rs: `(tension ...)` is
+/// unknown under 100.027 N and fails under 100.01 N). Read with the pulley round, its spans pull 100 N; its
+/// weight's moment about the axis turns the power through the belt each way and moves them by up to some
+/// 0.018 N. The tension fact read the round 100 N within its rounding alone, and a rating under 100.01 N
+/// was a yes at a moment; it carries the departure's band, and is not. So too over a span the caller
+/// gives (a command's --t-span) where the file has none: the band was read as if at no span.
+#[test]
+fn a_tension_fact_carries_what_a_pulley_read_round_may_move_it() {
+    let src = r#"(import "std") (gravity 0 -9.81m/s2 0) {span}
+        (body rotor (shape (cylinder-z 4 30)) (attr density 7.85g/cm3))
+        (body disc (shape (cylinder-z 20 6)) (attr density 2.7g/cm3))
+        (body holed (shape (subtract (cylinder-z 20 6) (move (cylinder-z 6 10) 12 0 0))) (attr density 7.85g/cm3))
+        (body shaft (shape (move (cylinder-z 4 120) 0 0 60)) (attr density 7.85g/cm3))
+        (assembly (motor (a 0))
+          (instance rotor rotor (at) (turn z a) (effort-limits -4000N*mm 4000N*mm))
+          (instance pulley disc (at (move 0 0 110) (frame-of rotor))))
+        (assembly spindle (instance shaft shaft) (instance pulley holed (at (move 0 0 110))))
+        (assembly (drive (a 0))
+          (instance m (motor a))
+          (instance s spindle (at (move 100 0 0)) (turn z a))
+          (relate m/pulley s/pulley (belt-drive 20 20 100N 0.85)))
+        (assembly root (instance d (drive (* 36000 (/ t 1s)))))"#;
+    for in_file in [true, false] {
+        let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("holed-pulley-{in_file}.ink"));
+        std::fs::write(&file, src.replace("{span}", if in_file { "(t-span 0 1s)" } else { "" })).unwrap();
+        let effort = match in_file {
+            true => load(&file),
+            false => {
+                let mut view = ModelView::load_in(&REGISTRY, &file, &[], 0.0).unwrap_or_else(|e| panic!("{}", e.message));
+                view.set_motion(Some((0.0, 1.0))).unwrap();
+                plugged(view, "root").unwrap()
+            }
+        };
+        let on = "root/d/s/pulley";
+        let design = at_most("tension", on, 100.01, "N");
+        let moments = effort.steps().len();
+        assert!(moments > 1, "{moments}");
+        for k in 0..moments {
+            let moment = effort.at(k).unwrap();
+            let tools: &[&dyn Tool] = &[&moment];
+            let mut claims = Claims::new(&design, tools);
+            let fact = claims.answer(&about("tension", on));
+            let (value, band) = (fact.value.unwrap_or_else(|| panic!("{fact:?}")), fact.band.unwrap_or_else(|| panic!("{fact:?}")));
+            assert!((value - 100.0).abs() < 0.02 && band.1 > 100.01, "span in the file {in_file}, moment {k}: {fact:?}");
+            let held = claims.answer(&about("ok", "")).held;
+            assert!(held != Some(Verdict::Yes), "span in the file {in_file}, moment {k}: {held:?}, {fact:?}");
+        }
+    }
+}
+
+/// A shaft on two deep-groove bearings 80 mm apart (their record's thrust double-direction: either may
+/// locate the shaft), 1e-6 N across it at their middle (its rounding far under 1e-10 N) and some thrust
+/// along it. Statics gives the thrust to
+/// the pair, not to either: each one's axial load is between none and all of it. Under 1e-9 N it was read
+/// as none (rounding), and with 2e-10 N along the shaft a rating of 1e-10 N held on each; it is not
+/// settled, and with no thrust it holds.
+#[test]
+fn a_locating_bearings_tiny_thrust_is_not_read_as_none() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    deep_groove(dir, "deep-groove-located.json");
+    let src = |thrust: &str| {
+        format!(
+            r#"(import "std") (gravity 0 0 0)
+            (body bearing (shape (subtract (cylinder-z 11 7) (cylinder-z 4 8))) (attr mass 12g) (attr spec (read-json "deep-groove-located.json")) (frame load (at)))
+            (body shaft (shape (move (cylinder-z 4 100) 0 0 40)) (attr mass 40g))
+            (assembly (holder (a 0))
+              (instance ba bearing (at))
+              (instance bb bearing (at (move 0 0 80)))
+              (instance shaft shaft (at) (turn z a))
+              (supports shaft ba bb))
+            (assembly root (instance h (holder 0)))
+            (load side root/h/shaft (force 0 -1e-6N {thrust}) (at (move 0 0 40)))"#
+        )
+    };
+    let rating = |thrust: &str| axial_rating(&dir.join(format!("located-{thrust}.ink")), &src(thrust));
+    let (held, fact) = rating("0N");
+    assert_eq!(held, Some(Verdict::Yes), "{fact:?}");
+    let (held, fact) = rating("2e-10N");
+    assert!(held.is_some_and(|v| v.open()), "{held:?}: {fact:?}");
+    assert!(fact.band.is_some_and(|b| b.1 >= 2e-10), "{fact:?}");
+}
+
+/// The shaft of `a_locating_bearings_tiny_thrust_is_not_read_as_none`, its second bearing tilted 0.05 deg
+/// (inside the split's alignment), between moments of 1e18 N mm and -1e18 N mm across it: their sum is
+/// read as nothing, within the rounding of sums of 1e18. Through the tilted bearing a moment across the
+/// shaft pulls along it (1 N mm: some 1e-5 N), so the locating thrust carries the moment's rounding too,
+/// not the force's alone (none here): a rating of 1e-10 N on the locating bearing is not settled.
+/// Untilted it holds.
+#[test]
+fn a_tilted_bearings_locating_thrust_carries_the_moments_rounding() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    deep_groove(dir, "deep-groove-tilted.json");
+    let rating = |tilt: f64| {
+        let src = format!(
+            r#"(import "std") (gravity 0 0 0)
+            (body bearing (shape (subtract (cylinder-z 11 7) (cylinder-z 4 8))) (attr mass 12g) (attr spec (read-json "deep-groove-tilted.json")) (frame load (at)))
+            (body shaft (shape (move (cylinder-z 4 100) 0 0 40)) (attr mass 40g))
+            (assembly (holder (a 0))
+              (instance ba bearing (at))
+              (instance bb bearing (at (move 0 0 80) (rot-x {tilt})))
+              (instance shaft shaft (at) (turn z a))
+              (supports shaft ba bb))
+            (assembly root (instance h (holder 0)))
+            (load a root/h/shaft (torque 1e18N*mm 0 0))
+            (load b root/h/shaft (torque -1e18N*mm 0 0))"#
+        );
+        axial_rating(&dir.join(format!("tilted-{tilt}.ink")), &src)
+    };
+    let (held, fact) = rating(0.0);
+    assert_eq!(held, Some(Verdict::Yes), "{fact:?}");
+    let (held, fact) = rating(0.05);
+    assert!(held.is_some_and(|v| v.open()), "{held:?}: {fact:?}");
+    assert!(fact.value == Some(0.0) && fact.band.is_some_and(|b| b.1 > 1e-6), "{fact:?}");
+}
+
+/// A locating bearing whose shaft is pulled along its axis by its own weight and by a load of exactly
+/// that weight back: its thrust reads as none, yet the shaft's measured mass is known only to a band,
+/// and that band moves the thrust. The axial load carries it, as it does where the thrust is read.
+#[test]
+fn a_locating_bearing_with_no_thrust_carries_its_masses_band() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    deep_groove(dir, "deep-groove-weighed.json");
+    let fact = |back: &str| {
+        let src = format!(
+            r#"(import "std") (gravity 0 0 -9.81m/s2)
+            (body bearing (shape (subtract (cylinder-z 11 7) (cylinder-z 4 8))) (attr mass 12g) (attr spec (read-json "deep-groove-weighed.json")) (frame load (at)))
+            (body shaft (shape (move (cylinder-z 4 100) 0 0 40)) (attr density 7.85g/cm3))
+            (assembly (holder (a 0))
+              (instance ba bearing (at))
+              (instance bb bearing (at (move 0 0 80)))
+              (instance shaft shaft (at) (turn z a))
+              (supports shaft ba bb))
+            (assembly root (instance h (holder 0)))
+            {back}"#
+        );
+        let file = dir.join(format!("weighed-{}.ink", back.is_empty()));
+        std::fs::write(&file, src).unwrap();
+        let effort = load(&file);
+        let moment = effort.at(0).unwrap();
+        let design = Design::default();
+        let tools: &[&dyn Tool] = &[&moment];
+        Claims::new(&design, tools).answer(&about("axial-load", "root/h/ba"))
+    };
+    let read = fact("");
+    let (weight, band) = (read.value.unwrap(), read.band.unwrap());
+    let masses = band.1 - weight;
+    assert!(weight > 0.3 && masses > 1e-5, "{read:?}");
+    let back = fact(&format!("(load back root/h/shaft (force 0 0 {weight:e}N) (at (move 0 0 40)))"));
+    assert!(back.value.is_some_and(|v| v.abs() <= 1e-9), "{back:?}");
+    assert!(back.band.is_some_and(|b| b.1 >= 0.5 * masses), "{back:?}");
 }

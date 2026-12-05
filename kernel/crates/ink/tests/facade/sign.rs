@@ -1,8 +1,4 @@
-//! One membership rule (ink_core::sign, docs/CORE.md), read alike by every
-//! part that asks which side of a shape a point is on: a point is inside
-//! where the field is below 0; a 0 is not inside, a region the field reads
-//! as 0 is air, and a 0 the field keeps one sign around is no surface.
-
+use ink::claims::{AssertReport, ClaimOptions, Evidence, Status, run_asserts};
 use ink::eval::Ctx;
 use ink::graph::{Graph, NodeId, UnOp, Var};
 use ink::tape::Tape;
@@ -16,7 +12,13 @@ fn at0() -> Ctx {
     Ctx::new(0.0, vec![])
 }
 
-/// A box about `c`, `h` from it each way: max over the axes of |v - c| - h.
+fn check(src: &str, name: &str) -> AssertReport {
+    let doc = ink::load_str(src, name, Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
+    let ctx = doc.ctx(&[], 0.0).unwrap();
+    let mut v = ink::view::ModelView::new(doc, ctx);
+    run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap()
+}
+
 fn cube(g: &mut Graph, c: [f64; 3], h: [f64; 3]) -> NodeId {
     let faces: Vec<NodeId> = (0..3)
         .map(|k| {
@@ -35,8 +37,6 @@ fn tape(g: &Graph, f: NodeId) -> Arc<Tape> {
     Arc::new(Tape::new(g, f))
 }
 
-/// A 40 mm cube hollowed to 20 mm, its hollow read as 0 (`(min 0 f)`)
-/// inside the outer box: air the field reads as 0.
 fn zero_hollow(g: &mut Graph) -> NodeId {
     let outer = cube(g, [0.0; 3], [20.0; 3]);
     let inner = cube(g, [0.0; 3], [10.0; 3]);
@@ -47,8 +47,6 @@ fn zero_hollow(g: &mut Graph) -> NodeId {
     g.max(outer, capped)
 }
 
-/// Two halves of a 20 mm cube meeting flush on x = 0: 0 across it inside
-/// the material.
 fn split_cube(g: &mut Graph) -> NodeId {
     let b = cube(g, [0.0; 3], [10.0; 3]);
     let x = g.var(Var::X);
@@ -67,8 +65,6 @@ fn air_the_field_reads_as_0_is_a_void() {
 
 #[test]
 fn a_pocket_flush_with_a_cell_face_seals_no_void() {
-    // A cube with a 4 mm pocket whose mouth lies on its top face, which is
-    // a face of the count's cells: the field is 0 across the mouth.
     for top in [7.0, 15.0, 31.0, 63.0] {
         let mut g = Graph::new();
         let outer = cube(&mut g, [top / 2.0; 3], [top / 2.0; 3]);
@@ -98,8 +94,6 @@ fn a_zero_sheet_in_air_is_no_wall() {
 
 #[test]
 fn a_subset_is_of_what_b_holds_not_what_it_reads_as_0() {
-    use ink::claims::Status::*;
-    use ink::claims::{ClaimOptions, run_asserts};
     let src = "(import \"std\")
         (def a (move (box 2 2 2) 10 0 0))
         (def b (min 0 (sphere 1)))
@@ -107,18 +101,13 @@ fn a_subset_is_of_what_b_holds_not_what_it_reads_as_0() {
         (require in-b (subset a b))
         (require in-sphere (subset a (sphere 1)))
         (require ball-in-b (subset (sphere 0.5) b))";
-    let doc = ink::load_str(src, "subset", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-    let ctx = doc.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(doc, ctx);
-    let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
+    let r = check(src, "subset");
     let s: Vec<_> = r.asserts.iter().map(|a| (a.name.as_str(), a.check.status)).collect();
-    assert_eq!(s, [("apart", Holds), ("in-b", Fails), ("in-sphere", Fails), ("ball-in-b", Holds)]);
+    assert_eq!(s, [("apart", Status::Holds), ("in-b", Status::Fails), ("in-sphere", Status::Fails), ("ball-in-b", Status::Holds)]);
 }
 
 #[test]
 fn faces_meeting_flush_inside_the_material_are_meshed_only_with_a_report() {
-    // The 0 between the halves reads as air (nothing shows it has no
-    // thickness): a wall drawn there is reported.
     let mut g = Graph::new();
     let f = split_cube(&mut g);
     let (m, u) = mesh::mesh_checked(&tape(&g, f), &at0(), [-10.0; 3], [10.0; 3], 1.0, mesh::Limit::GRID, 0.0).unwrap();
@@ -126,14 +115,12 @@ fn faces_meeting_flush_inside_the_material_are_meshed_only_with_a_report() {
     assert!(inner == 0 || u.cells > 0, "{inner} vertices on the 0 inside the material, unreported");
 }
 
-/// Names seen and unseen on a shape's surface, at 128 cells across.
 fn names(g: &Graph, f: NodeId, lo: [f64; 3], hi: [f64; 3]) -> (Vec<u32>, Vec<(u32, usize, usize)>) {
     feature::surface_names(&tape(g, f), &at0(), lo, hi, 128.0)
 }
 
 #[test]
 fn a_face_however_small_is_seen() {
-    // A sphere 2 um across beside a box: a sign change at that size.
     let mut g = Graph::new();
     let b = cube(&mut g, [-20.0, 0.0, 0.0], [5.0; 3]);
     let terms: Vec<NodeId> = [(Var::X, 20.12345), (Var::Y, 0.12345), (Var::Z, 0.12345)]
@@ -157,8 +144,6 @@ fn a_face_however_small_is_seen() {
 
 #[test]
 fn a_name_only_on_a_zero_inside_the_material_is_not_seen() {
-    // An insert filling its pocket exactly: 0 across their faces, negative
-    // either side.
     let mut g = Graph::new();
     let b = cube(&mut g, [0.0; 3], [10.0; 3]);
     let insert = cube(&mut g, [0.0; 3], [2.0; 3]);
@@ -172,7 +157,6 @@ fn a_name_only_on_a_zero_inside_the_material_is_not_seen() {
 
 #[test]
 fn a_slice_reads_zeros_by_the_rule() {
-    // Air read as 0 is a hole; a 0 inside the material, drawn, is reported.
     let mut g = Graph::new();
     let f = zero_hollow(&mut g);
     assert_eq!(query::slice(&tape(&g, f), &at0(), 2, 0.0, [-20.0; 3], [20.0; 3], 1.0).len(), 2);
@@ -182,7 +166,6 @@ fn a_slice_reads_zeros_by_the_rule() {
     assert!(loops.len() == 1 || !open.is_empty(), "{} loops, unreported", loops.len());
 }
 
-/// A model loaded from source (std imported), and its first body's tape.
 fn body(src: &str) -> (ink::lang::Doc, Arc<Tape>) {
     let doc = ink::load_str(&format!("(import \"std\") {src}"), "sign", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
     let t = tape(&doc.g, doc.bodies[0].shape);
@@ -191,8 +174,6 @@ fn body(src: &str) -> (ink::lang::Doc, Arc<Tape>) {
 
 #[test]
 fn air_read_as_0_wider_than_the_samples_stays_air() {
-    // A slit 1.5 mm wide whose air reads exactly 0, sampled 1 mm apart:
-    // its centre's neighbours are inside, but nearer they read 0.
     let mut g = Graph::new();
     let b = cube(&mut g, [0.0; 3], [10.0; 3]);
     let x = g.var(Var::X);
@@ -210,8 +191,6 @@ fn air_read_as_0_wider_than_the_samples_stays_air() {
 
 #[test]
 fn a_zero_in_air_beside_a_surface_is_not_seen() {
-    // fake-face reads 0 on x = c, positive either side; a real face lies
-    // 1e-5 mm from it.
     let (doc, t) = body("(body part (shape (max (box 20 20 20) (min (tag fake-face (max (- x 0.12345) (* -2 (- x 0.12345)))) (+ (- x 0.12345) 0.00001)))))");
     let fake = doc.g.tag_names.iter().position(|n| n == "fake-face").unwrap() as u32;
     let (seen, _) = feature::surface_names(&t, &at0(), [-10.0; 3], [10.0; 3], 128.0);
@@ -228,24 +207,15 @@ fn material_bounds_leave_out_air_read_as_0() {
 
 #[test]
 fn a_subset_of_what_reads_0_leaves_the_model_valid() {
-    // Into a constant 0 and a param read as 0: no number enters the model
-    // (the question is a's inside and b's outside, not a field shifted).
-    use ink::claims::Status::*;
-    use ink::claims::{ClaimOptions, run_asserts};
     let src =
         "(import \"std\") (param air 0) (def a (box 2 2 2)) (require into-empty (subset a 0)) (require into-air (subset a air)) (require normal (subset (sphere 0.5) (sphere 1)))";
-    let doc = ink::load_str(src, "subset-0", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-    let ctx = doc.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(doc, ctx);
-    let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
+    let r = check(src, "subset-0");
     let s: Vec<_> = r.asserts.iter().map(|a| (a.name.as_str(), a.check.status)).collect();
-    assert_eq!(s, [("into-empty", Fails), ("into-air", Fails), ("normal", Holds)]);
+    assert_eq!(s, [("into-empty", Status::Fails), ("into-air", Status::Fails), ("normal", Status::Holds)]);
 }
 
 #[test]
 fn a_0_where_air_wedges_meet_is_air_and_where_blocks_meet_is_material() {
-    // min(0, |x + y| / 2 - |x - y|): air read as 0 in two wedges meeting
-    // on the z axis; -min(|x|, |y|): four blocks meeting there flush.
     let mut g = Graph::new();
     let (x, y) = (g.var(Var::X), g.var(Var::Y));
     let (s, d) = (g.add(x, y), g.sub(x, y));
@@ -277,23 +247,13 @@ fn four_blocks_meeting_flush_mesh_and_slice_as_one_or_say_so() {
 
 #[test]
 fn a_subset_reads_a_where_its_material_lies() {
-    // b reads 0 everywhere: max(a, -b) is never below 0, so its own reach
-    // is the default window, which a 2 mm cube at x = 1000 lies outside.
-    use ink::claims::Status::*;
-    use ink::claims::{ClaimOptions, run_asserts};
     let src = "(import \"std\") (def a (move (box 2 2 2) 1000 0 0)) (require contains (subset a 0))";
-    let doc = ink::load_str(src, "far", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-    let ctx = doc.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(doc, ctx);
-    let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
-    assert_eq!(r.asserts[0].check.status, Fails, "{:?}", r.asserts[0].check);
+    let r = check(src, "far");
+    assert_eq!(r.asserts[0].check.status, Status::Fails, "{:?}", r.asserts[0].check);
 }
 
 #[test]
 fn air_read_as_0_no_bound_shows_is_never_filled_unreported() {
-    // A 0.4 mm slit read as 0, and a 4 mm one whose field cancels
-    // ((x + y) - x - y, 0 in real numbers, loose in bounds), sampled 1 mm
-    // apart: neither is shown a join, so each is air or reported.
     for (src, half) in [("(min 0 (- 0.2 (abs x)))", 4.0), ("(min 0 (+ (- 2 (abs x)) (* 16 (- (- (+ x y) x) y))))", 6.0)] {
         let (_, t) = body(&format!("(body p (shape (max (box {w} {w} {w}) {src})))", w = 2.0 * half));
         let open = ink::sign::drawn(&t, &at0(), &[[0.0; 3]], &mut [0.0], None);
@@ -316,9 +276,6 @@ fn an_undecided_saddle_face_centre_reaches_the_mesh_report() {
 
 #[test]
 fn a_0_with_nothing_beside_it_shown_is_reported_whatever_its_width() {
-    // Air read as 0 half a nanometre wide, or 0.05 mm wide 100 km out:
-    // nothing near shows air beside the sample, and its 0 has volume, so
-    // each is reported (never read as material).
     for (src, p) in [("(min 0 (- 0.25e-9 (abs x)))", [0.0; 3]), ("(min 0 (- 0.025 (abs x)))", [0.0, 1e8, 0.0])] {
         let (_, t) = body(&format!("(body p (shape {src}))"));
         let mut v = [ink::eval::eval_point(&t, &at0(), p)];
@@ -334,9 +291,6 @@ fn a_0_with_nothing_beside_it_shown_is_reported_whatever_its_width() {
 
 #[test]
 fn a_0_a_crossing_s_halving_reads_reaches_the_mesh_report() {
-    // No sample of the grid is on x + y = 3.25; the first halving of the
-    // edge (3, 0, 0)..(4, 0, 0) reads (3.25, 0, 0): on air read as 0 a
-    // picometre wide, reported; on an angled join, material, not.
     for (src, reported) in [("(min 0 (- 1e-12 (abs (- (+ x y) 3.25))))", true), ("(neg (* 0.125 (abs (- (+ x y) 3.25))))", false)] {
         let (_, t) = body(&format!("(body p (shape (max (box 7.8125 7.8125 7.8125) {src})))"));
         let (_, u) = mesh::mesh_checked(&t, &at0(), [-4.0; 3], [4.0; 3], 1.0, mesh::Limit::GRID, 0.0).unwrap();
@@ -346,8 +300,6 @@ fn a_0_a_crossing_s_halving_reads_reaches_the_mesh_report() {
 
 #[test]
 fn faces_one_float_apart_leave_air_that_is_reported_not_filled() {
-    // Air between x = 1 and the next float: a sample at x = 1 reads 0, inside
-    // either side a few billionths away. Nothing shows its 0 has no width.
     let (_, t) = body("(body p (shape (max (box 7.5 7.5 7.5) (min (- x 1) (- 1.0000000000000002 x)))))");
     let (_, open) = query::slice_checked(&t, &at0(), 2, 0.3, [-4.0; 3], [4.0; 3], 1.0);
     assert!(open.iter().any(|p| p[0] == 1.0), "{open:?}");
@@ -355,8 +307,6 @@ fn faces_one_float_apart_leave_air_that_is_reported_not_filled() {
 
 #[test]
 fn a_mark_s_report_does_not_depend_on_its_region_s_scale() {
-    // The same region, its field scaled by 100: the same marks, the same
-    // undecided saddle centre (0.5, 0.5, 0) reported.
     let (_, g) = body("(body p (shape (- (* 0.01 (abs (- (+ x y) 1))) (abs (- x y)))))");
     let got: Vec<(usize, usize)> = [1, 100]
         .iter()
@@ -372,11 +322,6 @@ fn a_mark_s_report_does_not_depend_on_its_region_s_scale() {
 #[test]
 #[ignore = "slow: owed for a change to the mesher's crossings or sweeps (a CPU budget, not an answer)"]
 fn a_sweep_meshes_in_seconds() {
-    // Halving its crossings lands on exact 0s of its near-linear field:
-    // each is read by its neighbours, not a proof over the field (each
-    // proved, it ran past 60 s on 4 threads and was killed). Its cost is
-    // the CPU of a process meshing it alone, not the time it takes, which a
-    // machine busy with other work stretches (38.9 s against 30 under load).
     if std::env::var_os("INK_SWEEP_ALONE").is_some() {
         let doc = ink::load_str(&std::fs::read_to_string(Path::new(ROOT).join("benchmarks/19-spline-sweep-loft.ink")).unwrap(), "duct", Path::new(ROOT)).unwrap();
         let f = doc.bodies.iter().find(|b| b.name == "duct").unwrap().shape;
@@ -392,15 +337,11 @@ fn a_sweep_meshes_in_seconds() {
     assert!(ok && cpu < SWEEP_CPU_S, "{cpu:.1} CPU s (ok: {ok})");
 }
 
-/// The most CPU seconds the sweep's mesh takes on 4 threads, its load and
-/// the test harness's start included: about 5 (2026-11-17); proved at each
-/// 0, it took past 240 (60 s on 4 threads).
+// ~5 CPU s on 4 threads (2026-11-17); >240 CPU s if every zero crossing is proved.
 const SWEEP_CPU_S: f64 = 60.0;
 
 #[test]
 fn a_join_on_a_brick_s_face_is_read_past_it_by_the_whole_field() {
-    // -|x|'s brick over x >= 0 holds -x, which reads air past x = 0 where
-    // the whole field reads material: the join at 0 is material, no surface.
     let mut g = Graph::new();
     let x = g.var(Var::X);
     let nx = g.neg(x);
@@ -411,8 +352,6 @@ fn a_join_on_a_brick_s_face_is_read_past_it_by_the_whole_field() {
     let mut v = [0.0];
     assert!(ink::sign::drawn(&brick, &at0(), &[[0.0; 3]], &mut v, Some((within, &whole))).is_empty());
     assert_eq!(v[0], ink::sign::SOLID);
-    // Flush joins on a brick boundary (the grid starts at -8: x = 0 is
-    // one), meshed: no wall, or one reported.
     for src in ["(neg (abs x))", "(min x (neg x))", "(neg (square x))", "(max (select x x (* -2 x)) (select (neg x) (* -2 x) x))"] {
         let (_, t) = body(&format!("(body p (shape (max (box 14 14 14) {src})))"));
         let (m, u) = mesh::mesh_checked(&t, &at0(), [-7.0; 3], [7.0; 3], 1.0, mesh::Limit::GRID, 0.0).unwrap();
@@ -423,30 +362,20 @@ fn a_join_on_a_brick_s_face_is_read_past_it_by_the_whole_field() {
 
 #[test]
 fn a_subset_s_range_is_checked_where_a_lies() {
-    // b reads 0 everywhere, so max(a, -b) is never below 0 and reaches
-    // nothing; a, a cube 2e9 mm out, is past CORE's range: unknown, as its
-    // search reads a's reach.
-    use ink::claims::Status::*;
-    use ink::claims::{ClaimOptions, run_asserts};
     let src = "(import \"std\") (def a (move (box 2 2 2) 2000000000 0 0)) (require contained (subset a 0) (accuracy 0.05))";
-    let doc = ink::load_str(src, "far-range", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-    let ctx = doc.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(doc, ctx);
-    let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
+    let r = check(src, "far-range");
     let c = &r.asserts[0].check;
-    assert!(c.status == Unknown && c.accuracy.is_none(), "{c:?}");
+    assert!(c.status == Status::Unknown && c.accuracy.is_none(), "{c:?}");
 }
 
 #[test]
 fn pieces_meeting_flush_mesh_as_one_solid_with_nothing_unresolved() {
-    // Joins inside the material (halves, a box on a box, a head on a
-    // shank, an inlay, four blocks) and a pocket whose mouth is flush with
-    // its face: no wall drawn, and no cell left undecided where they meet.
     for src in [
         "(min (move (box 10 20 20) -5 0 0) (move (box 10 20 20) 5 0 0))",
         "(min (move (box 20 20 10) 0 0 5) (move (box 10 10 10) 0 0 15))",
         "(min (extrude-z (circle-2d 3) 0 20) (extrude-z (circle-2d 6) 20 24))",
         "(min (subtract (box 20 20 20) (box 10 10 10)) (box 10 10 10))",
+        ring_inlaid("(extrude-z (circle-2d 5) 0 5)").as_str(),
         "(max (box 20 20 20) (neg (min (abs x) (abs y))))",
         "(subtract (move (box 40 40 10) 20 20 5) (move (box 20 20 5) 20 20 7.5))",
     ] {
@@ -458,12 +387,48 @@ fn pieces_meeting_flush_mesh_as_one_solid_with_nothing_unresolved() {
     }
 }
 
+fn ring_inlaid(disk: &str) -> String {
+    format!("(min (subtract (extrude-z (circle-2d 10) 0 5) (extrude-z (circle-2d 5) 0 5)) {disk})")
+}
+
+#[test]
+fn a_gap_at_a_curved_join_however_thin_is_reported() {
+    for disk in ["(extrude-z (circle-2d 4.999999999999999) 0 5)", "(move (extrude-z (circle-2d 5) 0 5) 1e-15 0 0)"] {
+        let (doc, t) = body(&format!("(body p (shape {}))", ring_inlaid(disk)));
+        let ctx = doc.ctx(&[], 0.0).unwrap();
+        let (_, u) = mesh::mesh_checked(&t, &ctx, [-10.5, -10.5, -0.5], [10.5, 10.5, 5.5], 0.37, mesh::Limit::GRID, 0.0).unwrap();
+        assert!(u.cells > 0, "{disk}: {u:?}");
+    }
+}
+
+#[test]
+fn a_box_across_a_curved_join_is_inside_outright_and_across_a_gap_only_to_the_accuracy() {
+    let src = format!(
+        "(import \"std\")
+        (def q (move (box 4 4 2) 5 0 2.5))
+        (require flush (subset q {}))
+        (require ulp (subset q {}))
+        (require aside (subset q {}))
+        (require wide (subset q {}))
+        (require sphere (subset (move (box 2 2 2) 5 0 0) (min (subtract (box 16 16 16) (sphere 5)) (sphere 5))))",
+        ring_inlaid("(extrude-z (circle-2d 5) 0 5)"),
+        ring_inlaid("(extrude-z (circle-2d 4.999999999999999) 0 5)"),
+        ring_inlaid("(move (extrude-z (circle-2d 5) 0 5) 1e-15 0 0)"),
+        ring_inlaid("(extrude-z (circle-2d 4.8) 0 5)"),
+    );
+    let r = check(&src, "curved");
+    let held = |name: &str| {
+        let c = &r.asserts.iter().find(|a| a.name == name).unwrap().check;
+        match &c.evidence {
+            Evidence::Empty(p) if c.status == Status::Holds => Some(p.exact),
+            _ => None,
+        }
+    };
+    assert_eq!([held("flush"), held("sphere"), held("ulp"), held("aside"), held("wide")], [Some(true), Some(true), Some(false), Some(false), None]);
+}
+
 #[test]
 fn pieces_meeting_flush_are_decided_as_coarsely_as_apart_ones() {
-    // A peg in a flush pocket's mouth is apart exactly, as one clear of a
-    // solid plate; a cube across a flush join is inside to the accuracy at
-    // the cells a cube in one piece is.
-    use ink::claims::{ClaimOptions, Evidence, Status, run_asserts};
     let src = "(import \"std\")
         (def pocket (subtract (move (box 40 40 10) 20 20 5) (move (box 20 20 5) 20 20 7.5)))
         (def peg (move (box 4 4 4) 20 20 10))
@@ -472,10 +437,7 @@ fn pieces_meeting_flush_are_decided_as_coarsely_as_apart_ones() {
         (require mouth-turned (disjoint (rotate-x peg 30) (rotate-x pocket 30)))
         (require across (subset (box 4 4 4) two))
         (require within (subset (box 4 4 4) (box 20 10 10)))";
-    let doc = ink::load_str(src, "flush", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-    let ctx = doc.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(doc, ctx);
-    let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
+    let r = check(src, "flush");
     let proof = |name: &str| {
         let c = &r.asserts.iter().find(|a| a.name == name).unwrap().check;
         let Evidence::Empty(p) = &c.evidence else { panic!("{name}: {c:?}") };
@@ -483,33 +445,20 @@ fn pieces_meeting_flush_are_decided_as_coarsely_as_apart_ones() {
         (p.exact, p.res)
     };
     assert!(proof("mouth").0 && proof("mouth-turned").0, "apart outright");
-    assert!(!proof("across").0 && proof("across").1 == proof("within").1, "{:?} {:?}", proof("across"), proof("within"));
+    assert!(proof("across").0 && proof("across").1 == proof("within").1, "{:?} {:?}", proof("across"), proof("within"));
 }
 
 #[test]
 fn a_min_of_values_tied_at_0_shows_no_join() {
-    // max(0, floor(z + 0.5)) is 0 throughout |z| < 0.5, a region of air
-    // read as 0, and so are two tags of 0: min(x, it) is air on x > 0, so
-    // half the box is not in it. Both of a min's branches reading 0 there,
-    // neither may be passed over as never picked.
-    use ink::claims::Status::*;
-    use ink::claims::{ClaimOptions, run_asserts};
     for shape in ["(min x (max 0 (floor (+ z 0.5))))", "(min x (max (tag a 0) (tag b 0)))"] {
         let src = format!("(import \"std\") (require half-air (subset (box 2 2 0.2) {shape}))");
-        let doc = ink::load_str(&src, "tied", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-        let ctx = doc.ctx(&[], 0.0).unwrap();
-        let mut v = ink::view::ModelView::new(doc, ctx);
-        let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
-        assert_eq!(r.asserts[0].check.status, Fails, "{shape}: {:?}", r.asserts[0].check);
+        let r = check(&src, "tied");
+        assert_eq!(r.asserts[0].check.status, Status::Fails, "{shape}: {:?}", r.asserts[0].check);
     }
 }
 
 #[test]
 fn a_groove_read_as_0_keeps_no_sign_through_a_negation() {
-    // -max(0, |x - 0.5| - 0.2) is 0 in a slot 0.4 wide, below 0 either side:
-    // max(0, g) is never inside, but its negation is inside only off the
-    // slot, so it does not keep one sign. Cut into a cube's top, the groove
-    // falls between samples a mm apart: reported, not passed as drawn.
     let mut g = Graph::new();
     let x = g.var(Var::X);
     let (h, w, zero) = (g.constant(0.5), g.constant(0.2), g.constant(0.0));
@@ -530,10 +479,6 @@ fn a_groove_read_as_0_keeps_no_sign_through_a_negation() {
 
 #[test]
 fn a_negation_changes_sign_the_other_way_only_where_its_0_has_no_volume() {
-    // a = min(x, max(0, |x - 0.5| - 0.2)): inside for x < 0, then 0 or above
-    // (once from inside to not along x), but 0 in a slot at x 0.3..0.7
-    // between parts above 0; -a is inside on x 0..0.3 and 0.7..1 with air
-    // between: two changes along x, not one the other way.
     let mut g = Graph::new();
     let x = g.var(Var::X);
     let (h, w, zero) = (g.constant(0.5), g.constant(0.2), g.constant(0.0));

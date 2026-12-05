@@ -77,11 +77,11 @@
 (require tight-hinge-moves (min-thickness (air-around tight 2) > 0.5))
 
 ; A bar leaning 60 degrees, round in section. Its underside and end lean
-; at most 30 degrees past vertical. The full-segment proof is undecided
-; where the curved underside meets the end cap.
+; at most 30 degrees past vertical. Where the straight underside meets
+; the round end, each probe passes the end of the bar's axis: its paths
+; are read on both sides of that point.
 (def bar (max (extrude-x (- (segment-distance-at here2 (vec 0 -5) (vec -20 30)) 3) -20 20) (neg z)))
 (body bar (shape bar) (attr material "petg"))
-; expect-status: bar-overhangs unknown
 (require bar-overhangs (empty (overhangs bar 0 limit step)))
 
 ; A cable tunnel: a block with a channel through it along y, 8 mm wide,

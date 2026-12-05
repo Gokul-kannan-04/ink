@@ -1,21 +1,21 @@
-use super::bodies::{path_numbers, strip};
+use super::bodies::{path_numbers, strip, weigh};
 use super::couplings::belt_pieces;
 use super::kinematics::{nums, partials, placement, xf_entries};
 use super::sampling::Tracker;
 use super::spin::{about_axis, known_round, own_round, round_part, spin, spun, turning};
 use super::{
-    Actuator, Applied, Balancing, Body, Coordinate, Coupled, End, Group, Input, M3, MadeRound, Model, NO_MASS, Num, Reaction, Rides, Sets, Speed, SpinCentre, States, V3, mv,
+    Actuator, Applied, Balancing, Body, Coordinate, Coupled, End, FLOAT, Group, Input, M3, MadeRound, Model, NO_MASS, Num, ROUNDING, Reaction, Rides, Sets, Speed, SpinCentre,
+    States, Turn, V3, mv,
 };
 use ink_carried::Carried;
 use ink_core::graph::{Graph, Node, NodeId, Var};
 use ink_core::v3::{dot, norm};
 use ink_lang::view::ModelView;
 use ink_lang::{Doc, InkError, Value};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-/// The placement in the world of what instance path `path` places, from
-/// an item under it: its links down to it composed.
 fn path_placement(v: &mut ModelView, items: &[ink_lang::Item], path: &str) -> Option<ink_lang::Xf> {
     let (it, i) = items.iter().find_map(|it| Some((it, it.links.iter().position(|l| l.path == path)?)))?;
     let mut x = v.doc.identity();
@@ -25,10 +25,6 @@ fn path_placement(v: &mut ModelView, items: &[ink_lang::Item], path: &str) -> Op
     Some(x)
 }
 
-/// A reaction's frame in the world (Reaction): the target's, the world's;
-/// a path's joint's, its WHERE moved by its motion (the links above it,
-/// then its placement without the child's own below it: Joint::below);
-/// else its placement.
 pub(super) fn path_frame(v: &mut ModelView, items: &[ink_lang::Item], target: &str, path: &str) -> Option<[NodeId; 12]> {
     if path == target {
         let id = v.doc.identity();
@@ -51,8 +47,6 @@ pub(super) fn path_frame(v: &mut ModelView, items: &[ink_lang::Item], target: &s
     Some(xf_entries(&x))
 }
 
-/// The joint at instance path `path`: whether it turns, and its axis in the world at the view's moment, a
-/// point on it and its direction.
 pub(crate) fn joint_axis(v: &mut ModelView, items: &[ink_lang::Item], target: &str, path: &str) -> Option<(bool, V3, V3)> {
     let joint = items.iter().flat_map(|it| &it.links).find(|l| l.path == path)?.joint.as_ref()?;
     let (turn, axis) = (joint.turn, joint.axis);
@@ -60,16 +54,11 @@ pub(crate) fn joint_axis(v: &mut ModelView, items: &[ink_lang::Item], target: &s
     Some((turn, [frame[9], frame[10], frame[11]], [frame[axis], frame[3 + axis], frame[6 + axis]]))
 }
 
-/// The joint the instance at `path` under `target` rides (its own, or the one it is placed on), by path.
 pub fn riding(doc: &mut ink_lang::Doc, target: &str, path: &str) -> Option<String> {
     let items = doc.items(target).ok()?;
     rides(&items, path, target).0.map(|(joint, _)| joint)
 }
 
-/// The joint instance path `path` rides, its path and drive, the nearest
-/// found going out from it (its own, then what it is placed on, then what
-/// it is under), and what supports it: the paths so passed, up to the
-/// target.
 pub(super) fn rides(items: &[ink_lang::Item], path: &str, target: &str) -> (Option<(String, NodeId)>, HashSet<String>) {
     let links: HashMap<&str, &ink_lang::Link> = items.iter().flat_map(|it| &it.links).map(|l| (l.path.as_str(), l)).collect();
     let (mut drive, mut supports, mut todo) = (None, HashSet::new(), vec![path.to_string()]);
@@ -89,11 +78,6 @@ pub(super) fn rides(items: &[ink_lang::Item], path: &str, target: &str) -> (Opti
     (drive, supports)
 }
 
-/// The instance paths each of `paths` carries: those under it, and those
-/// placed on what it carries (each instance their WHERE reads,
-/// Instance::on, carried), with the instances under those; and the bodies
-/// placed partly on what it carries (some of what their WHERE reads
-/// carried, some not).
 pub(crate) fn carried(items: &[ink_lang::Item], paths: &[String]) -> (Vec<HashSet<String>>, Vec<Vec<String>>) {
     let mut links: Vec<(&str, &[String])> = Vec::new();
     let mut seen = HashSet::new();
@@ -120,7 +104,6 @@ pub(crate) fn carried(items: &[ink_lang::Item], paths: &[String]) -> (Vec<HashSe
                     break;
                 }
             }
-            // The bodies under what it carries.
             for it in items {
                 if !set.contains(&it.label) && it.links.iter().any(|l| set.contains(&l.path)) {
                     set.insert(it.label.clone());
@@ -142,9 +125,6 @@ pub(crate) fn carried(items: &[ink_lang::Item], paths: &[String]) -> (Vec<HashSe
         .unzip()
 }
 
-/// Whether `n` reads t other than through the nodes `through` (the
-/// coordinates as passed): a value a solve sets reads what its equations
-/// do.
 fn reads_t_besides(d: &Doc, n: NodeId, through: &HashSet<NodeId>) -> bool {
     let mut seen = HashSet::new();
     let mut todo = vec![n];
@@ -168,11 +148,6 @@ fn reads_t_besides(d: &Doc, n: NodeId, through: &HashSet<NodeId>) -> bool {
     false
 }
 
-/// How far a published mass's density (Doc::published: the mass over the
-/// volume it is spread over, measured) is known either way, relative to
-/// itself: its enclosure (Doc::provided_bounds), infinite where it has none.
-/// None: a density no published mass gives (a number, a material's), read as
-/// exact.
 fn published_reach(v: &ModelView, rho: NodeId) -> Option<f64> {
     let Node::Var(Var::Param(k)) = v.doc.g.nodes[rho as usize] else { return None };
     if !v.doc.published.iter().any(|p| p.0 == k as usize) {
@@ -185,14 +160,6 @@ fn published_reach(v: &ModelView, rho: NodeId) -> Option<f64> {
     })
 }
 
-/// The mass (g) body `it` has exactly, where its density `rho` is its own
-/// published mass's (`(attr mass M)` on it, spread over its shape alone) and
-/// its shape is read here as the mass is published: each param it reads at
-/// its value there (its default, or its `mass-params`'s), but those the mass
-/// reads, which it follows, and none ranged. None: a share of an assembly's
-/// mass, its definition's (built from it, its size not the definition's), or
-/// another configuration, whose mass is its density times its volume, each
-/// only as well known as its measure (published_reach).
 fn own_published_mass(v: &ModelView, it: &ink_lang::Item, attrs: &[(String, Value)], rho: NodeId) -> Option<f64> {
     let d = &v.doc;
     let Node::Var(Var::Param(k)) = d.g.nodes[rho as usize] else { return None };
@@ -201,7 +168,6 @@ fn own_published_mass(v: &ModelView, it: &ink_lang::Item, attrs: &[(String, Valu
         Value::Field(f, _) if a == "mass" => Some(*f),
         _ => None,
     })?;
-    // Published for this body, over its shape (Doc::published_mass names the density for it).
     if d.body(name)?.shape != it.shape || d.params[k as usize].name != format!("{name}.mass-density") || d.g.depends_on(mass, |x| x == Var::T) {
         return None;
     }
@@ -228,35 +194,202 @@ fn own_published_mass(v: &ModelView, it: &ink_lang::Item, attrs: &[(String, Valu
     (m.is_finite() && m > 0.0).then_some(m)
 }
 
+fn depends_param(d: &Doc, n: NodeId, param: usize) -> bool {
+    let e = Var::Param(param as u32);
+    d.g.depends_on(n, |x| x == e) || d.solves_read(&[n]).iter().any(|&i| d.solves[i].reads.contains(&param))
+}
+
+// Rejects stationary points (`100 + e^2` at e = 0), kinks and Ink's domain clamps (sqrt/ln/div/abs/pow
+// evaluate to 0 off-domain), and atan2's branch cut on the negative x-axis.
+fn carried_length_invariant(v: &mut ModelView, len: NodeId, param: usize, driven_params: &[u32]) -> bool {
+    use ink_core::eval::{Ctx, eval_interval_scope};
+    use ink_core::graph::{BinOp, UnOp};
+    use ink_core::interval::I;
+    use ink_core::tape::Tape;
+
+    if !depends_param(&v.doc, len, param) {
+        return true;
+    }
+    if !v.doc.solves_read(&[len]).is_empty() {
+        return false;
+    }
+    let e = Var::Param(param as u32);
+    let Some(&e0) = v.ctx.params.get(param) else { return false };
+    if !e0.is_finite() {
+        return false;
+    }
+    let reach = v.doc.g.reachable(&[len]);
+    let mut dep: HashMap<NodeId, bool> = HashMap::with_capacity(reach.len());
+    let mut positive: Vec<NodeId> = Vec::new();
+    let mut nonzero: Vec<NodeId> = Vec::new();
+    let mut atan2_args: Vec<(NodeId, NodeId)> = Vec::new();
+    for &id in &reach {
+        let node = v.doc.g.nodes[id as usize];
+        let d = match node {
+            Node::Var(var) => var == e,
+            _ => {
+                let (ch, k) = node.children();
+                ch[..k].iter().any(|c| dep.get(c).copied().unwrap_or(false))
+            }
+        };
+        dep.insert(id, d);
+        if !d {
+            continue;
+        }
+        match node {
+            Node::Select(..)
+            | Node::Bin(BinOp::Min | BinOp::Max | BinOp::Emax, _, _)
+            | Node::Un(UnOp::Floor, _)
+            | Node::Grid(..)
+            | Node::Read(..)
+            | Node::Within(..)
+            | Node::CornerReach(..) => return false,
+            Node::Un(UnOp::Abs, a) => nonzero.push(a),
+            Node::Un(UnOp::Sqrt | UnOp::Ln, a) => positive.push(a),
+            Node::Bin(BinOp::Div, _, b) if dep.get(&b).copied().unwrap_or(false) => nonzero.push(b),
+            Node::Bin(BinOp::Atan2, y, x) => atan2_args.push((y, x)),
+            Node::Bin(BinOp::Pow, a, b) => {
+                let nonneg_int = !dep.get(&b).copied().unwrap_or(false) && v.doc.g.as_const(b).is_some_and(|p| p >= 0.0 && p.fract() == 0.0);
+                if !nonneg_int {
+                    positive.push(a);
+                }
+            }
+            _ => {}
+        }
+    }
+    let h = 1e-3 * (1.0 + e0.abs());
+    let mut base = v.ctx.clone();
+    if let Some((t0, t1)) = v.doc.t_span {
+        if !base.t.is_finite() {
+            return false;
+        }
+        let (lo, hi) = match base.t_span {
+            Some((a, b)) => (a.min(t0).min(base.t), b.max(t1).max(base.t)),
+            None => (t0.min(base.t), t1.max(base.t)),
+        };
+        if !(lo.is_finite() && hi.is_finite() && lo <= hi) {
+            return false;
+        }
+        base.t_span = Some((lo, hi));
+        base.t = 0.5 * (lo + hi);
+    } else if base.t_span.is_none_or(|(a, b)| a == b) && v.doc.g.depends_on(len, |x| x == Var::T) {
+        if !base.t.is_finite() {
+            return false;
+        }
+        let ht = 1e-3 * (1.0 + base.t.abs());
+        base.t_span = Some((base.t - ht, base.t + ht));
+    }
+    for &(k, span) in &v.doc.ranged {
+        if k != param && base.p_spans.get(k as u32).is_none() && v.doc.g.depends_on(len, |x| x == Var::Param(k as u32)) {
+            if !(span.0.is_finite() && span.1.is_finite()) {
+                return false;
+            }
+            base = base.with_band(k as u32, span);
+        }
+    }
+    for (k, p) in v.doc.params.iter().enumerate() {
+        if k != param && p.tol.is_some() && base.p_spans.get(k as u32).is_none() && v.doc.g.depends_on(len, |x| x == Var::Param(k as u32)) {
+            let Some(&val) = base.params.get(k) else { return false };
+            let Some(span) = p.band(val) else { return false };
+            base = base.with_band(k as u32, span);
+        }
+    }
+    for &(k, allow) in &v.doc.allowances {
+        if k != param && allow > 0.0 && base.p_spans.get(k as u32).is_none() && v.doc.g.depends_on(len, |x| x == Var::Param(k as u32)) {
+            if !allow.is_finite() {
+                return false;
+            }
+            base = base.with_band(k as u32, (-allow, allow));
+        }
+    }
+    for &dp in driven_params {
+        if dp as usize != param && base.p_spans.get(dp).is_none() && v.doc.g.depends_on(len, |x| x == Var::Param(dp)) {
+            let Some(&d0) = base.params.get(dp as usize) else { return false };
+            if !d0.is_finite() {
+                return false;
+            }
+            let hd = 1e-3 * (1.0 + d0.abs());
+            base = base.with_band(dp, (d0 - hd, d0 + hd));
+        }
+    }
+    let band = base.with_band(param as u32, (e0 - h, e0 + h));
+    let iv_of = |g: &Graph, n: NodeId, ctx: &Ctx| eval_interval_scope(&Tape::new(g, n), ctx, [I::point(0.0); 3], None);
+    let finite = |iv: I| iv.lo.is_finite() && iv.hi.is_finite();
+    let len_iv = iv_of(&v.doc.g, len, &band);
+    if !finite(len_iv) {
+        return false;
+    }
+    if positive.iter().any(|&a| {
+        let iv = iv_of(&v.doc.g, a, &band);
+        !(finite(iv) && iv.lo > 0.0)
+    }) {
+        return false;
+    }
+    if nonzero.iter().any(|&a| {
+        let iv = iv_of(&v.doc.g, a, &band);
+        !(finite(iv) && (iv.lo > 0.0 || iv.hi < 0.0))
+    }) {
+        return false;
+    }
+    if atan2_args.iter().any(|&(y, x)| {
+        let (iy, ix) = (iv_of(&v.doc.g, y, &band), iv_of(&v.doc.g, x, &band));
+        !(finite(iy) && finite(ix)) || (ix.lo <= 0.0 && iy.lo <= 0.0 && iy.hi >= 0.0)
+    }) {
+        return false;
+    }
+    let dl = v.doc.g.diff(len, e);
+    if v.doc.g.constant_value(dl) == Some(0.0) {
+        return true;
+    }
+    let d2l = v.doc.g.diff(dl, e);
+    let tape_dl = Tape::new(&v.doc.g, dl);
+    let tape_d2l = Tape::new(&v.doc.g, d2l);
+    let len_scale = 1.0 + len_iv.lo.abs().max(len_iv.hi.abs());
+    let tol_d1 = ROUNDING * len_scale;
+    let tol_d2 = 1e-6 * len_scale;
+    let tight_zero = |iv: I, tol: f64| finite(iv) && iv.lo <= 0.0 && iv.hi >= 0.0 && iv.lo.abs().max(iv.hi.abs()) <= tol;
+    let check_zero = |ctx: &Ctx| -> bool {
+        let d1 = eval_interval_scope(&tape_dl, ctx, [I::point(0.0); 3], None);
+        if !tight_zero(d1, tol_d1) {
+            return false;
+        }
+        let d2 = eval_interval_scope(&tape_d2l, ctx, [I::point(0.0); 3], None);
+        tight_zero(d2, tol_d2)
+    };
+    // Also at asymmetric points, so tiny higher-order terms cannot slip through the band's enclosure.
+    if !check_zero(&band) {
+        return false;
+    }
+    for &off in &[0.0, 0.37 * h, -0.73 * h, h, -h] {
+        let e_pt = e0 + off;
+        let pt = base.with_band(param as u32, (e_pt, e_pt));
+        if !check_zero(&pt) {
+            return false;
+        }
+    }
+    true
+}
+
+fn left_out(label: &str, mass: Option<f64>) -> String {
+    match mass {
+        Some(m) => format!("{label} ({m:.4} g)"),
+        None => format!("{label} (no mass)"),
+    }
+}
+
 impl Model {
-    /// The mechanism under `target` in a view of a load with coordinates
-    /// (Doc::with_coordinates): its moving bodies' masses measured (cached
-    /// per body), their placements' derivatives compiled (through solves,
-    /// the implicit function's: Doc::derivative), its loads (the file
-    /// run's on paths under the target), and the reactions of the paths
-    /// `wanted` (`claimed`: asked for by claims), every body they carry
-    /// measured. Err: a body that moves along a coordinate without mass, an
-    /// actuator whose drive reads no coordinate, a path placed nowhere
-    /// under the target.
     pub fn compile(v: &mut ModelView, target: &str, gravity: [f64; 3], wanted: &[String], claimed: bool) -> Result<Model, InkError> {
         Model::compile_in(v, target, gravity, wanted, claimed, false, false, |_, _, _| ()).map(|(model, ())| model)
     }
 
-    /// `compile`, for one who reads the motion whatever the masses: a moving body with no mass does not
-    /// refuse the model, it is left out and named (`massless`), and what it would change is refused.
     pub fn compile_kinematic(v: &mut ModelView, target: &str, gravity: [f64; 3], wanted: &[String]) -> Result<Model, InkError> {
         Self::compile_partial(v, target, gravity, wanted, false)
     }
 
-    /// `compile_kinematic`, preserving `claimed` for claimed reactions.
     pub fn compile_partial(v: &mut ModelView, target: &str, gravity: [f64; 3], wanted: &[String], claimed: bool) -> Result<Model, InkError> {
         Model::compile_in(v, target, gravity, wanted, claimed, false, true, |_, _, _| ()).map(|(model, ())| model)
     }
 
-    /// Model::compile; `sprung`: the couplings stating a stiffness are left
-    /// out, springs (Model::compile_springs) and no relations.
-    /// Compile the caller's joint derivatives before binding the model's
-    /// parameter slots and solve order; these derivatives can add rates of their own.
     pub(super) fn compile_in<T>(
         v: &mut ModelView,
         target: &str,
@@ -277,45 +410,62 @@ impl Model {
                 joints.push((l.path.clone(), j.clone()));
             }
         }
-        // Params a solve on t sets: what reads one moves.
         let timed: Vec<u32> = (0..v.doc.solves.len()).filter(|&i| v.doc.solves[i].on_t).flat_map(|i| v.doc.solves[i].owns.iter().map(|&k| k as u32)).collect();
-        let g = &v.doc.g;
-        let moves = |c: &ink_lang::Coord| g.depends_on(c.value, |x| x == Var::T || matches!(x, Var::Param(k) if timed.contains(&k)));
-        // A coordinate is an argument some joint's drive reads. One passed
-        // as a constant that a body's shape reads is a size (a length, a
-        // lead): it does not move, so it is no coordinate.
-        let used: Vec<(&ink_lang::Coord, bool)> = coords
+        let driven_params: Vec<u32> = coords
             .iter()
             .filter(|c| {
                 let e = Var::Param(c.param as u32);
-                joints.iter().any(|(_, j)| g.depends_on(j.drive, |x| x == e)) && (moves(c) || !items.iter().any(|it| g.depends_on(it.shape, |x| x == e)))
+                joints.iter().any(|(_, j)| v.doc.g.depends_on(j.drive, |x| x == e))
             })
-            .map(|c| (c, moves(c)))
+            .map(|c| c.param as u32)
             .collect();
-        let eps: Vec<u32> = used.iter().map(|(c, _)| c.param as u32).collect();
-        // The coordinates n moves with: those it reads, directly or
-        // through the solves it rests on.
-        let along_of = |d: &Doc, n: NodeId| -> Vec<usize> {
-            let solves = d.solves_read(&[n]);
-            (0..eps.len()).filter(|&k| d.g.depends_on(n, |x| x == Var::Param(eps[k])) || solves.iter().any(|&i| d.solves[i].reads.contains(&(eps[k] as usize)))).collect()
+        let is_carried_pose = |v: &mut ModelView, it: &ink_lang::Item, param: usize| -> bool {
+            let carried = it.instance.as_ref().and_then(|(name, _)| v.doc.body(name)).and_then(|b| Carried::in_attrs(&v.doc.g, &b.attrs).ok().flatten());
+            let Some(car) = carried else { return false };
+            if depends_param(&v.doc, car.profile, param) || !path_numbers(&car).iter().any(|&n| depends_param(&v.doc, n, param)) {
+                return false;
+            }
+            carried_length_invariant(v, car.length, param, &driven_params)
         };
-        // The solves the mechanism moves through: on t, or reading a
-        // coordinate (a loop closed at a pose held still moves with it),
-        // directly or through what they read; and the params they set.
+        let mut used: Vec<(&ink_lang::Coord, bool)> = Vec::new();
+        for c in &coords {
+            if !driven_params.contains(&(c.param as u32)) {
+                continue;
+            }
+            let moving = v.doc.g.depends_on(c.value, |x| x == Var::T || matches!(x, Var::Param(k) if timed.contains(&k)));
+            if moving || !items.iter().any(|it| depends_param(&v.doc, it.shape, c.param) && !is_carried_pose(v, it, c.param)) {
+                used.push((c, moving));
+            }
+        }
+        let eps: Vec<u32> = used.iter().map(|(c, _)| c.param as u32).collect();
+        let along_nodes = RefCell::new(HashMap::new());
+        let along_of = |d: &Doc, n: NodeId| -> Vec<usize> {
+            along_nodes
+                .borrow_mut()
+                .entry(n)
+                .or_insert_with(|| {
+                    let solves = d.solves_read(&[n]);
+                    (0..eps.len())
+                        .filter(|&k| d.g.depends_on(n, |x| x == Var::Param(eps[k])) || solves.iter().any(|&i| d.solves[i].reads.contains(&(eps[k] as usize))))
+                        .collect::<Vec<_>>()
+                })
+                .clone()
+        };
+        let along_all = |d: &Doc, ns: &[NodeId]| -> Vec<usize> {
+            let mut along: Vec<usize> = ns.iter().flat_map(|&e| along_of(d, e)).collect();
+            along.sort_unstable();
+            along.dedup();
+            along
+        };
         let through: Vec<usize> = (0..v.doc.solves.len())
             .filter(|&i| v.doc.solves[i].on_t || v.doc.solves_under(&v.doc.solves[i].owns).iter().any(|&j| v.doc.solves[j].reads.iter().any(|k| eps.contains(&(*k as u32)))))
             .collect();
         let solved: Vec<u32> = through.iter().flat_map(|&i| v.doc.solves[i].owns.iter().map(|&k| k as u32)).collect();
-        // What changes over the motion reads t or a coordinate: directly
-        // (a constant one a shape reads is a size), or through such a
-        // solve.
-        let changes = |g: &Graph, n: NodeId| g.depends_on(n, |x| x == Var::T || matches!(x, Var::Param(k) if solved.contains(&k) || eps.contains(&k)));
-        // The commands an actuator supplies in a simulation, and the
-        // coordinates simulated: each `(simulate ...)` is the argument a
-        // coordinate is passed as, itself.
+        let changes_nodes = RefCell::new(HashMap::new());
+        let changes = |g: &Graph, n: NodeId| {
+            *changes_nodes.borrow_mut().entry(n).or_insert_with(|| g.depends_on(n, |x| x == Var::T || matches!(x, Var::Param(k) if solved.contains(&k) || eps.contains(&k))))
+        };
         let commands: Vec<(String, NodeId)> = v.doc.forms::<crate::Command>().filter(|c| c.run).map(|c| (c.path.clone(), c.effort)).collect();
-        // A simulation is of root's mechanism: another target's model reads
-        // its own coordinates as written.
         let mut simulated = Vec::new();
         for s in v.doc.forms::<crate::Simulated>().filter(|_| target == "root") {
             let Some(k) = used.iter().position(|(c, _)| c.value == s.field) else {
@@ -330,14 +480,9 @@ impl Model {
         let passed: HashSet<NodeId> = used.iter().map(|(c, _)| c.passed).collect();
         let mut coupling = Sets((0..used.len()).collect());
         let mut actuators = Vec::new();
-        // Actuators held at a pose a body's shape follows (an argument both
-        // the drive and a shape read, so a size), each with those arguments'
-        // params: their efforts leave those bodies out.
         let mut shaped: Vec<(usize, Vec<u32>)> = Vec::new();
         for (path, j, lim) in joints.iter().filter_map(|(p, j)| Some((p, j, crate::joint::effort(j)?))) {
             let along: Vec<NodeId> = eps.iter().map(|&k| d.derivative(j.drive, Var::Param(k))).collect();
-            // Those its drive reads (a rate not folded to 0 of one it does
-            // not read moves nothing: another machine's coordinate).
             let reads = along_of(d, j.drive);
             let moved: Vec<usize> = (0..along.len()).filter(|&k| d.g.constant_value(along[k]) != Some(0.0) && reads.contains(&k)).collect();
             let sizes: Vec<u32> = coords.iter().map(|c| c.param as u32).filter(|k| !eps.contains(k) && d.g.depends_on(j.drive, |x| x == Var::Param(*k))).collect();
@@ -357,25 +502,22 @@ impl Model {
             let num = |n| Num::of(&d.g, n);
             let source = format!("{}:{}", lim.file, lim.line);
             let command = commands.iter().find(|c| c.0 == *path).map(|c| num(c.1));
+            let lo = num(lim.lo);
+            // One field is one Num: model/bounded.rs reads equal limits as a fixed effort.
+            let hi = if lim.hi == lim.lo { lo.clone() } else { num(lim.hi) };
             actuators.push(Actuator {
                 path: path.clone(),
                 turn: j.turn,
                 along: along.iter().map(|&a| num(a)).collect(),
                 rate: num(rate),
-                lo: num(lim.lo),
-                hi: num(lim.hi),
+                lo,
+                hi,
                 coupled: moved,
                 leaves_out: Vec::new(),
                 source,
                 command,
             });
         }
-        // The relations' couplings under the target, and the passive joints
-        // (no effort-limits) that carry one end of one, whether this motion
-        // moves them or holds them (a CoreXY's gantry on a move along x):
-        // each passes nothing along its motion but through its couplings,
-        // so its balance gives their tensions. Their reactions are found
-        // with those asked for.
         let relations: Vec<crate::coupling::Related> =
             crate::coupling::related(d, target).into_iter().filter(|r| r.couple.as_ref().is_some_and(|c| !(sprung && c.lines.iter().any(|l| l.stiffness.is_some())))).collect();
         let passive: Vec<String> = joints.iter().filter(|(_, j)| crate::joint::effort(j).is_none()).map(|(p, _)| p.clone()).collect();
@@ -392,9 +534,6 @@ impl Model {
                 }
             }
         }
-        // The passive joints moved by an actuator's coordinate, read in their drive directly (not through a
-        // loop's closure, which a coupler between them closes), that no relation reaches: no part carrying
-        // the force between them (a belt, a cord, a mesh) is in the model. Each with the actuators moving it.
         let linked: Vec<crate::coupling::Related> = crate::coupling::related(d, target).into_iter().filter(|r| r.couple.is_some()).collect();
         let mut unlinked: Vec<(String, Vec<String>)> = Vec::new();
         for (p, set) in passive.iter().zip(&passive_sets) {
@@ -411,14 +550,9 @@ impl Model {
             }
         }
         let wanted: &[String] = &all;
-        // What the effort reads: the coordinates as passed, the actuators'
-        // drives and limits, and (below) each moving body's shape, density,
-        // placement and published spin.
         let mut read: Vec<NodeId> =
             used.iter().map(|(c, _)| c.value).chain(joints.iter().filter_map(|(_, j)| crate::joint::effort(j).map(|e| [j.drive, e.lo, e.hi])).flatten()).collect();
         read.extend(commands.iter().map(|c| c.1));
-        // What only the reactions read (the bodies they carry that no
-        // effort does: still, or moved by t alone).
         let mut read_carried: Vec<NodeId> = Vec::new();
         let mut model = Model {
             gravity,
@@ -449,7 +583,6 @@ impl Model {
             balances: Vec::new(),
             unseparated: Vec::new(),
             trains: Vec::new(),
-            behind: Vec::new(),
             tracked: Vec::new(),
             groups: Vec::new(),
             reads: Vec::new(),
@@ -485,7 +618,6 @@ impl Model {
             reads_moment: false,
             twin: None,
         };
-        // At a state, every joint's speed limits bound the path's speed.
         if model.states.is_some() {
             for (path, j) in &joints {
                 if let Some((lo, hi)) = j.speed_limits {
@@ -494,8 +626,6 @@ impl Model {
                 }
             }
         }
-        // The reactions asked for: each path's frame, and which bodies it
-        // carries.
         for p in wanted {
             let frame = path_frame(v, &items, target, p).ok_or_else(|| InkError::msg(format!("a reaction of {p}: no instance of that path is placed under {target}")))?;
             let frame = nums(&v.doc.g, &frame);
@@ -516,17 +646,8 @@ impl Model {
         for (r, set) in model.reactions.iter_mut().zip(&carried_paths) {
             r.carries = items.iter().filter(|it| set.contains(&it.label)).map(|it| it.label.clone()).collect();
         }
-        // Each body moving along a coordinate, with them (Reaction::moves_with).
         let mut along_coords: Vec<(String, Vec<usize>)> = Vec::new();
         let carriers: Vec<Vec<usize>> = items.iter().map(|it| (0..wanted.len()).filter(|&r| carried_paths[r].contains(&it.label)).collect()).collect();
-        // What moves, each with its density, and what a reaction carries.
-        // A body moving along a coordinate without one refuses the answer
-        // before anything is measured; one only t moves adds nothing to an
-        // effort. A body whose `carried` says its material moves (its path
-        // or shift moves, its profile still) is counted so, whatever its
-        // shape does; another whose shape moves is left out (deforming). A
-        // reaction counts every body it carries, still or moved by t alone
-        // too; one without mass leaves that reaction unfound.
         let mut moving = Vec::new();
         let mut without: Vec<(String, Vec<String>)> = Vec::new();
         for (i, it) in items.iter().enumerate() {
@@ -538,21 +659,15 @@ impl Model {
                 .map_err(|e| InkError::msg(format!("{}: {e}", it.label)))?
                 .filter(|c| !changes(&v.doc.g, c.profile) && path_numbers(c).iter().any(|&n| changes(&v.doc.g, n)));
             let deforms = carried.is_none() && changes(&v.doc.g, it.shape);
-            // What moves it: its placement, and a carried body's path.
             let mut moved_by = entries.clone();
             moved_by.extend(carried.iter().flat_map(path_numbers));
             let moves = deforms || moved_by.iter().any(|&e| changes(&v.doc.g, e));
             if !moves && of.is_empty() {
                 continue;
             }
-            let mut along: Vec<usize> = moved_by.iter().flat_map(|&e| along_of(&v.doc, e)).collect();
-            along.sort_unstable();
-            along.dedup();
+            let along = along_all(&v.doc, &moved_by);
             if moved_by.iter().any(|&e| reads_t_besides(&v.doc, e, &passed)) {
                 model.driven_by_nothing.push(it.label.clone());
-                // Held by nothing declared: placed by a formula of t, riding
-                // no joint (one riding a joint, whatever moves it or the
-                // joint's frame, is held by that joint).
                 if rides(&items, &it.label, target).0.is_none() {
                     model.held_by_nothing.push(it.label.clone());
                     for &r in &of {
@@ -573,8 +688,6 @@ impl Model {
                     continue;
                 }
                 if kinematic {
-                    // Left out, and named: its coordinates rest on each other as with any body, so every
-                    // effort it would change is found by them (`blocked`).
                     for &r in &of {
                         model.reactions[r].without_mass.push(it.label.clone());
                         model.reactions[r].coords.extend(&along);
@@ -605,13 +718,7 @@ impl Model {
                 ..InkError::msg(format!("these moving bodies have no mass: {}", list.join("; ")))
             });
         }
-        // Read for its motion (`kinematic`): a body whose coordinates rest on a massless body's is not
-        // measured. Every effort and reaction it is in is refused for that body (`blocked`,
-        // `blocks_reaction`: its coordinates are joined to theirs here, as measuring it would join them), so
-        // its inertia is read by nothing, and weighing a robot's every part to refuse them all is the cost.
         if kinematic && !model.massless.is_empty() {
-            // The sets as they will be at the least: the massless bodies' and the actuators' joins made, and
-            // each body's own.
             let mut sets = Sets(coupling.0.clone());
             moving.iter().for_each(|m: &(_, _, _, _, _, _, _, Vec<usize>, _, _)| sets.join(&m.7));
             let without: Vec<usize> = model.massless.iter().flat_map(|(_, _, along)| along.clone()).map(|k| sets.find(k)).collect();
@@ -622,18 +729,14 @@ impl Model {
             moving = kept;
         }
         let mut tracker = Tracker::default();
+        let mut turns: Vec<Arc<Turn>> = Vec::new();
         let (mut body_labels, mut strip_labels, mut load_paths): (Vec<String>, Vec<String>, Vec<String>) = (Vec::new(), Vec::new(), Vec::new());
         let mut strip_ends: Vec<Vec<[[NodeId; 3]; 2]>> = Vec::new();
-        let turning = turning(v, &items, &changes);
-        // Deforming bodies, each with the coordinates it moves with and its
-        // mass.
+        let turning = turning(v, &items, &changes, &eps, &solved);
         let mut deforming: Vec<(String, Vec<usize>, Option<f64>)> = Vec::new();
         for (it, xf, who, attrs, entries, deforms, carried, along, rho, of) in moving {
             let rho_node = rho.as_ref().map(|r| r.0);
             if let Some((rho, _)) = &rho {
-                // The state model measures the body's inertia once, then uses
-                // it at every simulated pose. A density that changes with
-                // the motion cannot be validated or represented by that mass.
                 if v.doc.states() && changes(&v.doc.g, *rho) {
                     return Err(InkError::msg(format!("{who}: density depends on time or a moving coordinate; this simulation uses one mass and inertia throughout the motion")));
                 }
@@ -645,12 +748,11 @@ impl Model {
                 read.extend(path_numbers(&c));
                 read.extend([c.profile, c.length, rho]);
                 read.extend(&entries);
-                let Some((mut strip, ends, m)) = strip(v, &it.label, &c, &xf, rho, &along, &eps, of, &mut tracker) else {
+                let Some((mut strip, ends, m)) =
+                    strip(v, &it.label, &c, &xf, rho, &along, &eps, of, &mut tracker).map_err(|_| InkError::time_limit(format!("measuring the carried profile of {who}")))?
+                else {
                     return Err(InkError::msg(format!("{who}: its carried profile is not proven bounded, so its mass is not measured")));
                 };
-                // What its mass per mm is known to: its measure's proven bounds (Measured::error, the
-                // farther side), at a density known to what a published mass's is (never its own exactly:
-                // what is measured is its profile, not the shape the mass is published over).
                 let length = v.doc.scalar(c.length, &v.ctx);
                 strip.err = match published_reach(v, rho).unwrap_or(0.0) {
                     _ if length <= 0.0 => 0.0,
@@ -669,25 +771,24 @@ impl Model {
                 strip_labels.push(it.label.clone());
                 continue;
             }
-            let found = rho.map(|(rho, what)| (v.inertia(it.shape, Some(rho), None), what));
             if deforms {
                 let mut reads = along_of(&v.doc, it.shape);
                 reads.extend(along);
                 coupling.join(&reads);
-                let mass = found.and_then(|(m, _)| m).map(|m| m.sums[0]);
+                let mass = match rho {
+                    Some((rho, _)) => weigh(v, it.shape, Some(rho), false).map_err(|_| InkError::time_limit(format!("measuring the mass of {who}")))?.map(|m| m.sums[0]),
+                    None => None,
+                };
                 for &r in of.iter().filter(|_| mass != Some(0.0)) {
-                    model.reactions[r].leaves_out.push(match mass {
-                        Some(m) => format!("{} ({m:.4} g)", it.label),
-                        None => format!("{} (no mass)", it.label),
-                    });
+                    model.reactions[r].leaves_out.push(left_out(&it.label, mass));
                 }
                 model.deforming.push((it.label.clone(), mass));
                 deforming.push((it.label.clone(), reads, mass));
                 continue;
             }
+            let (rho, what) = rho.expect("a density");
+            let found = weigh(v, it.shape, Some(rho), true).map_err(|_| InkError::time_limit(format!("measuring the inertia of {who}")))?;
             coupling.join(&along);
-            // One moving along no coordinate is a reaction's alone: no
-            // effort reads it.
             let (read, unsettled) = if along.is_empty() { (&mut read_carried, &mut model.unsettled_carried) } else { (&mut read, &mut model.unsettled) };
             read.push(it.shape);
             read.extend(rho_node);
@@ -697,10 +798,10 @@ impl Model {
                 _ => None,
             });
             read.extend(j);
-            let (Some(m), what) = found.expect("a density") else { return Err(InkError::msg(format!("{who}: not proven bounded, so its mass is not measured"))) };
-            // One reaching past every box (a ground half-space) is measured
-            // over the window alone: no mass to sum.
-            if !v.whole(it.shape) {
+            let reach = v.reach(it.shape);
+            reach.check_stopped(&it.label)?;
+            let Some(m) = found else { return Err(InkError::msg(format!("{who}: not proven bounded, so its mass is not measured"))) };
+            if !reach.whole {
                 if !along.is_empty() {
                     return Err(InkError::msg(format!("{who} ({}): not proven bounded, so its mass is measured over the window alone", it.label)));
                 }
@@ -715,19 +816,12 @@ impl Model {
             if let Some(why) = m.unsettled() {
                 unsettled.push(format!("{}: {why}", it.label));
             }
-            // A mass published as the body's own (own_published_mass) is its mass exactly: its moments are
-            // the measured ones scaled to it, each one's bounds with them, and the scale known only as far as
-            // the measured volume is. Else its density is known to what a published mass's is
-            // (published_reach), or exactly (a number, a material's).
-            let rho = rho_node.expect("a density");
             let own = own_published_mass(v, it, &attrs, rho).filter(|_| m.sums[0] > 0.0);
             let to = own.map_or(1.0, |mass| mass / m.sums[0]);
             let moments = ink_kernel::rigid::Moments { about: m.about, m: std::array::from_fn(|j| to * m.sums[j]) };
             let error = |j: usize| to * m.error(j);
             let Some(p) = ink_kernel::rigid::mass_props(&moments) else { continue };
-            // What all its moments but an exact mass are known to together, relative to themselves: the
-            // volume an own published mass is spread over (e0 / (s0 - e0) = c / (1 - c), so 1 + common =
-            // 1 / (1 - c)), or a published density.
+            // Own published mass: e0 / (s0 - e0) = c / (1 - c), so 1 + common = 1 / (1 - c).
             let (first, common) = match own {
                 Some(_) => {
                     let (e0, s0) = (m.error(0), m.sums[0].abs());
@@ -735,9 +829,6 @@ impl Model {
                 }
                 None => (0, published_reach(v, rho).unwrap_or(0.0)),
             };
-            // Each of its ten moments (but an exact mass) anywhere in its proven bounds (Measured::error,
-            // the farther side), times the most their common factor can be; then that factor, every one of
-            // them moved by it together. Not known, nothing it moves is.
             let not_known = || vec![(f64::INFINITY, [0.0; 3], [[0.0; 3]; 3])];
             let change = |s: &ink_kernel::rigid::Moments| -> Option<(f64, V3, M3)> {
                 let q = ink_kernel::rigid::mass_props(s)?;
@@ -762,36 +853,23 @@ impl Model {
                 s.m[first..].iter_mut().for_each(|x| *x *= 1.0 + common);
                 measure.extend(change(&s));
             }
-            // What its first and second moments are known to, by their proven bounds (Measured::error)
-            // times the shared volume/density factor, the second carried from the point they were
-            // measured about to its centre.
             let factor = if common.is_finite() { 1.0 + common } else { f64::INFINITY };
             let moved = |k: std::ops::Range<usize>| k.map(|j| (error(j) * factor).powi(2)).sum::<f64>().sqrt();
             let off = norm(std::array::from_fn(|k| p.center[k] - m.about[k]));
             let known = [moved(1..4), moved(4..10) + 2.0 * off * moved(1..4)];
-            // A body round about its spin has its centre on the axis and
-            // the same inertia about every direction across it, exactly:
-            // its measures are made so.
             let spin = spin(v, it, rho_node, j.is_some(), &changes, &turning, &eps, &solved);
-            // A body only reactions carry is tracked only for the claimed
-            // ones carrying it, and never where none is claimed (ink
-            // effort's steps are the efforts').
             let serves: Vec<usize> = if along.is_empty() { of.clone() } else { Vec::new() };
             let track = along.is_empty().then_some(claimed);
-            let moves_coords = !along.is_empty();
             let mut unknown = [0.0; 2];
-            // Whether a body shown repeating about its line repeats every turn (else every half turn).
             let mut every = true;
             let (center, mut inertia, round) = match &spin {
                 Some(s) if s.round => {
                     let (c, i) = about_axis(p.mass, p.center, &p.inertia, s.axis);
                     (c, i, [true; 2])
                 }
-                // It repeats about a line of its own along its spin (a wheel moved a hair off its
-                // shaft, a pulley but for its set screw's hole): that much of it is exact, and what is
-                // not known of it is what is not known of its small parts (as measured, scaled with it).
                 Some(s)
                     if let Some((c, i, first, second, all)) = own_round(v, it.shape, rho_node, &m, s.axis)
+                        .map_err(|_| InkError::time_limit(format!("measuring the spinning parts of {who}")))?
                         .map(|(c, i, f, g, all)| (c, i.map(|r| r.map(|x| to * x)), to * f, to * g, all))
                         .filter(|o| o.2 <= known[0]) =>
                 {
@@ -810,7 +888,6 @@ impl Model {
                     if known[0] > 0.0 && p.mass > 0.0 {
                         model.spin_centres.push(SpinCentre { body: it.label.clone(), within: known[0] / p.mass, of: of.clone() });
                     }
-                    // Only what was made round is unknown: a part read as measured is its measure.
                     unknown = [if made[0] { known[0] } else { 0.0 }, if made[1] { known[1] } else { 0.0 }];
                     if made != [false; 2] {
                         model.made_round.push(MadeRound { body: it.label.clone(), first: unknown[0], second: unknown[1] });
@@ -819,14 +896,7 @@ impl Model {
                 }
                 None => (p.center, p.inertia, [false; 2]),
             };
-            // A body round about its spin, or repeating about a line of its own along it, keeps its
-            // measures' changes round too: what departs from round is what `unknown` (own_round) carries.
-            // One made round within what its measure is known to (known_round) keeps round the parts
-            // made so, their departure being `unknown`'s (counted once), and the rest as measured.
             if let Some(s) = spin.as_ref().filter(|_| round != [false; 2]) {
-                // Linear in each change, about the line's direction alone: its centre's change along it,
-                // its second moment's change with no product with it, and the same every way across it
-                // where it repeats every turn (round_part).
                 let u = s.axis.1;
                 for d in measure.iter_mut().filter(|d| d.0.is_finite()) {
                     if round[0] {
@@ -849,58 +919,23 @@ impl Model {
                 model.spin_inertia.push(it.label.clone());
             }
             let d = &mut v.doc;
-            // A spinning body not shown round joins its link's group, made
-            // with the first: the frame the link turns in, and the spin.
-            let group = spin.as_ref().filter(|s| !s.round).map(|s| match model.groups.iter().position(|gr| gr.link == s.link) {
+            let turn = spin.as_ref().map(|s| match turns.iter().find(|t| t.link == s.link) {
+                Some(t) => t.clone(),
+                None => {
+                    turns.push(Arc::new(Turn::of(d, s, &eps)));
+                    turns[turns.len() - 1].clone()
+                }
+            });
+            let group = spin.as_ref().zip(turn.as_ref()).filter(|(s, _)| !s.round).map(|(_, turn)| match model.groups.iter().position(|gr| gr.turn.link == turn.link) {
                 Some(k) => k,
                 None => {
-                    let frame: Vec<NodeId> = s.frame.r.iter().flatten().chain(&s.frame.t).copied().collect();
-                    let dt: Vec<NodeId> = frame.iter().map(|&e| d.derivative(e, Var::T)).collect();
-                    let dt2: Vec<NodeId> = dt.iter().map(|&e| d.derivative(e, Var::T)).collect();
-                    // Their bounds over a step: none through a solve.
-                    let timed = |d: &mut Doc, ns: &[NodeId]| -> [Num; 12] {
-                        let v: Vec<Num> = ns.iter().map(|&n| Num::timed(d, n)).collect();
-                        v.try_into().unwrap_or_else(|_| unreachable!("a placement's 12 numbers"))
-                    };
-                    let dq = (0..eps.len())
-                        .filter_map(|k| {
-                            let dk: Vec<NodeId> = frame.iter().map(|&e| d.derivative(e, Var::Param(eps[k]))).collect();
-                            dk.iter().any(|&x| d.g.constant_value(x) != Some(0.0)).then(|| (k, timed(d, &dk)))
-                        })
-                        .collect();
-                    let rad = d.g.constant(s.radians);
-                    let angle = d.g.mul(rad, s.angle);
-                    let rate = d.derivative(angle, Var::T);
-                    let acc = d.derivative(rate, Var::T);
-                    let along = (0..eps.len())
-                        .filter_map(|k| {
-                            let dk = d.derivative(angle, Var::Param(eps[k]));
-                            (d.g.constant_value(dk) != Some(0.0)).then(|| (k, Num::timed(d, dk)))
-                        })
-                        .collect();
-                    model.groups.push(Group {
-                        link: s.link.clone(),
-                        members: Vec::new(),
-                        axis: s.turn_axis,
-                        frame: timed(d, &frame),
-                        dt: timed(d, &dt),
-                        dt2: timed(d, &dt2),
-                        dq,
-                        rate: Num::timed(d, rate),
-                        acc: Num::timed(d, acc),
-                        along,
-                        effort: moves_coords,
-                    });
+                    model.groups.push(Group { turn: turn.clone(), members: Vec::new(), effort: !along.is_empty() });
                     model.groups.len() - 1
                 }
             });
             if let (Some(k), Some(s)) = (group, &spin) {
                 model.groups[k].members.push((it.label.clone(), model.bodies.len(), s.within.0, s.within.1));
             }
-            // Its effort follows its placement; a spinning body's, its
-            // placement with the spin at rest and the spin's angle, and,
-            // where it is not shown round, its placement too, tracked where
-            // its group's spin is resolved.
             let mut views = vec![match &spin {
                 Some(s) => (s.rest.to_vec(), Some((s.angle, s.radians)), None),
                 None => (entries.clone(), None, None),
@@ -918,16 +953,12 @@ impl Model {
                     .collect();
                 tracker.add(d, &placed[..9], Some(1.0), *group, &serves);
                 tracker.add(d, &acc, None, *group, &serves);
-                // The spin's rate and acceleration, where they are not the
-                // coordinates' (tracked as theirs): a spin t drives.
                 if let Some((a, _)) = angle.filter(|&(a, _)| reads_t_besides(d, a, &passed)) {
                     let w = d.derivative(a, Var::T);
                     let wd = d.derivative(w, Var::T);
                     tracker.add(d, &[w], None, *group, &serves);
                     tracker.add(d, &[wd], None, *group, &serves);
                 }
-                // Its partial velocity: a spinning body's, its rest's and
-                // its spin's (radians, as a rotation's entries are).
                 for &k in &along {
                     let along_k = |d: &mut Doc, ns: &[NodeId]| -> Vec<NodeId> { ns.iter().map(|&e| d.derivative(e, Var::Param(eps[k]))).collect() };
                     let mut dk = along_k(d, placed);
@@ -945,6 +976,8 @@ impl Model {
                 inertia,
                 at: placement(d, &entries, &along, &eps),
                 spin: group.zip(spin.as_ref()).map(|(k, s)| (k, s.axis)),
+                // Only where its placement is its link's frame spun to within the floats themselves.
+                rest: turn.zip(spin.as_ref()).filter(|(_, s)| s.slack <= FLOAT).map(|(turn, s)| (turn, s.within.0, s.within.1)),
                 unknown,
                 measure,
                 of,
@@ -953,10 +986,6 @@ impl Model {
             });
             body_labels.push(it.label.clone());
         }
-        // The file run's loads on what the target places, and the loads its
-        // assemblies declare, placed with them (clause::loads_under), each
-        // acting at its frame's origin, the point moving with what its path
-        // places.
         let mut loads: Vec<(String, [NodeId; 3], [NodeId; 3], Option<ink_lang::Xf>)> =
             v.doc.forms::<crate::Load>().filter(|l| l.run).map(|l| (l.path.clone(), l.force, l.torque, l.at)).collect();
         loads.extend(crate::clause::loads_under(&mut v.doc, target).into_iter().map(|l| (l.path, l.force, l.torque, l.at)));
@@ -965,9 +994,6 @@ impl Model {
                 continue;
             }
             let on = path_placement(v, &items, &path).ok_or_else(|| InkError::msg(format!("the load on {path}: no instance of that path is placed under {target}")))?;
-            // It acts on what moves as PATH's placement does: an assembly
-            // whose parts move inside it (a joint, a placement reading t or
-            // a coordinate) has no one point it rides.
             let mut inside: Vec<&str> = Vec::new();
             for it in items.iter().filter(|it| it.label.starts_with(&format!("{path}/"))) {
                 for l in it.links.iter().filter(|l| l.path.len() > path.len() && l.path.starts_with(&path)) {
@@ -988,9 +1014,7 @@ impl Model {
                 });
             }
             let (on, frame) = (xf_entries(&on), xf_entries(&at.unwrap_or(on)));
-            let mut along: Vec<usize> = on.iter().flat_map(|&e| along_of(&v.doc, e)).collect();
-            along.sort_unstable();
-            along.dedup();
+            let along = along_all(&v.doc, &on);
             let of: Vec<usize> = (0..wanted.len()).filter(|&r| carried_paths[r].contains(&path)).collect();
             for &r in &of {
                 model.reactions[r].coords.extend(&along);
@@ -1001,6 +1025,7 @@ impl Model {
             tracker.add(d, &torque, None, None, &[]);
             let dq = partials(d, &on, &along, &eps);
             let g = &d.g;
+            let rest = model.bodies.iter().find(|b| b.label == path).and_then(|b| b.rest.as_ref()).map(|r| r.0.clone());
             model.loads.push(Applied {
                 force: nums(g, &force),
                 torque: nums(g, &torque),
@@ -1011,27 +1036,25 @@ impl Model {
                 apart: false,
                 path: path.clone(),
                 released: Vec::new(),
+                rest,
             });
             load_paths.push(path);
         }
-        // Each coupling: its lines in the world (their geometry follows the
-        // parts' placements, which the steps track), the side each reaction
-        // has it on, and its ends: where each is placed, and the joint it
-        // rides.
         let mut span_ends: Vec<(usize, usize, [V3; 2])> = Vec::new();
         for r in &relations {
             let c = r.couple.as_ref().unwrap();
-            // A line with a length runs from a point on B to one on A (a belt's span, tangent to tangent). On
-            // an end that turns (a pulley, a sprocket) that point is on the wheel: within its width along its
-            // axis. One drawn past the wheel's faces by more than a millimetre is a belt beside its pulley.
-            for (l, length) in c.lines.iter().filter_map(|l| Some((l, l.length?))) {
+            let first: usize = model.couplings.iter().map(|c| c.lines.len()).sum();
+            for (i, l) in c.lines.iter().enumerate() {
+                let Some(length) = l.length else { continue };
                 let num = |v: &ModelView, n: NodeId| v.doc.scalar(n, &v.ctx);
                 let (q, u, len) = (l.at.map(|n| num(v, n)), l.dir.map(|n| num(v, n)), num(v, length));
                 let size = norm(u);
                 if !(size > 0.0 && len.is_finite()) {
                     continue;
                 }
-                for (path, point) in [(&r.b, q), (&r.a, std::array::from_fn(|k| q[k] + u[k] / size * len))] {
+                let far: V3 = std::array::from_fn(|k| q[k] + u[k] / size * len);
+                span_ends.push((model.couplings.len(), i, [far, q]));
+                for (path, point) in [(&r.b, q), (&r.a, far)] {
                     let Some((jp, _)) = rides(&items, path, target).0 else { continue };
                     let Some(j) = joints.iter().find(|(p, _)| *p == jp).map(|(_, j)| j).filter(|j| j.turn) else { continue };
                     let Some(frame) = path_frame(v, &items, target, &jp) else { continue };
@@ -1040,7 +1063,8 @@ impl Model {
                     let below = format!("{path}/");
                     let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
                     for it in items.iter().filter(|it| it.label == *path || it.label.starts_with(&below)) {
-                        let Some((lo, hi, _)) = v.item_bounds(it) else { continue };
+                        let (bounds, _) = v.item_bounds_checked(it).map_err(|_| InkError::bounds_stopped(&it.label))?;
+                        let Some((lo, hi, _)) = bounds else { continue };
                         for corner in 0..8 {
                             let p: V3 = std::array::from_fn(|k| if corner >> k & 1 == 0 { lo[k] } else { hi[k] });
                             let h = (0..3).map(|k| (p[k] - origin[k]) * axis[k]).sum::<f64>();
@@ -1056,18 +1080,6 @@ impl Model {
                             r.a, r.b, h, low, high
                         )));
                     }
-                }
-            }
-            let first: usize = model.couplings.iter().map(|c| c.lines.len()).sum();
-            // Each span's two ends here, A's then B's: where a carried belt's
-            // pieces are matched to it (Model::belts).
-            for (i, l) in c.lines.iter().enumerate() {
-                let Some(length) = l.length else { continue };
-                let num = |v: &ModelView, n: NodeId| v.doc.scalar(n, &v.ctx);
-                let (q, u, len) = (l.at.map(|n| num(v, n)), l.dir.map(|n| num(v, n)), num(v, length));
-                let size = norm(u);
-                if size > 0.0 && len.is_finite() {
-                    span_ends.push((model.couplings.len(), i, [std::array::from_fn(|k| q[k] + u[k] / size * len), q]));
                 }
             }
             let d = &mut v.doc;
@@ -1109,9 +1121,7 @@ impl Model {
                     .collect();
                 let carriers: Vec<Input> = moving.into_iter().map(|(p, drive)| joint_input(v, &p, drive)).collect();
                 let d = &mut v.doc;
-                let mut along: Vec<usize> = on.iter().flat_map(|&e| along_of(d, e)).collect();
-                along.sort_unstable();
-                along.dedup();
+                let along = along_all(d, &on);
                 let dq = partials(d, &on, &along, &eps);
                 ends.push(End { path: path.clone(), on: nums(&d.g, &on), dq, input, carriers });
             }
@@ -1121,8 +1131,6 @@ impl Model {
             let efficiency = c.efficiency.map(|(e, b)| (Num::of(g, e), Num::of(g, b)));
             model.couplings.push(Coupled { name, lines, first, pretension: Num::of(g, c.pretension), held: c.held, efficiency, side, carries, ends });
         }
-        // A carried belt whose every piece lies on a span or wraps a wheel a
-        // span meets is separated: its material's inertia is its parts'.
         for (k, ends) in strip_ends.iter().enumerate() {
             let at: Vec<[V3; 2]> = ends.iter().map(|e| e.map(|p| p.map(|n| v.doc.scalar(n, &v.ctx)))).collect();
             let arcs: Vec<bool> = model.strips[k].sweeps.iter().map(Option::is_some).collect();
@@ -1144,8 +1152,6 @@ impl Model {
             }
         }
         model.trains = (0..nc).map(|c| trains.find(c)).collect();
-        // Coordinates coupled through a coupling's ends or the balancing reactions of its train
-        // load each other: missing mass on one blocks the others.
         for c in &model.couplings {
             let mut coords: Vec<usize> = c.ends.iter().flat_map(|e| e.dq.iter().map(|(k, _)| *k).chain(e.input.iter().flat_map(|i| i.along.iter().map(|(k, _)| *k)))).collect();
             for b in model.balances.iter().filter(|b| c.side[b.reaction] != 0) {
@@ -1153,10 +1159,6 @@ impl Model {
             }
             coupling.join(&coords);
         }
-        // The coordinates the drive of the joint each reaction's path rides
-        // reads (riding none, a part placed by a formula, those its own
-        // placement reads: a linkage's rocker placed by the crank's
-        // angle), and what supports the path.
         let rode: Vec<(Vec<usize>, HashSet<String>)> = wanted
             .iter()
             .map(|p| {
@@ -1168,11 +1170,6 @@ impl Model {
                 (own, supports)
             })
             .collect();
-        // Where couplings are, what an actuated joint or a balancing one
-        // carries is accounted for: its pull on the rest goes through that
-        // joint or its couplings. What else moves (a linkage's coupler on a
-        // driven crank, a belt's own mass) pushes on what it touches
-        // unseparated.
         let mut accounted: HashSet<String> = HashSet::new();
         if !model.couplings.is_empty() {
             let driven: Vec<String> = model.actuators.iter().map(|a| a.path.clone()).collect();
@@ -1196,14 +1193,7 @@ impl Model {
             r.coords.sort_unstable();
             r.coords.dedup();
             let (own, supports) = &rode[k];
-            // A coupling reaching what it carries separates what moves with
-            // it through accounted joints, and so does its riding one whose
-            // couplings reach none of it (a servo bolted to a belted carriage:
-            // the belt pulls the carriage, not the servo): what else moves
-            // with it, and what is placed partly on it, stays unseparated.
             let coupled = model.couplings.iter().any(|c| c.side[k] != 0) || accounted.contains(&wanted[k]);
-            // A separated belt's push is on the parts it lies on (belts),
-            // so on what carries them, and on nothing else.
             let apart = |l: &String| (coupled && accounted.contains(l)) || carried_paths[k].contains(l) || supports.contains(l) || separated.contains(l);
             let mut with: Vec<String> = along_coords.iter().filter(|(l, a)| !apart(l) && a.iter().any(|c| own.contains(c))).map(|(l, _)| l.clone()).collect();
             for l in &partly[k] {
@@ -1213,9 +1203,6 @@ impl Model {
             }
             r.moves_with = with;
         }
-        // What the balances giving the tensions leave unseparated, its
-        // effort summed apart too: a coupling's loss rests on tensions that
-        // leave it out.
         for b in &model.balances {
             for l in &model.reactions[b.reaction].moves_with {
                 if !model.unseparated.contains(l) {
@@ -1232,26 +1219,14 @@ impl Model {
         for (l, p) in model.loads.iter_mut().zip(&load_paths) {
             l.apart = model.unseparated.iter().any(|u| u == p || u.starts_with(&format!("{p}/")));
         }
-        model.behind =
-            (0..model.groups.len()).map(|g| model.departure(&model.groups[g]) != (0.0, 0.0, 0.0) && model.balances.iter().any(|b| model.carries(b.reaction, g))).collect();
         model.leaves = deforming.iter().filter(|(_, _, mass)| *mass != Some(0.0)).map(|(l, reads, _)| (l.clone(), reads.clone())).collect();
-        // Each actuator rests on the coordinates coupled with those it
-        // moves, and leaves out the deforming bodies moving with them.
         model.sets = (0..eps.len()).map(|k| coupling.find(k)).collect();
         for a in &mut model.actuators {
             let sets: Vec<usize> = a.coupled.iter().map(|&k| coupling.find(k)).collect();
             a.coupled = (0..eps.len()).filter(|&k| sets.contains(&coupling.find(k))).collect();
-            a.leaves_out = deforming
-                .iter()
-                .filter(|(_, reads, mass)| reads.iter().any(|k| a.coupled.contains(k)) && *mass != Some(0.0))
-                .map(|(l, _, mass)| match mass {
-                    Some(m) => format!("{l} ({m:.4} g)"),
-                    None => format!("{l} (no mass)"),
-                })
-                .collect();
+            a.leaves_out =
+                deforming.iter().filter(|(_, reads, mass)| reads.iter().any(|k| a.coupled.contains(k)) && *mass != Some(0.0)).map(|(l, _, mass)| left_out(l, *mass)).collect();
         }
-        // An actuator held at a pose a body's shape follows leaves that
-        // body out: its effort is not found.
         for (a, sizes) in shaped {
             let follows: Vec<&ink_lang::Item> = items.iter().filter(|it| v.doc.g.depends_on(it.shape, |x| matches!(x, Var::Param(k) if sizes.contains(&k)))).collect();
             for it in follows {
@@ -1260,32 +1235,20 @@ impl Model {
                 let mass = match ink_lang::materials::mass_density(&mut v.doc, &who, &attrs, None)? {
                     Some((rho, _)) => {
                         v.want(&[rho])?;
-                        v.moments(it.shape, Some(rho), None).map(|m| m.sums[0])
+                        weigh(v, it.shape, Some(rho), false).map_err(|_| InkError::time_limit(format!("measuring the mass of {who}")))?.map(|m| m.sums[0])
                     }
                     None => None,
                 };
-                model.actuators[a].leaves_out.push(match mass {
-                    Some(m) => format!("{} ({m:.4} g)", it.label),
-                    None => format!("{} (no mass)", it.label),
-                });
+                model.actuators[a].leaves_out.push(left_out(&it.label, mass));
             }
         }
-        // The params it reads, by name: the document it answers for
-        // numbers its params otherwise (no coordinates).
         let own: Vec<usize> = coords.iter().map(|c| c.param).collect();
         model.reads = v.doc.params_read(&read).into_iter().filter(|k| !own.contains(k)).map(|k| v.doc.params[k].name.clone()).collect();
-        // A param a solve on t sets at each moment (one made on demand, which the moments do not
-        // follow either), read where an effort reads: nothing bounds it over a step here.
         model.reads_moment = v.doc.params_read(&read).iter().any(|&k| v.doc.solves.iter().any(|s| s.on_t && s.owns.contains(&k)));
         model.reads_carried = v.doc.params_read(&read_carried).into_iter().filter(|k| !own.contains(k)).map(|k| v.doc.params[k].name.clone()).collect();
         let derivatives = joint_derivatives(v, &eps, joints);
-        // The rates made since the view's context have their values at its
-        // moment there (solved again at each moment, as the solves on t).
         model.params = v.ctx.params.clone();
         model.params.extend(v.doc.params[model.params.len()..].iter().map(|p| p.default));
-        // Solved again at each moment: those the mechanism moves through,
-        // and their rates (made since `through`), on t or reading a
-        // coordinate as their roots do.
         let eps_read = |i: usize| v.doc.solves_under(&v.doc.solves[i].owns).iter().any(|&j| v.doc.solves[j].reads.iter().any(|k| eps.contains(&(*k as u32))));
         model.solves = (0..v.doc.solves.len()).filter(|&i| (v.doc.solves[i].on_t || eps_read(i)) && !v.doc.solves[i].on_demand).collect();
         model.follow = Some(v.doc.follow());

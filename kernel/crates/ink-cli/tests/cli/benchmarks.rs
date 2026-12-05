@@ -1,15 +1,6 @@
-//! The benchmarks' key answers that are not claims of their files: probes
-//! of a solve against hand calculations, interference summaries, claims at
-//! other params or moments, estimates of volumes and masses, meshes. A
-//! benchmark's own claims (the hand numbers the language can state:
-//! masses, volumes, clearances) are checked by the model rule
-//! (models.rs). One test per benchmark, named `bNN_...` so
-//! `benchmarks/run.sh NN` can pick it; the slow ones (models.rs's SLOW) are
-//! ignored here and run by benchmarks/run.sh. Each file's
-//! header gives the hand calculation and where its numbers come from. A
-//! test's solve is mostly the one its file's claims ask (the same study),
-//! so the model rule and the test compute it once between them (cached).
+//! One test per benchmark, `bNN_...` so `benchmarks/run.sh NN` picks it; SLOW ones are ignored here and run there.
 
+use crate::commands::num;
 use crate::common::*;
 use serde_json::Value;
 
@@ -17,10 +8,6 @@ fn bench(name: &str) -> String {
     root(&format!("benchmarks/{name}"))
 }
 
-/// benchmarks/inputs/33-knob.stl (2.9 MB), not kept in git: what
-/// benchmarks/tools/33-gen-knob.py writes at n 240, the same bytes on x86_64
-/// and aarch64 Linux and on macOS. Written when missing, beside and renamed,
-/// so a reader never sees half a file.
 pub(crate) fn knob_stl() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -35,35 +22,25 @@ pub(crate) fn knob_stl() {
     });
 }
 
-fn num(v: &Value) -> f64 {
-    v.as_f64().unwrap_or_else(|| panic!("not a number: {v}"))
-}
-
-/// `v` is within relative `tol` of `want`.
 #[track_caller]
 fn near(what: &str, v: f64, want: f64, tol: f64) {
     assert!((v - want).abs() <= tol * want.abs(), "{what}: {v}, want {want} within {}%", tol * 100.0);
 }
 
-/// A mass answer's target by name.
 fn target<'a>(d: &'a Value, name: &str) -> &'a Value {
     d["targets"].as_array().unwrap().iter().find(|t| t["target"] == name || t["name"] == name).unwrap_or_else(|| panic!("no target {name}:\n{}", pretty(d)))
 }
 
-/// An interfere answer: no pair overlaps outside its declared contacts and
-/// none is left undecided.
 #[track_caller]
 fn no_interference(d: &Value) {
     let unknown: Vec<&Value> = d["pairs"].as_array().unwrap().iter().filter(|p| p["status"] == "unknown").collect();
     assert!(d["overlapping_pairs"] == 0 && unknown.is_empty(), "overlapping pairs {}, undecided {unknown:?}:\n{}", d["overlapping_pairs"], pretty(d));
 }
 
-/// An assert answer's claims by name.
 fn claims(d: &Value) -> std::collections::BTreeMap<String, Value> {
     d["requirements"].as_array().unwrap().iter().map(|a| (a["name"].as_str().unwrap().to_string(), a.clone())).collect()
 }
 
-/// A solved mesh: watertight, one shell.
 #[track_caller]
 fn one_watertight_shell(d: &Value) {
     for o in d["objects"].as_array().unwrap() {
@@ -73,8 +50,6 @@ fn one_watertight_shell(d: &Value) {
 
 #[test]
 fn the_readme_lists_every_benchmark_and_names_each_number_missing() {
-    // Its table has a row per benchmarks/NN-*.ink, and each number up to
-    // the last that has none (one gone, not reused) is named in its text.
     let readme = std::fs::read_to_string(bench("README.md")).unwrap();
     let mut have: Vec<u32> = std::fs::read_dir(bench(""))
         .unwrap()
@@ -96,19 +71,11 @@ fn the_readme_lists_every_benchmark_and_names_each_number_missing() {
 #[test]
 #[ignore = "slow: owed for a change to mass properties (ink mass)"]
 fn b06_plate_mass_properties_match_the_polygon_moments() {
-    // ink mass weighs the plate by its m (rho, --density m): its mass,
-    // centre of mass and inertia about it, against the exact polygon
-    // moments of benchmark 04's outline (8 thick, rho 0.0027): mass within
-    // 0.1%, COM within 0.001 mm, inertia within 0.1% of the largest diagonal
-    // term. (The same as claims holds, but proving the inertia that close
-    // takes ten times this estimate, and the COM to 0.001 mm is left
-    // undecided.)
     let d = ink(["mass", &bench("06-mass-properties.ink"), "--target", "plate-mp", "--density", "m", "--res", "0.25", "--keys", "mass,center_of_mass,inertia,volume"]);
     let t = &d["targets"][0];
     let m = num(&t["mass"]);
     let c: Vec<f64> = (0..3).map(|k| num(&t["center_of_mass"][k])).collect();
     let i: Vec<Vec<f64>> = (0..3).map(|r| (0..3).map(|s| num(&t["inertia"][r][s])).collect()).collect();
-    // shoelace sums of the outline: A, Sx, Sy, Sxx, Syy, Sxy
     let p = [(0., 0.), (90., 0.), (90., 20.), (70., 20.), (70., 12.), (55., 12.), (40., 35.), (40., 70.), (22., 70.), (22., 50.), (10., 60.), (0., 40.)];
     let (mut a, mut sx, mut sy, mut sxx, mut syy, mut sxy) = (0., 0., 0., 0., 0., 0.);
     for i in 0..p.len() {
@@ -122,9 +89,7 @@ fn b06_plate_mass_properties_match_the_polygon_moments() {
         sxy += (x0 * y1 + 2. * x0 * y0 + 2. * x1 * y1 + x1 * y0) * k / 24.;
     }
     let (rho, h) = (0.0027, 8.0);
-    // the raw moments m, mx, my, mz, mxx, myy, mzz, mxy, mxz, myz
     let e = [a * h, sx * h, sy * h, a * h * h / 2., sxx * h, syy * h, a * h * h * h / 3., sxy * h, sx * h * h / 2., sy * h * h / 2.].map(|v| rho * v);
-    // mass, COM, inertia about the COM
     let me = e[0];
     let ce = [e[1] / me, e[2] / me, e[3] / me];
     let io = [[e[5] + e[6], -e[7], -e[8]], [-e[7], e[4] + e[6], -e[9]], [-e[8], -e[9], e[4] + e[5]]];
@@ -141,26 +106,17 @@ fn b06_plate_mass_properties_match_the_polygon_moments() {
 
 #[test]
 fn b07_flange_parts_neither_overlap_nor_stay_undecided() {
-    // At cells of 0.2: the flanges' faces touch over 6600 mm2, past the
-    // search's budget at the model's floor.
     no_interference(&ink(["interfere", &bench("07-bolted-flange.ink"), "--res", "0.2"]));
 }
 
 #[test]
 fn b09_housing_overlaps_only_in_its_press_fits() {
-    // At cells of 0.1: the contact zones' surfaces touch the parts' over more
-    // than the budget covers at the model's floor. (The mass is a claim.)
     no_interference(&ink(["interfere", &bench("09-bearing-housing.ink"), "--res", "0.1"]));
 }
 
 #[test]
 #[ignore = "slow: owed for a change to sweeps, lofts or integrals over them"]
 fn b19_sweeps_match_area_times_length_and_the_loft_its_ruled_sections() {
-    // The duct and the taper: estimates within 1% of area (mean area) x path
-    // length, the expected volumes the file computes (ink check's defs). The frustum's
-    // volume is a claim. The transition's ends exact within 1% (circle r 20,
-    // square 40), its middle within 3% of a ruled loft's 1419.3; the duct
-    // meshes as one watertight shell.
     let f = bench("19-spline-sweep-loft.ink");
     let check = ink(["check", &f]);
     let def = |n: &str| num(&check["defs"].as_array().unwrap().iter().find(|x| x["name"] == n).unwrap()["value"]);
@@ -179,10 +135,6 @@ fn b19_sweeps_match_area_times_length_and_the_loft_its_ruled_sections() {
 #[test]
 #[ignore = "slow: owed for a change to sheet metal or its rules"]
 fn b31_bracket_is_the_formed_volume_and_moved_holes_break_the_rules() {
-    // Volume and mass at cells of 0.1: estimates within 0.1% of the formed
-    // (K = 0.5) 7277.07 mm3 and 19.648 g, and 1.143% over the K = 0.33
-    // blank, 7194.82 (within 1.5%; 0.5% would fail). The ligament rules fail
-    // with a hole moved toward the free edge or the bend.
     let f = bench("31-sheet-bracket.ink");
     let t = &ink(["mass", &f, "--res", "0.1"])["targets"][0];
     near("volume vs formed", num(&t["volume"]["estimate"]), 7277.0707, 0.001);
@@ -196,10 +148,6 @@ fn b31_bracket_is_the_formed_volume_and_moved_holes_break_the_rules() {
 
 #[test]
 fn b34_fit_controls_fail_in_band_and_hold_at_the_middles() {
-    // Each control's witness lies in the bands and fails it: the 10 um
-    // clearance at sizes with (D - d) / 2 < 0.010, the 20 um gap at D - d <=
-    // 0.020, the loose spec at d > D; at the band middles (8.011, 7.9795) the
-    // 10 um clearance holds; interfere: the press fit is the only overlap.
     let f = bench("34-tolerance-fit.ink");
     let a = claims(&ink(["require", &f]));
     let p = |c: &str, k: &str| num(&a[c]["params"][k]);
@@ -219,14 +167,10 @@ fn b34_fit_controls_fail_in_band_and_hold_at_the_middles() {
 
 #[test]
 fn b35_tight_stack_fails_at_an_in_band_corner_and_holds_at_the_values() {
-    // Witnesses with every length in its band and a + b + c > G2 (>= for the
-    // gap), tight-apart's point between G2 and a + b + c along x; with
-    // --nominal both hold: the tolerances are what fails them.
     let f = bench("35-tolerance-stack.ink");
     let a = claims(&ink(["require", &f]));
     let band = |c: &str| {
         let ps = &a[c]["params"];
-        // Written exactly: a band's end is the float it computes to.
         ["a", "b", "c"].iter().all(|k| (9.9 - 1e-9..=10.1 + 1e-9).contains(&num(&ps[*k]))) && (30.1 - 1e-9..=30.3 + 1e-9).contains(&num(&ps["G2"]))
     };
     let sum = |c: &str| ["a", "b", "c"].iter().map(|k| num(&a[c]["params"][*k])).sum::<f64>();
@@ -241,9 +185,6 @@ fn b35_tight_stack_fails_at_an_in_band_corner_and_holds_at_the_values() {
     assert!(n["tight-apart"] == "holds" && n["tight-gap"] == "holds", "{n:?}");
 }
 
-// ---------------------------------------------------------------- slow: benchmarks/run.sh
-
-/// The first hit of a ray from `from` along `dir` on `target`.
 fn ray(file: &str, target: &str, from: [f64; 3], dir: [f64; 3]) -> Value {
     let d = ink(["ray", file, "--target", target, "--from", &format!("{from:?}"), "--dir", &format!("{dir:?}")]);
     let hit = if d["nearest"].is_object() { d["nearest"].clone() } else { d["hits"][0].clone() };
@@ -260,9 +201,6 @@ fn b10_slider_crank_parts_stay_apart_over_a_turn() {
 #[test]
 #[ignore = "slow benchmark: benchmarks/run.sh"]
 fn b11_gearbox_meshes_stay_apart_over_a_pitch() {
-    // Proven continuously over t: the meshing pairs hold to the accuracy
-    // (their teeth come within 0.05 by design), the pair that never meets
-    // holds outright.
     let d = ink(["interfere", &bench("11-gearbox.ink"), "--t-span", "0:1"]);
     no_interference(&d);
     let io = d["pairs"].as_array().unwrap().iter().find(|p| p["pair"][0].as_str().unwrap().ends_with("input") && p["pair"][1].as_str().unwrap().ends_with("output"));
@@ -272,10 +210,6 @@ fn b11_gearbox_meshes_stay_apart_over_a_pitch() {
 #[test]
 #[ignore = "slow benchmark: benchmarks/run.sh"]
 fn b18_ten_thousand_holes_two_ways_and_ten_thousand_pins() {
-    // Both screens within 0.5% of 200 x 200 x 2 - 10000 pi 0.6^2 2 = 57 380.5
-    // mm3 and watertight at 8 cells across a hole; 10 000 pins in the
-    // periodic screen's holes (instances are top-level forms, so the
-    // assembly is written here) collide with nothing.
     let f = bench("18-large-pattern.ink");
     let v = ink(["mass", &f, "--res", "0.2"]);
     for t in ["screen-explicit", "screen-periodic"] {
@@ -296,16 +230,11 @@ fn b18_ten_thousand_holes_two_ways_and_ten_thousand_pins() {
 #[test]
 #[ignore = "slow benchmark: benchmarks/run.sh"]
 fn b20_redistanced_shell_wall_is_2_mm_and_the_naive_one_is_not() {
-    // The solid meshes watertight; the redistanced shell is one solid round
-    // one cavity; along rays from inside the cavity its wall's normal
-    // thickness is 2 within 0.1, the naive shell's off by more than 0.25.
     let f = bench("20-organic-shell.ink");
     let dir = Scratch::new("b20");
     one_watertight_shell(&dir.ink(["mesh", &f, "--target", "mouse", "--out", &dir.path("mouse.stl")]).ok());
     let c = &ink(["components", &f, "--target", "mouse-shell"])["targets"][0];
     assert!(c["solids"] == 1 && c["cavities"] == 1, "{}", pretty(c));
-    // inner wall: the first hit from c; outer: the first coming back from
-    // 200 along; scaled by |cos| to the outer normal
     let wall = |target: &str, c: [f64; 3]| {
         [[0.0f64, 0.0, 1.0], [1.0, 0.0, 0.3]]
             .iter()
@@ -326,11 +255,6 @@ fn b20_redistanced_shell_wall_is_2_mm_and_the_naive_one_is_not() {
 #[test]
 #[ignore = "slow benchmark: benchmarks/run.sh"]
 fn b22_imported_plate_measures_as_its_source_offset_and_shell() {
-    // The supplier's STL, benchmarks/inputs/22-part.stl (benchmarks/tools/22-part-source.ink
-    // meshed). Volume within 0.3% of 20 984.07; by rays the top at z 10, the
-    // counterbore floor at 6, the offset's top at 11, the naive offset of 3f
-    // at 10.333 and the redistanced one at 11; by slices the bore r 8 and the
-    // offset's r 7; the shell one solid round one cavity.
     let f = bench("22-import-offset-measure.ink");
     near("volume", num(&ink(["mass", &f, "--res", "0.2", "--target", "part"])["targets"][0]["volume"]["estimate"]), 20984.07, 0.003);
     for (t, from, want, tol) in [
@@ -355,8 +279,6 @@ fn b22_imported_plate_measures_as_its_source_offset_and_shell() {
 #[test]
 #[ignore = "slow benchmark: benchmarks/run.sh"]
 fn b26_enclosure_wall_is_2_mm_without_false_thin_spots() {
-    // The walls claim's value: the ribs' 1.2 minimum (5%; the file claims
-    // it above 1.1).
     let a = &ink(["require", &bench("26-enclosure.ink"), "--name", "walls"])["requirements"][0];
     near("min thickness", num(&a["value"]), 1.2, 0.05);
 }
@@ -364,15 +286,6 @@ fn b26_enclosure_wall_is_2_mm_without_false_thin_spots() {
 #[test]
 #[ignore = "slow benchmark: benchmarks/run.sh"]
 fn b33_imported_knob_keeps_its_measured_error_volume_and_knurl() {
-    // The 58k-triangle STL, benchmarks/inputs/33-knob.stl (knob_stl). The
-    // import's measured deviation is below the sampling bound sqrt 3 / 2 h
-    // plus each sample's certified error, 0.2165; its volume within 0.2% of
-    // the mesh's 43 663.15 (the samples' own is 0.1% under it: 43 619.5 at
-    // res 0.15 and 0.1, rounding the knurl's tips and the fins' edges);
-    // remeshed,
-    // watertight, one shell, the same volume; rays inward at the 240 knurl
-    // vertices (z 10) see tips past 14.75 and roots inside 14.65 (within
-    // the sampling bound), and the fin faces, rim and bore within 0.005.
     let f = bench("33-large-stl.ink");
     let dir = Scratch::new("b33");
     knob_stl();

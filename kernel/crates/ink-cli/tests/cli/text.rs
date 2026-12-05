@@ -1,7 +1,3 @@
-//! Text params and lettering end to end: a customer's text given by
-//! --param (or an import, or MCP's options), checked against what the
-//! param allows, and the letters made of it.
-
 use crate::common::*;
 use crate::mcp::Server;
 use serde_json::{Value, json};
@@ -39,10 +35,8 @@ fn a_text_param_takes_any_text_it_allows() {
     let f = s.model("sign.ink", SIGN);
     let d = s.ink(["require", &f, "--param", "name=Grace"]).any();
     assert!(d["all_yes"] == true && d["texts"] == json!({"name": "Grace"}), "{}", pretty(&d));
-    // Quoted, a text keeps its commas; the option goes on past it.
     let d = s.ink(["require", &f, "--param", "name=\"Lovelace, Ada\",w=200"]).any();
     assert!(d["all_yes"] == true && d["texts"]["name"] == "Lovelace, Ada", "{}", pretty(&d));
-    // A longer name is wider: the claim at this text fails, saying so.
     let d = s.ink(["require", &f, "--param", "name=Augusta Ada King"]).any();
     let fits = claim(&d, "fits");
     assert!(fits["status"] == "fails" && fits["value"].as_f64().unwrap_or(0.0) > 60.0 && d["texts"]["name"] == "Augusta Ada King", "{}", pretty(&d));
@@ -57,7 +51,6 @@ fn a_text_not_allowed_is_refused_saying_what_is() {
     assert!(e.contains("\"Grace!\" holds \"!\" (character 6), which name does not allow"), "{e}");
     let e = m(s.ink(["check", &f, "--param", "name=ABCDEFGHIJKLMNOPQ"]).err());
     assert!(e.contains("holds 17 characters; name holds 1 to 16"), "{e}");
-    // A number param given words says so, as before text params.
     let d = s.ink(["check", &f, "--param", "w=Grace"]).err();
     assert!(m(d.clone()).contains("unknown unit 'Grace'") && d["error"]["hint"].as_str().is_some_and(|h| h.contains("w is a number param")), "{}", pretty(&d));
 }
@@ -72,7 +65,6 @@ fn an_import_gives_a_text_param_its_value() {
     );
     let d = s.ink(["require", &two]).any();
     assert!(d["all_yes"] == true, "{}", pretty(&d));
-    // --param overrides an import's value, as for numbers.
     let d = s.ink(["require", &two, "--param", "s.name=Ann"]).any();
     assert!(claim(&d, "five")["status"] == "fails", "{}", pretty(&d));
     let bad = s.model("bad.ink", "(import \"std\")\n(import \"sign.ink\" as s (w \"wide\"))\n");
@@ -91,9 +83,6 @@ fn mcp_takes_a_text_param() {
     assert!(err && d.to_string().contains("does not allow"), "{}", pretty(&d));
 }
 
-/// A param's declared cases: every claim is asked at each too, a claim
-/// failing at one fails, and a case --param sets is not asked (the repro
-/// of the issue model-test-cases: a count read at load).
 #[test]
 fn a_claim_is_asked_at_every_declared_case() {
     let s = Scratch::new("text-cases");
@@ -112,7 +101,6 @@ fn a_claim_is_asked_at_every_declared_case() {
     );
     let d = s.ink(["require", &f, "--param", "n=1"]).any();
     assert!(d["all_yes"] == true && d.get("cases").is_none(), "{}", pretty(&d));
-    // A text param's cases are texts it allows, listed by check.
     let t = s.model("sign.ink", &SIGN.replace("(len 1 16))", "(len 1 16) (cases \"Augusta Ada King\" \"I\"))"));
     let d = s.ink(["require", &t]).any();
     let fits = claim(&d, "fits");
@@ -125,12 +113,6 @@ fn a_claim_is_asked_at_every_declared_case() {
     assert!(c["params"].as_array().unwrap().iter().any(|p| p["cases"] == json!(["Augusta Ada King", "I"])), "{}", pretty(&c));
 }
 
-/// A text case is asked at each combination of cases that allows it, every
-/// param set there (its len may be another param's), and only there: a
-/// combination that does not is listed, not asked, and the model builds
-/// for every text the param allows (a case refused at load refused every
-/// customer's text; one dropped there was never asked where another
-/// param's case allowed it).
 #[test]
 fn a_text_case_is_asked_where_its_combination_allows_it() {
     let s = Scratch::new("text-case-allowed");
@@ -144,10 +126,6 @@ fn a_text_case_is_asked_where_its_combination_allows_it() {
     assert!(d["cases_not_allowed"][0]["why"].as_str().is_some_and(|w| w.contains("holds 2 characters; name holds 1 to 1")), "{}", pretty(&d));
 }
 
-/// A run asking claims at declared cases reports each claim at each case
-/// as its own (a call stopped at its time limit counts them: it said "9 of
-/// 1 asserts done"), and each load of the model at a case with its time
-/// (credited to nothing, a stopped run's finished claims took 0 ms).
 #[test]
 fn a_run_at_cases_reports_each_case_and_its_load() {
     let s = Scratch::new("text-cases-progress");
@@ -169,8 +147,6 @@ fn a_run_at_cases_reports_each_case_and_its_load() {
     );
 }
 
-/// Many params' cases make more combinations than a run asks: said, not an
-/// overflow of their product (64 params of 2 cases: 3^64).
 #[test]
 fn too_many_combinations_are_refused_however_many() {
     let s = Scratch::new("text-cases-many");
@@ -180,9 +156,6 @@ fn too_many_combinations_are_refused_however_many() {
     assert!(e["error"]["message"].as_str().is_some_and(|m| m.contains("more than the 256 combinations")), "{}", pretty(&e));
 }
 
-/// A case is its expression's value at each combination, every param set
-/// there: one reading another param took that param's value at the file's
-/// load alone, so "AA" was never asked and a claim failing there held.
 #[test]
 fn a_case_reading_another_param_is_its_value_at_each_combination() {
     let s = Scratch::new("text-case-reads");
@@ -194,8 +167,6 @@ fn a_case_reading_another_param_is_its_value_at_each_combination() {
     assert!(claim(&d, "fits")["status"] == "fails" && d["cases"].as_array().is_some_and(|c| c.contains(&json!({"maxlen": 2.0, "name": "AA"}))), "{}", pretty(&d));
 }
 
-/// A text param's default a combination's other cases do not allow (a
-/// shorter len) is that combination's refusal, not the run's error.
 #[test]
 fn a_default_a_combination_does_not_allow_is_that_combinations_refusal() {
     let s = Scratch::new("text-default-refused");
@@ -205,8 +176,6 @@ fn a_default_a_combination_does_not_allow_is_that_combinations_refusal() {
     assert!(d["cases"] == json!([{"name": "A"}, {"maxlen": 1.0, "name": "A"}]), "{}", pretty(&d));
 }
 
-/// A combination not asked (its text param refuses the text it takes) is
-/// no claim to count: a stopped run said 3 of 4, 5 of 18.
 #[test]
 fn a_combination_not_asked_leaves_the_progress_count() {
     let s = Scratch::new("text-cases-count");
@@ -219,10 +188,6 @@ fn a_combination_not_asked_leaves_the_progress_count() {
     assert!(total == Some(3) && done == 3, "{lines:?}");
 }
 
-/// A combination is loaded once, each case taking its value where the load
-/// reads it: a load at the cases' values from the file's first load (cap
-/// 2, name "A") was a step to {cap 2, name "AA"}, and failed it, though
-/// "A" at cap 2 is no combination; its progress said that load.
 #[test]
 fn a_combination_is_one_load_at_its_cases_own_values() {
     let s = Scratch::new("text-case-one-load");
@@ -239,9 +204,6 @@ fn a_combination_is_one_load_at_its_cases_own_values() {
     assert!(loaded.len() == 3 && !loaded.contains(&&json!({"cap": 2.0, "name": "A"})), "{lines:?}");
 }
 
-/// A text a combination's param refuses stops its load there, before
-/// anything reads it: `(nth (char-codes name) 0)` of a refused "" failed
-/// the whole run.
 #[test]
 fn a_refused_text_is_read_by_nothing() {
     let s = Scratch::new("text-case-refused-read");
@@ -250,14 +212,6 @@ fn a_refused_text_is_read_by_nothing() {
     assert!(d["all_yes"] == true && d["cases_not_allowed"][0]["case"] == json!({"name": ""}) && d["cases"] == json!([]), "{}", pretty(&d));
 }
 
-/// Cases go on params every combination declares: one a `for` over a
-/// param makes at some combinations alone is refused at the load that
-/// shows it, saying what to do, whether it is missing at the params'
-/// values (name-1 at cap 2; two params taking cases together make c-0)
-/// or at a combination (name-0 at cap 0). Asked as each combination
-/// loaded, a combination's own cases were missed past a refusal, and the
-/// run held, guaranteed. A param a `for` makes with no cases takes its
-/// value where it is declared.
 #[test]
 fn cases_on_a_param_some_combinations_declare_are_refused() {
     let s = Scratch::new("text-cases-made");
@@ -268,7 +222,6 @@ fn cases_on_a_param_some_combinations_declare_are_refused() {
     };
     let here = "is declared at this combination but not at the params' values";
     refused("made.ink", "(param cap 1 (cases 2))\n(for i (range cap) (param name-$i \"A\" (cases \"AA\")))\n(require ok (value 1 > 0))\n", "name-1", here);
-    // At the first combination missing it, name-0 at its value there.
     let gone = "(param cap 1 (cases 0))\n(for i (range cap) (param name-$i \"A\" (cases \"AA\")))\n(require ok (value 1 > 0))\n";
     refused("gone.ink", gone, "name-0", "is declared at the params' values but not at this combination");
     let e = s.ink(["require", &s.model("gone.ink", gone)]).err();
@@ -291,9 +244,6 @@ fn cases_on_a_param_some_combinations_declare_are_refused() {
     assert!(claim(&d, "ok")["status"] == "fails" && d["cases"] == json!([{"cap": 2.0}]), "{}", pretty(&d));
 }
 
-/// A param's cases are as many at every combination as at the params'
-/// values: b-0's second case, declared only at a=1, was never asked, and
-/// a claim failing there held, guaranteed. Refused, naming both counts.
 #[test]
 fn a_param_with_more_cases_at_a_combination_is_refused() {
     let s = Scratch::new("text-cases-count");
@@ -312,15 +262,11 @@ fn a_param_with_more_cases_at_a_combination_is_refused() {
         let m = e["error"]["message"].as_str().unwrap_or_default();
         assert!(m.starts_with("at the cases {\"a\":{\"case\":1}}: b-0 declares 2 cases at this combination but 1 at the params' values"), "{}", pretty(&e));
     }
-    // Fewer there is refused alike.
     let fewer = "(param a 0 (cases 1))\n(for i (range (if (== a 0) 1 0)) (param b-$i 0 (cases 1 2)))\n(for i (range (if (== a 1) 1 0)) (param b-$i 0 (cases 1)))\n(require ok (value b-0 < 3))\n";
     let e = s.ink(["require", &s.model("fewer.ink", fewer)]).err();
     assert!(e["error"]["message"].as_str().is_some_and(|m| m.contains("b-0 declares 1 case at this combination but 2 at the params' values")), "{}", pretty(&e));
 }
 
-/// The combinations are the product of the params' cases, each param at
-/// its value or a case, every one asked: a claim failing only where all
-/// three take a case fails.
 #[test]
 fn the_combinations_are_the_product_of_the_cases() {
     let s = Scratch::new("text-cases-product");
@@ -334,15 +280,11 @@ fn the_combinations_are_the_product_of_the_cases() {
     let ok = claim(&d, "ok");
     let failing: Vec<&Value> = ok["cases"].as_array().unwrap().iter().filter(|c| c["status"] == "fails").map(|c| &c["case"]).collect();
     assert!(ok["status"] == "fails" && failing == [&json!({"a": 2.0, "b": 1.0, "c": "BB"})], "{}", pretty(&d));
-    // 257 combinations are more than a run asks.
     let many = format!("(param a 0 (cases {}))\n(require ok (value a > -1))\n", (1..=257).map(|i| i.to_string()).collect::<Vec<_>>().join(" "));
     let e = s.ink(["require", &s.model("many.ink", &many)]).err();
     assert!(e["error"]["message"].as_str().is_some_and(|m| m.contains("more than the 256 combinations")), "{}", pretty(&e));
 }
 
-/// A claim made only at some combinations (a `for` over a param) is
-/// reported, of its cases alone (`at_values` false): fits-1, failing at
-/// cap 2, was dropped and the run held, guaranteed. Progress counts it.
 #[test]
 fn a_claim_made_only_at_a_case_is_reported() {
     let s = Scratch::new("text-claims-made");
@@ -357,9 +299,6 @@ fn a_claim_made_only_at_a_case_is_reported() {
     assert!(total == Some(3) && done == 3, "{lines:?}");
 }
 
-/// A text an imported file's param refuses at a combination is that
-/// combination's refusal: the importing file stopped reading the import's
-/// params ("has no param 'name'") and the run aborted.
 #[test]
 fn a_refusal_in_an_import_is_its_combinations() {
     let s = Scratch::new("text-cases-import");
@@ -369,8 +308,6 @@ fn a_refusal_in_an_import_is_its_combinations() {
     assert!(d["all_yes"] == true && d["cases_not_allowed"].as_array().is_some_and(|c| c.iter().any(|x| x["case"] == json!({"c.cap": 1.0}))), "{}", pretty(&d));
 }
 
-/// A run whose only claim is made at a case does not also say no claim
-/// was checked.
 #[test]
 fn a_claim_made_at_a_case_is_a_claim_checked() {
     let s = Scratch::new("text-cases-only-claim");
@@ -379,19 +316,11 @@ fn a_claim_made_at_a_case_is_a_claim_checked() {
     assert!(d["all_yes"] == false && d.get("no_claims").is_none() && claim(&d, "extra-0")["status"] == "fails", "{}", pretty(&d));
 }
 
-/// Lettering whose load is slow at its cases: four grids of its letters
-/// (redistance) at the cell size `fine`, fast at its default, seconds at
-/// each case (about 12 s a case on 20 cores, unstopped).
 const SLOW_CASES: &str = "(import \"std\")\n(param fine 1 (cases 0.15 0.14 0.13 0.12))\n\
 (def L (lettering \"INK\" (font \"sans\") 20))\n\
 (def g (fold min inf (map (lambda (k) (redistance (extrude-z (- (lettering-2d L) (* k 0.01)) 0 2) (res fine))) (range 4))))\n\
 (body sign (shape g))\n(require tall (value 20 > 1))\n";
 
-/// A load stops at the call's time limit, inside a grid it is sampling:
-/// the call answers in time, saying where the load stopped, marked stopped.
-/// The searches stop 0.5 s in, once the lines before the grid's are loaded
-/// (on a loaded machine, a later stop: `once_the_work_runs`); past the
-/// stop the call spends under PAST_CPU_S answering (`Ink::cpu_past`).
 #[test]
 fn a_slow_load_stops_at_the_time_limit() {
     let s = Scratch::new("text-load-limit");
@@ -408,16 +337,6 @@ fn a_slow_load_stops_at_the_time_limit() {
     );
 }
 
-/// A grid baked past the call's time limit stops the load, whatever pass
-/// of it the limit falls in (its samples, or the bound on their error),
-/// never answering with a grid made after it: stopped at small shares of
-/// its quickest of three whole loads, a load no machine finishes by then
-/// (it would have to run several times faster), it is a stopped error at
-/// the grid's form every time. No clock outside the load is compared to
-/// the limit inside it. The premise is that the stop falls in the grid's
-/// line, past std's: where the machine's load changed after the loads were
-/// timed so that it fell before that line, or after the load finished,
-/// they are timed again (twice at most), every assertion the same.
 #[test]
 #[ignore = "slow: owed for a change to time limits in a load (grid-bake, INK_DEADLINE)"]
 fn a_grid_baked_past_the_time_limit_stops_the_load() {
@@ -457,17 +376,8 @@ fn a_grid_baked_past_the_time_limit_stops_the_load() {
     }
 }
 
-/// Where a test stops a run, as shares of its quickest whole run: late
-/// enough to fall past its first steps, early enough that no run finishes
-/// first.
 const STOP_SHARES: [f64; 2] = [0.15, 0.25];
 
-/// Past the call's time limit no case is loaded: the claims answered at
-/// the file's values stand, each case not loaded is listed and leaves
-/// every claim unknown there, and the call answers in time. The searches
-/// stop 2 s in, once the file's values are loaded (on a loaded machine, a
-/// later stop: `once_the_work_runs`); past it the call spends under
-/// PAST_CPU_S answering (`Ink::cpu_past`).
 #[test]
 #[ignore = "slow: owed for a change to time limits in a load (cases)"]
 fn cases_past_the_time_limit_are_not_loaded_and_said() {

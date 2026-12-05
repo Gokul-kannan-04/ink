@@ -1,18 +1,4 @@
-//! Interval bounds over a box and a step of t, where selects on t fork
-//! (and selects on one condition fork together), against the field
-//! sampled at points and moments: random fields of selects sharing and
-//! nearly sharing conditions, nested in each other, through placements
-//! turning with t, time remapped, min, max, abs and floor (of values
-//! exact in floats: bounds hold the field in real numbers, and a floor of
-//! a rounded value steps where the real one does not), along t or a
-//! ranged param. Every sampled
-//! value must lie in the bound over the step, within the first-order
-//! bound from the step's centre (rates and jump), and, where nothing may
-//! jump, move no faster than the rate. A field `still` must not move.
-//!
-//! 1,200 fields here (seconds); INK_FUZZ_CASES=n runs n, from
-//! INK_FUZZ_SEED, and INK_FUZZ_OUT=file writes each bound's width (to
-//! compare two builds' cost).
+//! INK_FUZZ_CASES=n runs n fields from INK_FUZZ_SEED; INK_FUZZ_OUT=file writes each bound's width.
 
 use ink_core::eval::{Ctx, Inputs, eval_interval_rates_jump, eval_interval_scope, eval_interval_scope_every, eval_points, span_mid};
 use ink_core::graph::{Graph, Node, NodeId, UnOp, Var};
@@ -44,14 +30,12 @@ impl Rng {
     }
 }
 
-/// A random field: its graph, root, and the moments its conditions switch.
 struct Gen {
     g: Graph,
     rng: Rng,
     conds: Vec<NodeId>,
     pool: Vec<NodeId>,
     seams: Vec<f64>,
-    /// The input the motion is along: t, or a ranged param.
     tv: Var,
 }
 
@@ -66,8 +50,6 @@ impl Gen {
     fn t(&mut self) -> NodeId {
         self.g.var(self.tv)
     }
-    /// Conditions switching at `s`, written several ways (the same node
-    /// reused most often), and one switching a hair later.
     fn conditions(&mut self, s: f64) {
         let t = self.t();
         let cs = self.c(s);
@@ -86,7 +68,6 @@ impl Gen {
         let near = self.c(s + 1.0 / 1024.0);
         let c4 = self.g.sub(t, near);
         self.conds.push(c4);
-        // A condition through a floor of t: not a Moment, bounded across.
         if self.rng.chance(0.3) {
             let four = self.c(4.0);
             let ft = self.g.mul(four, t);
@@ -149,16 +130,12 @@ impl Gen {
                 self.g.un(op, a)
             }
             11 => {
-                // A turn at a rate, or a time remap.
                 let t = self.t();
                 let k = self.k(&[1.0, 2.0, 3.0, 7.5, -4.0]);
                 let a = self.g.mul(k, t);
                 if self.rng.chance(0.5) { self.g.un(UnOp::Sin, a) } else { self.g.un(UnOp::Cos, a) }
             }
             12 => {
-                // A floor of what is exact in floats (bounds hold the
-                // field in real numbers; a floor of a rounded value can
-                // step where the real one does not).
                 let a = match self.rng.below(4) {
                     0 => self.g.var(Var::X),
                     1 => self.g.var(Var::Z),
@@ -169,7 +146,6 @@ impl Gen {
                 self.g.un(UnOp::Floor, m)
             }
             13 => {
-                // A select inside a time remap: t := a t + b.
                 let e = self.expr(depth - 1);
                 let t = self.t();
                 let a = self.k(&[1.0, 2.0, 0.5, -1.0]);
@@ -179,7 +155,6 @@ impl Gen {
                 self.g.subst(e, &[(self.tv, r)])
             }
             14 => {
-                // Moved along x by a select on t: a placement's entry.
                 let e = self.expr(depth - 1);
                 let c = self.rng.pick(&self.conds.clone());
                 let (p, q) = (self.expr(depth - 1), self.expr(depth - 1));
@@ -199,8 +174,6 @@ impl Gen {
         self.pool.push(n);
         n
     }
-    /// A part handed between placements by selects on two conditions,
-    /// turning in the middle one: each entry of its placement a select.
     fn handed(&mut self) -> NodeId {
         let (c1, c2) = (self.rng.pick(&self.conds.clone()), self.rng.pick(&self.conds.clone()));
         let turns = 1 + self.rng.below(3);
@@ -238,7 +211,6 @@ impl Gen {
         });
         let p = [Var::X, Var::Y, Var::Z].map(|v| self.g.var(v));
         let d: [NodeId; 3] = std::array::from_fn(|i| self.g.sub(p[i], tt[i]));
-        // q = R^T (p - T)
         let q: [NodeId; 3] = std::array::from_fn(|i| {
             let mut s = self.c(0.0);
             for (j, dj) in d.iter().enumerate() {
@@ -307,7 +279,6 @@ fn generate(seed: u64, tv: Var) -> (Graph, NodeId, Vec<f64>) {
             }
         }
     };
-    // Speeds read through the derivative along t.
     let root = if tv == Var::T && gn.rng.chance(0.15) { gn.g.derivative(root, Var::T) } else { root };
     let seams = gn.seams.clone();
     (gn.g, root, seams)
@@ -353,7 +324,6 @@ fn show(g: &Graph, n: NodeId, depth: usize, out: &mut String) {
     }
 }
 
-/// How far a float evaluation may stray from the real number a bound holds.
 fn slack(x: f64) -> f64 {
     1e-9 * (1.0 + x.abs())
 }
@@ -430,12 +400,10 @@ fn moments(rng: &mut Rng, s: (f64, f64), seams: &[f64]) -> Vec<f64> {
     out
 }
 
-/// The context at moment `t` along `tv`.
 fn at(tv: Var, t: f64) -> Ctx {
     if tv == Var::T { Ctx::new(t, vec![]) } else { Ctx::new(0.0, vec![t]) }
 }
 
-/// Values of `tape` at `pts` at each of `ts` along `tv`: [t][point].
 fn sample(tv: Var, tape: &Tape, ts: &[f64], pts: &[[f64; 3]]) -> Vec<Vec<f64>> {
     let mut out = Vec::new();
     ts.iter()
@@ -446,8 +414,6 @@ fn sample(tv: Var, tape: &Tape, ts: &[f64], pts: &[[f64; 3]]) -> Vec<Vec<f64>> {
         .collect()
 }
 
-/// The checks of one value's bound `v`, centre bound `m`, rate along t
-/// `d` and jump `j` over box and step against its samples.
 fn check(what: &str, v: I, m: I, d: I, j: f64, s: (f64, f64), ts: &[f64], vals: &[Vec<f64>], fail: &mut Vec<String>) {
     let tc = span_mid(s);
     let r = mag(d);
@@ -467,7 +433,6 @@ fn check(what: &str, v: I, m: I, d: I, j: f64, s: (f64, f64), ts: &[f64], vals: 
             }
         }
     }
-    // Nothing may jump: no faster than the rate between any two moments.
     if j == 0.0 && r.is_finite() {
         for ti in 1..ts.len() {
             for pi in 0..vals[ti].len() {
@@ -483,14 +448,9 @@ fn check(what: &str, v: I, m: I, d: I, j: f64, s: (f64, f64), ts: &[f64], vals: 
 }
 
 fn run_case(seed: u64, tally: &mut Tally, write_widths: bool) {
-    // One field in four moves along a ranged param, not t.
     let tv = if seed % 4 == 3 { Var::Param(0) } else { Var::T };
     let (g, root, seams) = generate(seed, tv);
     let tape = Tape::new(&g, root);
-    // Forking every jump inside the last doubles the work per jump: a
-    // build forking selects on one condition apart (as before they rode
-    // one fork) takes minutes on some fields. Those are left out (of both
-    // builds, so they compare).
     let most: u64 = std::env::var("INK_FUZZ_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(1 << 20);
     if tape.forked_steps() > most {
         tally.skipped += 1;
@@ -519,7 +479,6 @@ fn run_case(seed: u64, tally: &mut Tally, write_widths: bool) {
             check("rates", v2, v2, d, j, s, &ts, &vals, &mut fail);
             let sc = eval_interval_scope_every(&tape, &ctx, &inputs, b, true);
             check("every-out", sc.v[n - 1], sc.m[n - 1], sc.d[n - 1], sc.j[n - 1], s, &ts, &vals, &mut fail);
-            // Some inner values, each against its own cone.
             for _ in 0..6 {
                 let k = rng.below(n);
                 if matches!(tape.ssa[k].op, ink_core::tape::Op::Const(_)) {
@@ -546,8 +505,6 @@ fn run_case(seed: u64, tally: &mut Tally, write_widths: bool) {
             return;
         }
     }
-    // STILL-BEGIN
-    // Whether it moves at all, over all of space and the whole span.
     if tv != Var::T {
         return;
     }
@@ -572,7 +529,6 @@ fn run_case(seed: u64, tally: &mut Tally, write_widths: bool) {
             }
         }
     }
-    // STILL-END
 }
 
 #[test]

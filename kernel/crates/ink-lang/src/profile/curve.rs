@@ -1,21 +1,7 @@
-//! Points of a drafted profile that move on curves as its walls lean: a
-//! line wall meeting an arc's (a plane and a cone) or two arcs' meeting, and
-//! where a hull line touches an arc (from a point, or common to two arcs).
-//! Each is a closed form in the span's parameter t (0 at z0, 1 at z1), one
-//! expression evaluated in floats, in outward-rounded bounds over parts of
-//! the span (`Sl`: the load-time proof) and lowered into the field, so that
-//! the proof and the field read the same curve.
-
 use super::*;
 use ink_core::interval::{self, I};
-use std::rc::Rc;
+use std::sync::Arc;
 
-/// An expression in t: a constant, a + b t, or an operation on two, or a
-/// square root. A curve's own expression folds constants and linear terms
-/// in floats as it is built (so that intervals of a difference of two
-/// nearly equal linear terms stay tight): that is its definition, which the
-/// field and the proof both read. Its derivative (`Ex::d`) must be the
-/// derivative of exactly that, so it folds only where the result is exact.
 #[derive(Debug)]
 pub(crate) enum Ex {
     K(f64),
@@ -24,28 +10,19 @@ pub(crate) enum Ex {
     Sqrt(X),
 }
 
-pub(crate) type X = Rc<Ex>;
-/// A moving point.
+pub(crate) type X = Arc<Ex>;
 pub(crate) type XP = [X; 2];
 
 pub(crate) fn kx(v: f64) -> X {
-    Rc::new(Ex::K(v))
+    Arc::new(Ex::K(v))
 }
 
-/// a + s t.
 fn lin(a: f64, s: f64) -> X {
-    if s == 0.0 { kx(a) } else { Rc::new(Ex::Lin(a, s)) }
+    if s == 0.0 { kx(a) } else { Arc::new(Ex::Lin(a, s)) }
 }
 
-fn bx(op: BinOp, a: &X, b: &X) -> X {
-    make(op, a, b, true)
-}
-
-/// a op b; `round`: folding may round (a curve's definition), else only
-/// exact folds (a derivative).
+// `round`: float folding for curve definitions; false allows only exact folds (derivatives/proofs).
 fn make(op: BinOp, a: &X, b: &X, round: bool) -> X {
-    // x op y folded: in floats, or where it is exact (its outward interval
-    // a point).
     let f = |op: BinOp, x: f64, y: f64| {
         if round {
             return Some(f64::bin(op, x, y));
@@ -54,7 +31,6 @@ fn make(op: BinOp, a: &X, b: &X, round: bool) -> X {
         (r.lo == r.hi).then_some(r.lo)
     };
     let k = |x: &Ex| if let Ex::K(v) = *x { Some(v) } else { None };
-    // Exact identities: x + 0, x - 0, x 1, x 0.
     match (op, k(a), k(b)) {
         (BinOp::Add, Some(0.0), _) => return b.clone(),
         (BinOp::Add | BinOp::Sub, _, Some(0.0)) => return a.clone(),
@@ -68,7 +44,6 @@ fn make(op: BinOp, a: &X, b: &X, round: bool) -> X {
     {
         return kx(v);
     }
-    // A linear term's coefficients: a + s t.
     let coef = |x: &Ex| match *x {
         Ex::K(v) => Some((v, 0.0)),
         Ex::Lin(a, s) => Some((a, s)),
@@ -86,23 +61,45 @@ fn make(op: BinOp, a: &X, b: &X, round: bool) -> X {
             return lin(c0, c1);
         }
     }
-    Rc::new(Ex::Bin(op, a.clone(), b.clone()))
+    Arc::new(Ex::Bin(op, a.clone(), b.clone()))
 }
+
 pub(crate) fn xadd(a: &X, b: &X) -> X {
-    bx(BinOp::Add, a, b)
+    make(BinOp::Add, a, b, true)
 }
 pub(crate) fn xsub(a: &X, b: &X) -> X {
-    bx(BinOp::Sub, a, b)
+    make(BinOp::Sub, a, b, true)
 }
 pub(crate) fn xmul(a: &X, b: &X) -> X {
-    bx(BinOp::Mul, a, b)
+    make(BinOp::Mul, a, b, true)
 }
 pub(crate) fn xdiv(a: &X, b: &X) -> X {
-    bx(BinOp::Div, a, b)
+    make(BinOp::Div, a, b, true)
 }
-/// The operations a condition on the paths is built from (walls.rs): only
-/// exact folds (`make`), so that its bounds hold of the real value of the
-/// paths it reads, which the field lowers as they are.
+
+macro_rules! point_ops {
+    () => {
+        pub(crate) fn psub(a: &XP, b: &XP) -> XP {
+            [xsub(&a[0], &b[0]), xsub(&a[1], &b[1])]
+        }
+        pub(crate) fn padd(a: &XP, b: &XP) -> XP {
+            [xadd(&a[0], &b[0]), xadd(&a[1], &b[1])]
+        }
+        pub(crate) fn pscale(a: &XP, s: &X) -> XP {
+            [xmul(&a[0], s), xmul(&a[1], s)]
+        }
+        pub(crate) fn pdot(a: &XP, b: &XP) -> X {
+            xadd(&xmul(&a[0], &b[0]), &xmul(&a[1], &b[1]))
+        }
+        pub(crate) fn pcross(a: &XP, b: &XP) -> X {
+            xsub(&xmul(&a[0], &b[1]), &xmul(&a[1], &b[0]))
+        }
+        pub(crate) fn pnorm(a: &XP) -> X {
+            xsqrt(&pdot(a, a))
+        }
+    };
+}
+
 pub(crate) mod exact {
     use super::*;
     pub(crate) use super::{kx, pk};
@@ -118,36 +115,18 @@ pub(crate) mod exact {
     pub(crate) fn xdiv(a: &X, b: &X) -> X {
         make(BinOp::Div, a, b, false)
     }
-    pub(crate) fn psub(a: &XP, b: &XP) -> XP {
-        [xsub(&a[0], &b[0]), xsub(&a[1], &b[1])]
+    pub(crate) fn xsqrt(a: &X) -> X {
+        Arc::new(Ex::Sqrt(a.clone()))
     }
-    pub(crate) fn padd(a: &XP, b: &XP) -> XP {
-        [xadd(&a[0], &b[0]), xadd(&a[1], &b[1])]
-    }
-    pub(crate) fn pscale(a: &XP, s: &X) -> XP {
-        [xmul(&a[0], s), xmul(&a[1], s)]
-    }
-    pub(crate) fn pdot(a: &XP, b: &XP) -> X {
-        xadd(&xmul(&a[0], &b[0]), &xmul(&a[1], &b[1]))
-    }
-    pub(crate) fn pcross(a: &XP, b: &XP) -> X {
-        xsub(&xmul(&a[0], &b[1]), &xmul(&a[1], &b[0]))
-    }
-    pub(crate) fn pnorm(a: &XP) -> X {
-        Rc::new(Ex::Sqrt(pdot(a, a)))
-    }
+    point_ops!();
 }
 
 pub(crate) fn xsqrt(a: &X) -> X {
     if let Ex::K(v) = **a {
         return kx(f64::sqrt(v));
     }
-    Rc::new(Ex::Sqrt(a.clone()))
+    Arc::new(Ex::Sqrt(a.clone()))
 }
-/// From a at t = 0 to b at t = 1: fixed only where they are equal. (Motion
-/// small beside a coordinate or a radius is real: a wall 1e12 from the
-/// origin moving 0.5, a radius of 1e8 growing 5e-5. Read as rounding, the
-/// paths froze while the walls moved.)
 pub(crate) fn xlin(a: f64, b: f64) -> X {
     lin(a, b - a)
 }
@@ -157,28 +136,8 @@ pub(crate) fn plin(a: P, b: P) -> XP {
 pub(crate) fn pk(a: P) -> XP {
     [kx(a[0]), kx(a[1])]
 }
-pub(crate) fn psub(a: &XP, b: &XP) -> XP {
-    [xsub(&a[0], &b[0]), xsub(&a[1], &b[1])]
-}
-pub(crate) fn padd(a: &XP, b: &XP) -> XP {
-    [xadd(&a[0], &b[0]), xadd(&a[1], &b[1])]
-}
-pub(crate) fn pscale(a: &XP, s: &X) -> XP {
-    [xmul(&a[0], s), xmul(&a[1], s)]
-}
-pub(crate) fn pdot(a: &XP, b: &XP) -> X {
-    xadd(&xmul(&a[0], &b[0]), &xmul(&a[1], &b[1]))
-}
-/// a x b.
-pub(crate) fn pcross(a: &XP, b: &XP) -> X {
-    xsub(&xmul(&a[0], &b[1]), &xmul(&a[1], &b[0]))
-}
-pub(crate) fn pnorm(a: &XP) -> X {
-    xsqrt(&pdot(a, a))
-}
+point_ops!();
 
-/// A value an expression evaluates to: a float, or an interval holding the
-/// real result (rounded outward).
 pub(crate) trait Val: Copy {
     fn k(v: f64) -> Self;
     fn bin(op: BinOp, a: Self, b: Self) -> Self;
@@ -215,19 +174,16 @@ impl Val for I {
     }
 }
 
-/// A node's key in a memo: an expression shares its parts (a contact's
-/// formula reads its circle's centre several times, a partner's curve
-/// inside it), so each is evaluated once.
 fn key(x: &X) -> usize {
-    Rc::as_ptr(x) as usize
+    Arc::as_ptr(x) as usize
 }
 
 impl Ex {
-    pub(crate) fn at<V: Val>(self: &Rc<Self>, t: V) -> V {
+    pub(crate) fn at<V: Val>(self: &Arc<Self>, t: V) -> V {
         self.at_in(t, &mut HashMap::new())
     }
 
-    fn at_in<V: Val>(self: &Rc<Self>, t: V, memo: &mut HashMap<usize, V>) -> V {
+    fn at_in<V: Val>(self: &Arc<Self>, t: V, memo: &mut HashMap<usize, V>) -> V {
         if let Some(&v) = memo.get(&key(self)) {
             return v;
         }
@@ -244,7 +200,6 @@ impl Ex {
         v
     }
 
-    /// Its derivative in t.
     pub(crate) fn d(x: &X) -> X {
         Ex::d_in(x, &mut HashMap::new())
     }
@@ -273,7 +228,6 @@ impl Ex {
         d
     }
 
-    /// The quantities under its square roots (each must stay positive).
     pub(crate) fn radicands(x: &X, out: &mut Vec<X>) {
         match &**x {
             Ex::K(_) | Ex::Lin(..) => {}
@@ -289,7 +243,6 @@ impl Ex {
     }
 }
 
-/// Whether an expression is linear in t.
 pub(crate) fn linear(x: &X) -> bool {
     matches!(**x, Ex::K(_) | Ex::Lin(..))
 }
@@ -299,9 +252,6 @@ pub(crate) fn at<V: Val>(p: &XP, t: V) -> [V; 2] {
     [p[0].at_in(t, &mut memo), p[1].at_in(t, &mut memo)]
 }
 
-/// Where a line wall (unit normal n, n . p = k(t)) meets a circle wall
-/// (centre c, radius r(t)), on side s along n's quarter turn from their
-/// foot.
 pub(crate) fn line_circle(n: P, k: [f64; 2], c: P, r: [f64; 2], s: f64) -> XP {
     let h = xlin(k[0] - dot(n, c), k[1] - dot(n, c));
     let r = xlin(r[0], r[1]);
@@ -310,11 +260,7 @@ pub(crate) fn line_circle(n: P, k: [f64; 2], c: P, r: [f64; 2], s: f64) -> XP {
     padd(&foot, &pscale(&pk([-n[1] * s, n[0] * s]), &q))
 }
 
-/// Where two circle walls (fixed centres, radii r1(t), r2(t)) meet, on side
-/// s along the quarter turn from c1 to c2. The square of the half-chord,
-/// r1^2 - along^2, is written as its four linear factors over (2 d)^2, so
-/// that circles nearly tangent read their small factor (d - |r1 - r2|, or
-/// r1 + r2 - d) directly, not as a difference of squares of their size.
+// Factored as 4 linear terms to avoid catastrophic cancellation when circles are nearly tangent.
 pub(crate) fn circle_circle(c1: P, r1: [f64; 2], c2: P, r2: [f64; 2], s: f64) -> XP {
     let e = sub(c2, c1);
     let d = norm(e);
@@ -327,29 +273,9 @@ pub(crate) fn circle_circle(c1: P, r1: [f64; 2], c2: P, r2: [f64; 2], s: f64) ->
     padd(&padd(&pk(c1), &pscale(&pk(u), &along)), &pscale(&pk([-u[1] * s, u[0] * s]), &q))
 }
 
-/// Where the common tangent of circles (c, r) and (c2, r2) touches the
-/// first (a point is a circle of radius 0), on side s: its normal n has
-/// n . (c2 - c) = r - r2, so n = ((r - r2) d + s w d') / |d|^2, d = c2 - c, d'
-/// its quarter turn, w = sqrt(|d|^2 - (r - r2)^2), read as (|d| - (r - r2))
-/// (|d| + (r - r2)) so that circles nearly tangent read their small factor
-/// directly; the point is c + r n.
-///
-/// Built of exact operations only (`exact`), so that what follows holds of
-/// the expressions the field lowers, not just of the formula: |d'|^2 = |d|^2
-/// and d . d' = 0, so n . n = 1 and n . d = r - r2. The point is on its
-/// circle (|p - c| = |r|), and the line from it to c2 + r2 n (a point: c2;
-/// or the other circle's contact, built so on side -s, whose n is this n)
-/// is at right angles to n: tangent to both, at distance |c2 + r2 n - p| =
-/// w apart. Where w > 0 (its radicands' condition) n and the line move
-/// continuously, so which side of the line the circle lies on is fixed.
-///
-/// The graph folds an operation on two constants in floats as it is
-/// lowered (`Graph::bin`, `Graph::un`): so is the point here, as the field
-/// will read it (`lowered`), and whether any such fold rounded (then the
-/// identities above hold of the formula but not of what the field reads).
+// Built with exact ops so lowering folds only constants; `rounded` flags any constant fold that rounded.
 pub(crate) fn touch(c: &XP, r: &X, c2: &XP, r2: &X, s: f64) -> (XP, bool) {
-    use exact::{padd, pdot, pscale, psub, xadd, xdiv, xmul, xsub};
-    let xsqrt = |a: &X| Rc::new(Ex::Sqrt(a.clone()));
+    use exact::{padd, pdot, pscale, psub, xadd, xdiv, xmul, xsqrt, xsub};
     let pperp = |a: &XP| [xsub(&kx(0.0), &a[1]), a[0].clone()];
     let d = psub(c2, c);
     let dd = pdot(&d, &d);
@@ -363,10 +289,6 @@ pub(crate) fn touch(c: &XP, r: &X, c2: &XP, r2: &X, s: f64) -> (XP, bool) {
     (p, rounded)
 }
 
-/// An expression with its operations on constants folded in floats, as the
-/// graph folds them when it is lowered (`Graph::bin`, `Graph::un`: but an
-/// undefined case, which it keeps); `rounded` set where one is folded (an
-/// exact expression keeps such an operation only where its fold rounds).
 fn lowered(x: &X, memo: &mut HashMap<usize, X>, rounded: &mut bool) -> X {
     if let Some(y) = memo.get(&key(x)) {
         return y.clone();
@@ -381,7 +303,7 @@ fn lowered(x: &X, memo: &mut HashMap<usize, X>, rounded: &mut bool) -> X {
                     *rounded = true;
                     kx(ink_core::graph::bin_f64(*op, u, v))
                 }
-                _ => Rc::new(Ex::Bin(*op, a, b)),
+                _ => Arc::new(Ex::Bin(*op, a, b)),
             }
         }
         Ex::Sqrt(a) => {
@@ -391,7 +313,7 @@ fn lowered(x: &X, memo: &mut HashMap<usize, X>, rounded: &mut bool) -> X {
                     *rounded = true;
                     kx(ink_core::graph::un_f64(UnOp::Sqrt, v))
                 }
-                _ => Rc::new(Ex::Sqrt(a)),
+                _ => Arc::new(Ex::Sqrt(a)),
             }
         }
     };
@@ -399,23 +321,13 @@ fn lowered(x: &X, memo: &mut HashMap<usize, X>, rounded: &mut bool) -> X {
     y
 }
 
-/// The side of two that puts a curve at t nearest p, and which.
 pub(crate) fn nearer(f: impl Fn(f64) -> XP, p: P, t: f64) -> (XP, f64) {
     let (a, b) = (f(1.0), f(-1.0));
     let off = |x: &XP| norm(sub(at(x, t), p));
     if off(&a) <= off(&b) { (a, 1.0) } else { (b, -1.0) }
 }
 
-/// An expression's bounds over a part of the span in second-order slope
-/// form: its value v and derivative d at the part's middle m, and a second
-/// slope s with f(t) = f(m) + f'(m) (t - m) + s (t - m)^2 for every t in
-/// the part (t - m is dt), and its bounds there, met from its operands'
-/// bounds and from that form. Their width falls with the part's square
-/// times the expression's own second derivative, where plain bounds' falls
-/// with the part times the spread its terms' dependence adds: a quantity
-/// read as a difference of nearly equal terms (a point barely off a circle,
-/// circles nearly tangent), or through a square root whose radicand is
-/// small, settles in a few parts where its value moves smoothly.
+// Second-order slope form: f(t) = v + d*(t - m) + s*(t - m)^2, intersected with plain interval bounds.
 #[derive(Clone, Copy)]
 pub(crate) struct Sl {
     v: I,
@@ -425,18 +337,12 @@ pub(crate) struct Sl {
     dt: I,
 }
 
-fn ib(op: BinOp, a: I, b: I) -> I {
-    interval::bin(op, a, b).0
-}
-
 impl Sl {
-    /// t itself over the part.
     pub(crate) fn of(t: I) -> Sl {
         let m = I::point(t.mid());
         Sl { v: m, d: I::point(1.0), s: I::point(0.0), e: t, dt: ib(BinOp::Sub, t, m) }
     }
 
-    /// Its first slope over the part: d + s dt.
     fn slope(&self) -> I {
         ib(BinOp::Add, self.d, ib(BinOp::Mul, self.s, self.dt))
     }
@@ -454,45 +360,39 @@ impl Val for Sl {
         Sl { v: p, d: z, s: z, e: p, dt: z }
     }
     fn bin(op: BinOp, a: Sl, b: Sl) -> Sl {
+        use BinOp::{Add, Div, Mul, Sub};
         let dt = if a.dt.lo != 0.0 || a.dt.hi != 0.0 { a.dt } else { b.dt };
-        let (mul, add, sub, div) = (BinOp::Mul, BinOp::Add, BinOp::Sub, BinOp::Div);
         let v = ib(op, a.v, b.v);
         let (d, s) = match op {
-            BinOp::Add | BinOp::Sub => (ib(op, a.d, b.d), ib(op, a.s, b.s)),
-            // gh - g(m)h(m) - (g'h + gh')(m) dt = (g(m) sh + h(m) sg + G H) dt^2,
-            // G and H the first slopes.
-            BinOp::Mul => (ib(add, ib(mul, a.d, b.v), ib(mul, a.v, b.d)), ib(add, ib(add, ib(mul, a.v, b.s), ib(mul, b.v, a.s)), ib(mul, a.slope(), b.slope()))),
-            // g/h: f' = (g' - f h') / h; the rest over dt^2 is
-            // ((sg - f(m) sh) h(m) - (g' - f h')(m) H) / (h(t) h(m)).
-            BinOp::Div => {
-                let am = ib(sub, a.d, ib(mul, v, b.d));
-                let num = ib(sub, ib(mul, ib(sub, a.s, ib(mul, v, b.s)), b.v), ib(mul, am, b.slope()));
-                (ib(div, am, b.v), ib(div, num, ib(mul, b.e, b.v)))
+            Add | Sub => (ib(op, a.d, b.d), ib(op, a.s, b.s)),
+            // (gh) second slope: g(m)*sh + h(m)*sg + G*H
+            Mul => (ib(Add, ib(Mul, a.d, b.v), ib(Mul, a.v, b.d)), ib(Add, ib(Add, ib(Mul, a.v, b.s), ib(Mul, b.v, a.s)), ib(Mul, a.slope(), b.slope()))),
+            // (g/h) second slope: ((sg - f(m)*sh)*h(m) - (g' - f*h')(m)*H) / (h(t)*h(m))
+            Div => {
+                let am = ib(Sub, a.d, ib(Mul, v, b.d));
+                let num = ib(Sub, ib(Mul, ib(Sub, a.s, ib(Mul, v, b.s)), b.v), ib(Mul, am, b.slope()));
+                (ib(Div, am, b.v), ib(Div, num, ib(Mul, b.e, b.v)))
             }
             _ => unreachable!("a curve's expression adds, subtracts, multiplies and divides"),
         };
         Sl::with(v, d, s, ib(op, a.e, b.e), dt)
     }
     fn sqrt(a: Sl) -> Sl {
-        let (mul, sub, div) = (BinOp::Mul, BinOp::Sub, BinOp::Div);
+        use BinOp::{Add, Div, Mul, Sub};
         let v = <I as Val>::sqrt(a.v);
         let plain = <I as Val>::sqrt(a.e);
-        // Where the radicand's bounds stay above 0: f' = g' / 2f, and the
-        // rest over dt^2 is (2 f(m) sg - g'(m) F) / (2 f(m) (f(t) + f(m))),
-        // F = G / (f(t) + f(m)) the first slope.
         if !(v.lo > 0.0 && a.e.lo > 0.0) {
             return Sl::with(v, I::ENTIRE, I::ENTIRE, plain, a.dt);
         }
-        let two_f = ib(mul, I::point(2.0), v);
-        let sum = ib(BinOp::Add, plain, v);
-        let first = ib(div, a.slope(), sum);
-        let s = ib(div, ib(sub, ib(mul, two_f, a.s), ib(mul, a.d, first)), ib(mul, two_f, sum));
-        Sl::with(v, ib(div, a.d, two_f), s, plain, a.dt)
+        // sqrt(g) second slope: (2*f(m)*sg - g'(m)*F) / (2*f(m)*(f(t) + f(m)))
+        let two_f = ib(Mul, I::point(2.0), v);
+        let sum = ib(Add, plain, v);
+        let first = ib(Div, a.slope(), sum);
+        let s = ib(Div, ib(Sub, ib(Mul, two_f, a.s), ib(Mul, a.d, first)), ib(Mul, two_f, sum));
+        Sl::with(v, ib(Div, a.d, two_f), s, plain, a.dt)
     }
 }
 
-/// Expressions flattened once (each shared part once, in order), to be
-/// evaluated often: a condition over the parts of a span.
 pub(crate) struct Tape {
     ops: Vec<Op>,
     roots: Vec<usize>,
@@ -529,7 +429,6 @@ impl Tape {
         Tape { ops, roots }
     }
 
-    /// Its expressions' values at t.
     pub(crate) fn at<V: Val>(&self, t: V) -> Vec<V> {
         let mut v: Vec<V> = Vec::with_capacity(self.ops.len());
         for op in &self.ops {
@@ -545,13 +444,6 @@ impl Tape {
     }
 }
 
-/// How far from t0 toward t1 (either way) `holds` is proven, given whether
-/// it holds over all of a part of the span (an interval of t): parts it
-/// does not settle are halved, nearest t0 first, and where it fails at a
-/// part's middle, the part toward t0 is halved on to find where. The
-/// furthest t it is proven to, and where it was found to fail (both t1
-/// where it holds throughout); a part too narrow to halve that it does not
-/// settle fails there.
 pub(crate) fn reach(holds: impl Fn(I) -> bool, t0: f64, t1: f64) -> (f64, f64) {
     let part = |a: f64, b: f64| I::new(a.min(b), a.max(b));
     let (mut upto, mut fail) = (t0, t1);
@@ -577,11 +469,6 @@ pub(crate) fn reach(holds: impl Fn(I) -> bool, t0: f64, t1: f64) -> (f64, f64) {
     (upto, fail)
 }
 
-/// The bounds of f over t in [a, b], given its bounds over a part of it
-/// (in slope form, tight to the part's square): over the whole, halved where
-/// a bound is unbounded (a derivative divides by a square root whose
-/// radicand's bound reaches 0 there, though the radicand does not). None
-/// where it is unbounded at a point.
 pub(crate) fn hull(f: impl Fn(I) -> I, a: f64, b: f64) -> Option<I> {
     let mut out: Option<I> = None;
     let mut todo = vec![(a, b)];
@@ -602,20 +489,15 @@ pub(crate) fn hull(f: impl Fn(I) -> I, a: f64, b: f64) -> Option<I> {
     out
 }
 
-/// The most of |f| over t in [a, b] (`hull`).
 pub(crate) fn most(f: impl Fn(I) -> I, a: f64, b: f64) -> Option<f64> {
     hull(f, a, b).map(interval::mag)
 }
 
-/// A moving point's bounds over t in [a, b] (`hull`; unbounded where it
-/// has none).
 pub(crate) fn bounds(p: &XP, a: f64, b: f64) -> [I; 2] {
     [0, 1].map(|k| hull(|t| p[k].at(Sl::of(t)).e, a, b).unwrap_or(I::ENTIRE))
 }
 
 impl Doc {
-    /// An expression in t, as a field of the node t (`memo`: its parts
-    /// lowered already).
     pub(super) fn lower_ex(&mut self, x: &X, t: NodeId, memo: &mut HashMap<usize, NodeId>) -> NodeId {
         if let Some(&n) = memo.get(&key(x)) {
             return n;

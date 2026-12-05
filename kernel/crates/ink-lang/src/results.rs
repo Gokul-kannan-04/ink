@@ -1,11 +1,6 @@
-//! Results as fields: `(study-field form result)` reads any package form's
-//! result (a study's stress, say) as a sampled field, through the
-//! `Form` trait; and the helper packages build such results with.
-
 use super::*;
 
 impl Doc {
-    /// `(study-field form result [(mode k)])`.
     pub(super) fn eval_result(&mut self, e: &Sexp, args: &[Sexp], env: &mut Env) -> R<Value> {
         let usage = "usage: (study-field form result [(mode k)]): a package form's result as a field (a study's stress, a flow's speed), \
                      the results its package names; (mode k): of its mode k, where the form gives modes";
@@ -14,7 +9,6 @@ impl Doc {
             _ => return Err(self.err_hint(e, "bad study-field", Some(usage.into()))),
         };
         let (st, q) = (self.name_of(st)?, self.name_of(q)?);
-        // (mode k): a whole number from 1, known at load time.
         let mode = match opts.first() {
             None => None,
             Some(o) => match o.list() {
@@ -28,7 +22,6 @@ impl Doc {
                 _ => return Err(self.err_hint(o, "bad option", Some(usage.into()))),
             },
         };
-        // A solved result, sampled: what reads it is measured.
         let st = self.resolve(&st).map_err(|m| self.err(e, m))?;
         let Some(x) = self.ext.iter().find(|x| x.name == st && !x.form.results().is_empty()) else {
             return Err(self.err(e, format!("no form with results named '{st}'. Define the study or package form before using it")));
@@ -45,14 +38,11 @@ impl Doc {
             let hint = format!("{head} '{st}' gives {}", results.join(", "));
             return Err(self.err_hint(e, format!("'{q}' is not available for {head} '{st}'"), Some(hint)));
         }
-        // Solved at the params' values: every param it read is now
-        // one number in the model.
         self.bake(&inputs);
         let out = form.run(self, &ctx, &RunOpts::default())?;
         if let Some(why) = out.failure() {
             return Err(self.err(e, format!("{head} '{st}' failed, so it has no '{q}': {why}")));
         }
-        // Its mode k's outcome, and what the mode is.
         let (out, of_mode) = match mode {
             None => (out, String::new()),
             Some(k) => {
@@ -61,21 +51,15 @@ impl Doc {
             }
         };
         let data = out.field(&q).ok_or_else(|| self.err(e, format!("{head} '{st}' gave no '{q}'")))?;
-        // A quantity holds its edge value past its grid, a shape's
-        // field grows by the distance (ResultSpec::shape); its unit,
-        // and its least and most value where it has one.
         let specs = form.results();
         let spec = specs.iter().find(|r| r.name == q).expect("listed above");
         let (unit, data) = (spec.unit, if spec.shape { data } else { data.holding() });
-        // A vector's component (displacement-x): the vector, and the
-        // component's axis.
         let component = specs.iter().find_map(|r| Some((format!("{head} {st}: {}{of_mode}", r.name), r.vector?.iter().position(|c| *c == q)?)));
         let span = out.samples(&q).and_then(|s| {
             let v = s.values.iter().filter(|v| !v.is_nan()).map(|&v| v as f64);
             let (lo, hi) = v.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
             (lo <= hi).then_some((lo, hi))
         });
-        // A sample of the package's solution, which is itself numerical.
         let source = crate::grid::Source {
             what: format!("{head} {st}: {q}{of_mode}"),
             at: format!("{}:{}", self.file, e.line),
@@ -94,10 +78,6 @@ impl Doc {
     }
 }
 
-/// A result sampled on a grid, `NaN` where it has no value (outside the
-/// material), as a field's data: values are carried a few cells past where
-/// they end (averaging known neighbours), so interpolation near surfaces
-/// keeps its level, and `fill` beyond.
 pub fn sampled_result(mut vals: Vec<f32>, dims: [usize; 3], origin: V3, h: f64, fill: f32) -> crate::grid::GridData {
     let at = |i: usize, j: usize, k: usize| crate::grid::index([i, j, k], dims);
     for _ in 0..3 {

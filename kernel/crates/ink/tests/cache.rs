@@ -1,11 +1,3 @@
-//! The kernel's answer cache (ink_kernel::cache::memo_region): a claim, a
-//! wall's thickness included, is answered from the cache exactly when what
-//! it asks the kernel is unchanged (over a solve on ranged params too),
-//! and a cached answer is the one computing it gives; a measured mass is cached as a claim is; a followed
-//! solve's steps are read by a later command asking the same. The tests
-//! point the cache at directories of their own (XDG_CACHE_HOME), each in a
-//! process of its own (`ran_alone`), so they run side by side.
-
 mod common;
 
 use ink::lang::claims::{ClaimOptions, run_asserts};
@@ -34,7 +26,6 @@ const BAR: &str = r#"(import "std")
 (body bar (shape (move (box 20 4 depth) 10 0 0)))
 "#;
 
-/// A binary STL of the box lo..hi, outward-facing.
 fn box_stl(path: &Path, lo: [f32; 3], hi: [f32; 3]) {
     let v = |i: usize| -> [f32; 3] { std::array::from_fn(|a| if (i >> a) & 1 == 1 { hi[a] } else { lo[a] }) };
     let tris: Vec<[[f32; 3]; 3]> = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]]
@@ -51,9 +42,6 @@ fn box_stl(path: &Path, lo: [f32; 3], hi: [f32; 3]) {
     std::fs::write(path, b).unwrap();
 }
 
-/// Each claim's answer, everything but its timing, and whether it was
-/// answered from the cache: the model checked as `ink require --own` does
-/// (declared tolerances, the file's motion), with the cache in `cache`.
 fn answers(dir: &Path, cache: &Path, src: &str, scan: f32) -> Vec<(String, String, bool)> {
     std::fs::write(dir.join("m.ink"), src).unwrap();
     box_stl(&dir.join("scan.stl"), [0.0; 3], [scan; 3]);
@@ -68,9 +56,6 @@ fn answers(dir: &Path, cache: &Path, src: &str, scan: f32) -> Vec<(String, Strin
     rep.asserts.iter().map(|a| (a.name.clone(), format!("{:?} {:?} {:?} {:?}", a.check, a.terms, a.res, a.claim), a.cached)).collect()
 }
 
-/// An answer without where a disproof's witness lies: the search for one
-/// runs in parallel, so computing it twice may find two (`Disproven { .. }`
-/// kept whole but for its contents).
 fn unwitnessed(answer: &str) -> String {
     let mut out = String::new();
     let mut rest = answer;
@@ -93,13 +78,6 @@ fn unwitnessed(answer: &str) -> String {
     out + rest
 }
 
-/// Whether the test `name` (the caller, by its own name) was run in a
-/// process of its own, and passed there: this binary given that test alone.
-/// False in that process, which runs it. Where the cache is (XDG_CACHE_HOME,
-/// INK_NO_CACHE, INK_CACHE_MB) and what it counts (cache::MISSES) are a
-/// process's, so a test sets and reads them as it likes while the others
-/// run side by side. The cache is on there whatever the caller's
-/// environment says (INK_NO_CACHE): these are its tests.
 fn ran_alone(name: &str) -> bool {
     if std::env::var_os("INK_CACHE_TEST").is_some_and(|t| t == name) {
         return false;
@@ -139,18 +117,12 @@ fn a_claim_is_cached_exactly_when_its_question_is_unchanged() {
     let strip = |a: &[(String, String, bool)]| a.iter().map(|x| (x.0.clone(), unwitnessed(&x.1))).collect::<Vec<_>>();
     assert_eq!(strip(&again), strip(&base), "a cached answer is the one computed");
 
-    // (what changed, the source, the scan's size, the claims whose question
-    // changed: None where the kernel's answers it reads may be cached
-    // though the claim's answer changes, as a claim's bound on an integral)
     let cases: Vec<(&str, String, f32, Option<&[&str]>)> = vec![
-        // what only the front end sees: a comment, a name, an unused def
         ("front end", MODEL.replace("(def scan", "; a note\n(def unused 3)\n(def scan").replace("plate", "slab"), 2.0, Some(&[])),
         ("geometry", MODEL.replace("(box w h 2)", "(box w h 2.2)"), 2.0, Some(&["inside", "apart", "small"])),
         ("the pin", MODEL.replace("(move (sphere 1) 20 0 0)", "(move (sphere 1.1) 20 0 0)"), 2.0, Some(&["apart", "walls", "pin-fine", "slides-clear"])),
         ("a claim's box", MODEL.replace("(-6 -3 -2) (6 3 2)", "(-6 -3 -2) (5.02 3 2)"), 2.0, Some(&["inside"])),
         ("a claim's bound", MODEL.replace("< 100", "< 70"), 2.0, None),
-        // a ranged param is in the questions that read it alone (a disproof
-        // names those it reads)
         ("a tolerance", MODEL.replace("(tol -0.1 0.1)", "(tol -0.1 0.3)"), 2.0, Some(&["inside", "apart", "small"])),
         ("a param's value", MODEL.replace("(param h 4)", "(param h 4.5)"), 2.0, Some(&["inside", "apart", "small"])),
         ("a claim's res", MODEL.replace("(22 2 2)) (res 0.5)", "(22 2 2)) (res 0.25)"), 2.0, Some(&["pin-fine"])),
@@ -165,8 +137,6 @@ fn a_claim_is_cached_exactly_when_its_question_is_unchanged() {
             Some(changed) => assert_eq!(names(&got, false), *changed, "{what}: the claims computed again"),
             None => assert!(!names(&got, false).is_empty() || what.contains("bound"), "{what}: something computed again"),
         }
-        // A changed question gets another answer here (the cases are chosen
-        // so), so a stale one would show.
         if *what != "front end" {
             assert_ne!(strip(&got), strip(&base), "{what}: the answers change");
         }
@@ -175,8 +145,6 @@ fn a_claim_is_cached_exactly_when_its_question_is_unchanged() {
     assert_eq!(names(&last, false), Vec::<String>::new());
     assert_eq!(strip(&last), strip(&base));
 
-    // A mass as `ink mass` measures it is a kernel answer too, cached so
-    // that a test run does not measure every catalog part's again.
     let file = dir.join("bar.ink");
     std::fs::write(&file, BAR).unwrap();
     // SAFETY: as in `answers`.
@@ -192,8 +160,26 @@ fn a_claim_is_cached_exactly_when_its_question_is_unchanged() {
     assert_eq!(format!("{first:?}"), format!("{again:?}"));
 }
 
-/// A quick box is keyed by the same complete question as a full bound,
-/// including the region and ranged scope; a hit preserves every float bit.
+#[test]
+fn a_bridge_claim_is_cached_when_a_def_is_added_above_its_part() {
+    if ran_alone("a_bridge_claim_is_cached_when_a_def_is_added_above_its_part") {
+        return;
+    }
+    let root = common::Scratch::new("bridge-cache");
+    let dir = root.join("model");
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = r#"(import "std")
+(def part (subtract (move (box 14 12 8) 0 0 4) (min (move (cylinder-y 3 20) 0 0 4) (move (box 6 20 4) 0 0 2))))
+(require crown (empty (unbridged-along part 0 45 1 10 0.8 1 0)) (accuracy 0.05))
+"#;
+    let cache = root.join("cache");
+    let first = answers(&dir, &cache, model, 1.0);
+    assert!(first[0].1.starts_with("Check { status: Fails") && !first[0].2, "{first:?}");
+    let moved = answers(&dir, &cache, &model.replace("(def part", "(def unrelated (move (sphere 3) 7 7 7))\n(def part"), 1.0);
+    assert!(moved[0].2, "the claim is answered from the cache: {moved:?}");
+    assert_eq!(unwitnessed(&moved[0].1), unwitnessed(&first[0].1));
+}
+
 #[test]
 fn quick_bounds_are_cached_by_the_question_and_round_trip_exactly() {
     use ink::eval::Ctx;
@@ -236,7 +222,6 @@ fn quick_bounds_are_cached_by_the_question_and_round_trip_exactly() {
         assert_eq!(misses, 1, "a changed {what} is computed");
         assert_eq!(ask(&ctx, lo, hi), (value, 0), "a changed {what} is then cached exactly");
     }
-    // The normal and bypass paths compute the same box.
     // SAFETY: alone in its process (`ran_alone`), and no ink work runs meanwhile.
     unsafe { std::env::set_var("INK_NO_CACHE", "1") };
     let uncached = ask(&ctx, lo, hi);
@@ -244,10 +229,6 @@ fn quick_bounds_are_cached_by_the_question_and_round_trip_exactly() {
     assert_eq!(uncached, (first, 1));
 }
 
-/// A question reads what its tapes' evaluation reads: a simplified tape
-/// keeps a param's arithmetic in real numbers where it folded the param
-/// itself away. p ranged over [-2, -1] picks 1e16, and (1e16 + 1) - 1e16
-/// - 1/2 is 1/2 in real numbers, nothing inside, but -1/2 in floats.
 #[test]
 fn a_param_a_simplified_tape_folded_away_is_still_read() {
     use ink::eval::{Ctx, ParamSpans};
@@ -283,8 +264,6 @@ fn a_param_a_simplified_tape_folded_away_is_still_read() {
     assert_eq!(ctx.project(&[&focused]), ctx, "so p stays ranged");
 }
 
-/// u = w + t: a solve on t over a ranged w, which a shape that reads
-/// neither does not ask.
 struct Plus(Vec<ink::tape::Tape>);
 impl ink::eval::Derive for Plus {
     fn owns(&self) -> &[u32] {
@@ -296,8 +275,8 @@ impl ink::eval::Derive for Plus {
     fn tapes(&self) -> &[ink::tape::Tape] {
         &self.0
     }
-    fn fingerprint(&self, _: &mut ink::graph::Fingerprint, _: &ink::tape::Names) -> bool {
-        true
+    fn fingerprint(&self, _: &mut ink::graph::Fingerprint, _: &ink::tape::Names) -> Option<u128> {
+        ink::cache::program()
     }
     fn derive(&self, ctx: &mut ink::eval::Ctx) {
         let w = ctx.p_spans.get(0).unwrap();
@@ -310,9 +289,6 @@ impl ink::eval::Derive for Plus {
     }
 }
 
-/// Whether a question reads t is asked of what it reads: the key leaves
-/// the moment out where its shape does not read t, and the witness read
-/// back is then at the moment asked, though a solve beside it reads t.
 #[test]
 fn a_witness_read_back_is_at_the_moment_asked_beside_a_solve_on_t() {
     use ink::eval::{Ctx, ParamSpans};
@@ -355,9 +331,6 @@ fn a_witness_read_back_is_at_the_moment_asked_beside_a_solve_on_t() {
     assert!((10.0..=11.0).contains(&t), "the witness is at {t}, outside the span asked");
 }
 
-/// A grid is sampled once in a process: a letter met twice takes the
-/// grid its first sampled (a load of "OO" computes what one of "O" does),
-/// and so does a load again (a case's), the cache on disk off.
 #[test]
 fn a_grid_is_sampled_once_in_a_process() {
     if ran_alone("a_grid_is_sampled_once_in_a_process") {
@@ -367,9 +340,6 @@ fn a_grid_is_sampled_once_in_a_process() {
     // SAFETY: alone in its process (`ran_alone`), and no ink work runs meanwhile.
     unsafe { std::env::set_var("INK_NO_CACHE", "1") };
     let misses = || ink::cache::MISSES.load(std::sync::atomic::Ordering::Relaxed);
-    // The results computed loading lettering of `text`, each letter's grid
-    // sampled (letters of cap height h, so no other test's grids), and
-    // loading it again.
     let load = |text: &str, h: f64| -> (usize, usize) {
         let f = root.join(format!("{text}.ink"));
         let src = format!(
@@ -389,9 +359,6 @@ fn a_grid_is_sampled_once_in_a_process() {
     assert!(one.0 > 0 && two == (one.0, 0) && one.1 == 0, "computed loading O, then again: {one:?}; OO: {two:?}");
 }
 
-/// INK_CACHE_MB caps the whole cache on disk (a hosted call's cache lives
-/// in its memory, and the host sets it): 4 MB of answers stored under a
-/// 1 MB cap leave at most 1 MB, the newest kept.
 #[test]
 fn the_cache_keeps_to_ink_cache_mb() {
     if ran_alone("the_cache_keeps_to_ink_cache_mb") {
@@ -403,7 +370,6 @@ fn the_cache_keeps_to_ink_cache_mb() {
         std::env::set_var("XDG_CACHE_HOME", root.join("cache"));
         std::env::set_var("INK_CACHE_MB", "1");
     }
-    // Answers that deflate little: about 200 KB each on disk.
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let mut answer = || -> Vec<u64> {
         (0..25_000)
@@ -424,7 +390,6 @@ fn the_cache_keeps_to_ink_cache_mb() {
     let entries: Vec<std::fs::Metadata> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().metadata().unwrap()).collect();
     #[cfg(unix)]
     let on_disk: u64 = entries.iter().map(|m| std::os::unix::fs::MetadataExt::blocks(m) * 512).sum();
-    // The cache budgets file lengths where Unix block counts are unavailable.
     #[cfg(not(unix))]
     let on_disk: u64 = entries.iter().map(std::fs::Metadata::len).sum();
     assert!(entries.iter().all(|m| m.len() > 150_000), "each answer takes about 200 KB");

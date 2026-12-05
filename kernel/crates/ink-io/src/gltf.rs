@@ -1,35 +1,20 @@
-//! Binary glTF (GLB): an assembly as the web draws it. One mesh per
-//! distinct body (in its own frame, shared by its instances), a node per
-//! instance with its placement, and the motion: each moving node's
-//! placement sampled over the span (LINEAR: translation lerped, rotation
-//! slerped), and a body whose shape itself changes as a flipbook (a mesh
-//! per moment, each shown from its moment to the next by STEP scale keys).
-//! Millimetres and Z up in the file's nodes; a root node scales to metres
-//! and turns Z up to glTF's Y up, so other tools read it the right size and
-//! way up.
-
 use ink_kernel::mesh::Mesh;
 use std::fmt::Write as _;
 
-/// A placement: world = r p + t (rows of r).
+// world = r p + t (rows of r).
 pub type Place = ([[f64; 3]; 3], [f64; 3]);
 
 pub struct GlbMesh<'a> {
     pub name: &'a str,
     pub mesh: &'a Mesh,
-    /// One RGB colour (0..1, sRGB) per vertex.
     pub colors: &'a [[f32; 3]],
-    /// The surface's unit normal at each triangle's corners (three per
-    /// triangle, in order), as the field gives it; empty: from the faces.
+    // Three per triangle, in corner order; empty: from the faces.
     pub normals: &'a [[f32; 3]],
-    /// Metallic, roughness and transmission (0..1) per vertex.
     pub looks: &'a [[f32; 3]],
 }
 
 pub enum Shape {
-    /// An index into the meshes.
     Mesh(usize),
-    /// Meshes shown one after another, at the moments in `GlbScene::flip_times`.
     Flipbook(Vec<usize>),
     Empty,
 }
@@ -37,31 +22,23 @@ pub enum Shape {
 pub struct GlbNode<'a> {
     pub name: &'a str,
     pub shape: Shape,
-    /// Fixed placement (None: identity), or one per moment of `GlbScene::times`.
     pub place: Option<Place>,
     pub motion: Option<Vec<Place>>,
-    /// JSON object written as the node's `extras` ("" for none).
     pub extras: String,
 }
 
 pub struct GlbScene<'a> {
     pub meshes: Vec<GlbMesh<'a>>,
     pub nodes: Vec<GlbNode<'a>>,
-    /// Seconds from the span's start of each motion sample and each flipbook frame.
     pub times: Vec<f64>,
     pub flip_times: Vec<f64>,
-    /// JSON object written as the scene's `extras` ("" for none).
     pub extras: String,
 }
 
-/// Crease angle: faces meeting at more than this keep a sharp edge; given
-/// normals (exact, so the same wherever the surface is smooth), corners
-/// whose normals differ by more than a degree.
-const CREASE_COS: f64 = 0.766; // 40 degrees
-
-/// The glTF extension a material lets light through by.
+// Faces meeting past 40 degrees keep a sharp edge; given (exact) normals, past 1 degree.
+const CREASE_COS: f64 = 0.766;
+const GIVEN_COS: f64 = 0.99985;
 const TRANSMISSION: &str = "KHR_materials_transmission";
-const GIVEN_COS: f64 = 0.99985; // 1 degree
 
 #[derive(Default)]
 struct Bin {
@@ -71,7 +48,6 @@ struct Bin {
 }
 
 impl Bin {
-    /// A buffer view of `bytes` (target: 34962 vertices, 34963 indices, 0 none).
     fn view(&mut self, bytes: &[u8], target: u32) -> usize {
         while !self.data.len().is_multiple_of(4) {
             self.data.push(0);
@@ -110,7 +86,6 @@ impl Bin {
     }
 }
 
-/// A number as JSON (finite; shortest round trip).
 fn num(x: f64) -> String {
     if x.is_finite() { format!("{x}") } else { "0".into() }
 }
@@ -135,9 +110,6 @@ fn srgb_to_linear(c: f32) -> f32 {
     if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
 }
 
-/// Vertices split where faces meet at a crease, each with its normal (the
-/// mean of the corners' `normals` around it that agree, else the faces'
-/// area weighted on its side), and the source vertex it came from.
 fn shade(m: &Mesh, normals: &[[f32; 3]]) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>, Vec<u32>) {
     let face_n: Vec<[f64; 3]> = m.tris.iter().map(|t| ink_core::v3::normal(t.map(|i| m.verts[i as usize]))).collect();
     let corner_n = |f: usize, c: usize| match normals.get(3 * f + c) {
@@ -149,7 +121,6 @@ fn shade(m: &Mesh, normals: &[[f32; 3]]) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u
         if l > 0.0 { v.map(|c| c / l) } else { v }
     };
     let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    // Faces around each vertex.
     let mut start = vec![0u32; m.verts.len() + 1];
     for t in &m.tris {
         for &i in t {
@@ -167,8 +138,6 @@ fn shade(m: &Mesh, normals: &[[f32; 3]]) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u
             fill[i as usize] += 1;
         }
     }
-    // Per vertex, its corners in groups by direction: each joins the first
-    // group whose summed normal is within the crease angle.
     let (mut pos, mut nrm, mut src) = (Vec::new(), Vec::new(), Vec::new());
     let mut corner = vec![0u32; 3 * m.tris.len()];
     for v in 0..m.verts.len() {
@@ -198,8 +167,6 @@ fn shade(m: &Mesh, normals: &[[f32; 3]]) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u
     (pos, nrm, corner, src)
 }
 
-/// Rotation (unit quaternion x, y, z, w) and scale of a placement's r,
-/// a mirror taken out as scale x = -1.
 fn rotation(r: &[[f64; 3]; 3]) -> ([f64; 4], f64) {
     let det = r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1]) - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0]) + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
     let sx = if det < 0.0 { -1.0 } else { 1.0 };
@@ -222,7 +189,6 @@ fn rotation(r: &[[f64; 3]; 3]) -> ([f64; 4], f64) {
     (q.map(|c| c / l), sx)
 }
 
-/// A glTF matrix (column major) of a placement.
 fn matrix(p: &Place) -> String {
     let (r, t) = p;
     let m = [r[0][0], r[1][0], r[2][0], 0.0, r[0][1], r[1][1], r[2][1], 0.0, r[0][2], r[1][2], r[2][2], 0.0, t[0], t[1], t[2], 1.0];
@@ -231,13 +197,6 @@ fn matrix(p: &Place) -> String {
 
 pub fn glb(scene: &GlbScene) -> Vec<u8> {
     let mut bin = Bin::default();
-    // Materials: one per distinct look. A mesh has a primitive per
-    // metallic, roughness and transmission its triangles have (a
-    // triangle's: that of two of its corners, else its first's), each to
-    // the nearest 1/16 (so a finish varying smoothly is a few primitives,
-    // not one per value); a primitive of one colour has it as its
-    // material's, else its vertices carry colours. Transmission above 0 is
-    // KHR_materials_transmission's factor.
     let mut materials: Vec<String> = Vec::new();
     let mut gmeshes: Vec<String> = Vec::new();
     for m in &scene.meshes {
@@ -296,15 +255,12 @@ pub fn glb(scene: &GlbScene) -> Vec<u8> {
         gmeshes.push(format!("{{\"name\":{},\"primitives\":[{}]}}", json_str(m.name), prims.join(",")));
     }
 
-    // Nodes: 0 is the root (mm, Z up -> m, Y up); then each node, and a
-    // flipbook's frames after it as its children.
     let mut nodes: Vec<String> = vec![String::new()];
     let mut roots: Vec<usize> = Vec::new();
     let mut channels: Vec<String> = Vec::new();
     let mut samplers: Vec<String> = Vec::new();
     let mut tracks: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
     let time_in = (!scene.times.is_empty()).then(|| bin.floats(&scene.times.iter().map(|&t| t as f32).collect::<Vec<_>>(), 1, 0, true));
-    // A track's values, shared by every node that moves the same way.
     let mut sampler = |bin: &mut Bin, input: usize, v: Vec<f32>, width: usize, interp: &str| -> usize {
         let key: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).chain((input as u32).to_le_bytes()).chain([width as u8]).collect();
         let out = *tracks.entry(key).or_insert_with(|| bin.floats(&v, width, 0, false));
@@ -326,7 +282,7 @@ pub fn glb(scene: &GlbScene) -> Vec<u8> {
                 let mut sx = 1.0;
                 for (r, t) in places {
                     let (mut q, s) = rotation(r);
-                    // The shorter way round from the last sample.
+                    // Take the shorter way round from the last sample.
                     if q.iter().zip(&prev).map(|(a, b)| a * b).sum::<f64>() < 0.0 {
                         q = q.map(|c| -c);
                     }
@@ -360,7 +316,6 @@ pub fn glb(scene: &GlbScene) -> Vec<u8> {
         match &n.shape {
             Shape::Mesh(m) => fields.push(format!("\"mesh\":{m}")),
             Shape::Flipbook(frames) => {
-                // Frame i is scaled 1 from its moment to the next, else 0.
                 let ft = &scene.flip_times;
                 let mut kids = Vec::new();
                 for (i, &m) in frames.iter().enumerate() {
@@ -388,8 +343,9 @@ pub fn glb(scene: &GlbScene) -> Vec<u8> {
         }
         nodes[k] = format!("{{{}}}", fields.join(","));
     }
-    let up = "0.001,0,0,0, 0,0,-0.001,0, 0,0.001,0,0, 0,0,0,1";
-    nodes[0] = format!("{{\"name\":\"ink\",\"matrix\":[{}],\"children\":[{}]}}", up.replace(' ', ""), roots.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(","));
+    // Root: mm, Z up -> m, Y up.
+    let up = "0.001,0,0,0,0,0,-0.001,0,0,0.001,0,0,0,0,0,1";
+    nodes[0] = format!("{{\"name\":\"ink\",\"matrix\":[{up}],\"children\":[{}]}}", roots.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(","));
 
     let mut j = String::new();
     let _ = write!(j, "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"ink\"}},\"scene\":0,\"scenes\":[{{\"nodes\":[0]");

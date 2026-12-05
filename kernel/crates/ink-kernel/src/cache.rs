@@ -1,28 +1,3 @@
-//! Results cached on disk by content: `$XDG_CACHE_HOME/ink/<kind>/<key>` (or
-//! ~/.cache/ink/...), one deflated JSON file per key. A key (`key`) is the
-//! cache's schema, the hash of the running executable (`code`), and the
-//! fingerprint of everything the result was computed from: the expanded
-//! inputs, the options, and the keys of the upstream results it used. The
-//! executable's bytes hold all the code that computed a result: every
-//! crate, the dependencies as resolved, the features, the compiler and its
-//! flags, and the maths library (the `libm` crate: ink_core::graph::defined).
-//! Keys are 128 bits, so two never meet by chance. So a rebuilt binary or a
-//! change to the inputs misses and a stale result is never served; two
-//! programs (the CLI and a viewer) keep their own entries. Disabled with
-//! INK_NO_CACHE=1. The whole cache, every kind together, is kept near
-//! 8 GB on disk (INK_CACHE_MB megabytes where that is set: a host whose
-//! disk is its memory caps it), least recently used first out, so a kind
-//! no build writes any more goes too. Best effort: any failure just
-//! means recomputing. Results computed for trial designs (`trial`: the
-//! designs an optimizer or a central difference visits) are read but not
-//! written.
-//!
-//! The kernel's own answers (`memo`: proofs, integrals, searches) are kept
-//! by what was asked, exactly as the kernel sees it: the tapes, the context
-//! and the options. So a claim whose question is unchanged is answered from
-//! the cache, whatever else in the file changed, while the binary is the
-//! same.
-
 use ink_core::V3;
 use ink_core::eval::Ctx;
 use ink_core::graph::Fingerprint;
@@ -34,29 +9,19 @@ fn dir(kind: &str) -> Option<PathBuf> {
     if std::env::var_os("INK_NO_CACHE").is_some() {
         return None;
     }
-    code()?;
     let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
     Some(base.join("ink").join(kind))
 }
 
-/// The layout of keys and entries: bumped when it changes.
 pub const SCHEMA: u64 = 2;
 
-/// The key of a result: the cache schema, the code that computed it
-/// (`code`), and the fingerprint of its inputs (including the keys of
-/// upstream results it used).
-pub fn key(inputs: u128) -> u128 {
+pub fn key(code: u128, inputs: u128) -> u128 {
     let mut fp = ink_core::graph::Fingerprint::default();
-    // No code (it could not be read): nothing is loaded or stored (`dir`).
-    fp.word(SCHEMA).key(code().unwrap_or(0)).key(inputs);
+    fp.word(SCHEMA).key(code).key(inputs);
     fp.value()
 }
 
-/// The hash of the running executable's bytes, read once per process: the
-/// identity of all the code that computes a result. On Linux the file the
-/// process runs (/proc/self/exe), even if its path was rebuilt since. None
-/// where it cannot be read: then nothing is cached.
-pub fn code() -> Option<u128> {
+pub fn program() -> Option<u128> {
     static CODE: std::sync::OnceLock<Option<u128>> = std::sync::OnceLock::new();
     *CODE.get_or_init(|| {
         let path = if cfg!(target_os = "linux") { PathBuf::from("/proc/self/exe") } else { std::env::current_exe().ok()? };
@@ -64,14 +29,7 @@ pub fn code() -> Option<u128> {
     })
 }
 
-/// A 128-bit hash of `bytes`, at memory speed (a 33 MB binary in a few
-/// milliseconds; FNV's byte at a time takes ten times as long on one
-/// thread): each 8-byte word mixed with its position into two independent
-/// sums, over blocks on threads of its own, then the length and the tail.
-/// Not rayon's: `code` runs it once for all threads, so a rayon worker
-/// waiting on it would wait for its own blocks (every worker of a busy
-/// pool deadlocked so). Not for adversaries: two builds differ in many
-/// words.
+/// Not rayon's: `program` hashes once for all threads, and a rayon worker waiting on it would deadlock.
 fn hash(bytes: &[u8]) -> u128 {
     use ink_core::graph::mix64;
     let sum = |first: usize, words: &[u8]| {
@@ -101,7 +59,6 @@ fn hash(bytes: &[u8]) -> u128 {
 pub fn load<T: serde::de::DeserializeOwned>(kind: &str, key: u128) -> Option<T> {
     let path = dir(kind)?.join(format!("{key:032x}.json.z"));
     let bytes = std::fs::read(&path).ok()?;
-    // Mark it used (eviction goes by modification time).
     if let Ok(f) = std::fs::File::options().append(true).open(&path) {
         _ = f.set_modified(std::time::SystemTime::now());
     }
@@ -109,47 +66,55 @@ pub fn load<T: serde::de::DeserializeOwned>(kind: &str, key: u128) -> Option<T> 
     serde_json::from_slice(&json).ok()
 }
 
+pub fn enabled() -> bool {
+    std::env::var_os("INK_NO_CACHE").is_none()
+}
+
 pub fn store<T: serde::Serialize>(kind: &str, key: u128, value: &T) {
+    store_inner(kind, key, value, true);
+}
+
+pub fn store_if_absent<T: serde::Serialize>(kind: &str, key: u128, value: &T) {
+    store_inner(kind, key, value, false);
+}
+
+fn store_inner<T: serde::Serialize>(kind: &str, key: u128, value: &T, overwrite: bool) {
     if TRIALS.load(Ordering::Relaxed) > 0 || crate::stop::reached() {
         return;
     }
     let Some(dir) = dir(kind) else { return };
     let Ok(json) = serde_json::to_vec(value) else { return };
     let bytes = miniz_oxide::deflate::compress_to_vec(&json, 3);
-    // Write then rename, so concurrent readers never see a partial file
-    // (each write its own file: threads may store one key at once).
+    // Write then publish atomically so concurrent readers never see a partial file.
     static WRITES: AtomicUsize = AtomicUsize::new(0);
     let tmp = dir.join(format!("{key:032x}.{}.{}.tmp", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
+    let dest = dir.join(format!("{key:032x}.json.z"));
     if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&tmp, &bytes).is_ok() {
-        _ = std::fs::rename(&tmp, dir.join(format!("{key:032x}.json.z")));
-        if let Some(root) = dir.parent() {
+        let published = if overwrite {
+            std::fs::rename(&tmp, &dest).is_ok()
+        } else {
+            // hard_link fails with AlreadyExists without replacing an existing entry.
+            let ok = std::fs::hard_link(&tmp, &dest).is_ok();
+            _ = std::fs::remove_file(&tmp);
+            ok
+        };
+        if !published {
+            _ = std::fs::remove_file(&tmp);
+        } else if let Some(root) = dir.parent() {
             prune(root, bytes.len() as u64, budget());
         }
     }
 }
 
-/// The bytes the whole cache keeps on disk, unless INK_CACHE_MB says.
 const BUDGET: u64 = 8192 * 1024 * 1024;
 
-/// The bytes the whole cache keeps on disk: INK_CACHE_MB megabytes (a
-/// whole number above 0), else BUDGET. Read at each store, as the cache's
-/// directory is.
 fn budget() -> u64 {
     std::env::var("INK_CACHE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&mb| mb > 0).map_or(BUDGET, |mb| mb << 20)
 }
 
-/// Trials running in this process (`trial`).
 static TRIALS: AtomicUsize = AtomicUsize::new(0);
 
-/// Run `f` on a trial design: nothing is stored while it runs, on any
-/// thread (a trial's queries run on rayon's workers, which a flag of the
-/// calling thread did not reach). A search's designs are points of a
-/// continuous space that no later question asks for again, and an elastic
-/// solve's entry is tens of megabytes: storing each would cost a second of
-/// serialising per design and evict, within one run, the entries later
-/// questions do ask for.
 pub fn trial<R>(f: impl FnOnce() -> R) -> R {
-    // Ends the trial on the way out, unwinding included.
     struct End;
     impl Drop for End {
         fn drop(&mut self) {
@@ -161,62 +126,52 @@ pub fn trial<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Work computed in this process where a cached result could have served
-/// it (not found, not cacheable, or caching off): kernel answers (`answer`)
-/// and whatever else is cached its own way (a study's solve, a sampled
-/// grid, a mesh, a wall's thickness), each of which says so (`computed`).
-/// What a claim recomputed is the misses during it.
 pub static MISSES: AtomicUsize = AtomicUsize::new(0);
 
-/// Results read from a cache in this process (`served`). A claim's answer
-/// came from the cache where it read at least one and recomputed nothing:
-/// a claim that computes without a cache (a param's value) was not.
 pub static HITS: AtomicUsize = AtomicUsize::new(0);
 
-/// Count a result read from a cache (HITS).
 pub fn served() {
     HITS.fetch_add(1, Ordering::Relaxed);
 }
 
 thread_local! {
-    /// This thread's misses (as MISSES counts them), and whether the last
-    /// answer `answer` gave on it was found (`here`).
     static HERE: std::cell::Cell<(usize, bool)> = const { std::cell::Cell::new((0, false)) };
 }
 
-/// This thread's misses so far, and whether the last answer `answer` gave
-/// on it was found: what one question of several asked side by side
-/// recomputed, which MISSES, counting every thread's, does not tell.
 pub fn here() -> (usize, bool) {
     HERE.get()
 }
 
-/// Count a result just computed in place of a cached one (MISSES): every
-/// cache besides `answer`'s calls it after it computes, or a claim that
-/// solved a study would be reported cached.
+pub fn count_here(n: usize) {
+    if n > 0 {
+        HERE.set((HERE.get().0 + n, false));
+    }
+}
+
 pub fn computed() {
     MISSES.fetch_add(1, Ordering::Relaxed);
     HERE.set((HERE.get().0 + 1, false));
 }
 
-/// The key of a kernel answer: the query's name,
-/// and what `inputs` hashes (everything the answer depends on: its tapes
-/// with `Tape::fingerprint`, its context with `Ctx::fingerprint`, every
-/// option; `ask_region` for a query over a region). None: caching is off, or `inputs` says the question cannot be
-/// hashed (false).
-pub fn ask(query: &str, inputs: impl FnOnce(&mut Fingerprint) -> bool) -> Option<u128> {
+pub fn ask(code: u128, query: &str, inputs: impl FnOnce(&mut Fingerprint) -> bool) -> Option<u128> {
     dir(ANSWERS)?;
     let mut fp = Fingerprint::default();
     fp.str(query);
-    inputs(&mut fp).then(|| key(fp.value()))
+    inputs(&mut fp).then(|| key(code, fp.value()))
 }
 
 const ANSWERS: &str = "answers";
 
-/// The answer under `key` if it is cached, else `compute`d and stored. An
-/// answer is stored only where reading it back gives it exactly (JSON has
-/// no infinities or NaN): a hit is what computing it again would give.
+/// Stored only where reading it back gives it exactly (JSON has no infinities or NaN).
 pub fn answer<T: serde::Serialize + serde::de::DeserializeOwned + std::fmt::Debug>(key: Option<u128>, compute: impl FnOnce() -> T) -> T {
+    answer_if(key, compute, |_| true)
+}
+
+pub(crate) fn answer_if<T: serde::Serialize + serde::de::DeserializeOwned + std::fmt::Debug>(
+    key: Option<u128>,
+    compute: impl FnOnce() -> T,
+    complete: impl FnOnce(&T) -> bool,
+) -> T {
     if let Some(v) = key.and_then(|k| load::<T>(ANSWERS, k)) {
         served();
         HERE.set((HERE.get().0, true));
@@ -225,6 +180,7 @@ pub fn answer<T: serde::Serialize + serde::de::DeserializeOwned + std::fmt::Debu
     let v = compute();
     computed();
     if let Some(k) = key
+        && complete(&v)
         && let Ok(json) = serde_json::to_vec(&v)
         && serde_json::from_slice::<T>(&json).is_ok_and(|back| format!("{back:?}") == format!("{v:?}"))
     {
@@ -233,11 +189,8 @@ pub fn answer<T: serde::Serialize + serde::de::DeserializeOwned + std::fmt::Debu
     v
 }
 
-/// A query over the region `lo..hi` of `tapes`, cached: keyed by the
-/// tapes, the region, the context as they read it (`Ctx::project`) and
-/// what `inputs` adds (the options). `compute` is given that context alone,
-/// so its answer cannot depend on what the key leaves out.
 pub fn memo_region<T: serde::Serialize + serde::de::DeserializeOwned + std::fmt::Debug>(
+    code: u128,
     query: &str,
     tapes: &[&Tape],
     ctx: &Ctx,
@@ -245,34 +198,56 @@ pub fn memo_region<T: serde::Serialize + serde::de::DeserializeOwned + std::fmt:
     inputs: impl FnOnce(&mut Fingerprint),
     compute: impl FnOnce(&Ctx) -> T,
 ) -> T {
-    let (key, ctx) = ask_region(query, tapes, ctx, (lo, hi), inputs);
+    let (key, ctx) = ask_region(code, query, tapes, ctx, (lo, hi), inputs);
     answer(key, || compute(&ctx))
 }
 
-/// `memo_region`'s answer where it is cached already, and nothing
-/// computed where it is not: for what is worth reading only for free (a
-/// cost estimate reading ink check's survey).
-pub fn cached_region<T: serde::de::DeserializeOwned>(query: &str, tapes: &[&Tape], ctx: &Ctx, (lo, hi): (V3, V3), inputs: impl FnOnce(&mut Fingerprint)) -> Option<T> {
-    load(ANSWERS, ask_region(query, tapes, ctx, (lo, hi), inputs).0?)
+pub fn cached_region<T: serde::de::DeserializeOwned>(code: u128, query: &str, tapes: &[&Tape], ctx: &Ctx, (lo, hi): (V3, V3), inputs: impl FnOnce(&mut Fingerprint)) -> Option<T> {
+    load(ANSWERS, ask_region(code, query, tapes, ctx, (lo, hi), inputs).0?)
 }
 
-/// `memo_region`'s key (None: not cached), and the context its answer is
-/// computed in, cached or not: the projected one (`Ctx::project`).
-pub fn ask_region(query: &str, tapes: &[&Tape], ctx: &Ctx, (lo, hi): (V3, V3), inputs: impl FnOnce(&mut Fingerprint)) -> (Option<u128>, Ctx) {
+pub fn ask_region(code: u128, query: &str, tapes: &[&Tape], ctx: &Ctx, region: (V3, V3), inputs: impl FnOnce(&mut Fingerprint)) -> (Option<u128>, Ctx) {
+    match dir(ANSWERS) {
+        Some(_) => region_key(code, query, tapes, ctx, region, inputs),
+        None => (None, ctx.project(tapes)),
+    }
+}
+
+/// `ask_region`'s key whether or not answers are stored: asks in one process with one key may share
+/// one answer.
+pub fn region_key(code: u128, query: &str, tapes: &[&Tape], ctx: &Ctx, (lo, hi): (V3, V3), inputs: impl FnOnce(&mut Fingerprint)) -> (Option<u128>, Ctx) {
     let ctx = ctx.project(tapes);
-    let key = ask(query, |fp| {
-        lo.iter().chain(&hi).for_each(|v| _ = fp.f64(*v));
-        inputs(fp);
-        question(fp, tapes, &ctx).is_some()
-    });
+    let mut fp = Fingerprint::default();
+    fp.str(query);
+    lo.iter().chain(&hi).for_each(|v| _ = fp.f64(*v));
+    inputs(&mut fp);
+    let key = question(&mut fp, tapes, &ctx).is_some().then(|| key(code, fp.value()));
     (key, ctx)
 }
 
-/// Hash a question's tapes and the context they read (projected:
-/// `Ctx::project`) into `fp`, their tags and params numbered in the
-/// question (`Names`, which it gives for the caller's own inputs that name
-/// one). None: it cannot be hashed (a derivation that is not data:
-/// Derive::fingerprint).
+/// The key, where answers are stored.
+pub fn stored(key: Option<u128>) -> Option<u128> {
+    key.filter(|_| dir(ANSWERS).is_some())
+}
+
+/// Each index's answer, computed once for each key (all at once) and once for each index with none.
+pub fn once_per_key<T: Clone + Send + Sync>(keys: &[Option<u128>], compute: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    use rayon::prelude::*;
+    let mut first = std::collections::HashMap::new();
+    let class: Vec<usize> = keys.iter().enumerate().map(|(i, k)| k.map_or(i, |k| *first.entry(k).or_insert(i))).collect();
+    #[cfg(test)]
+    COMPUTED.with(|n| n.set(n.get() + (0..keys.len()).filter(|&i| class[i] == i).count()));
+    let done: Vec<Option<T>> = (0..keys.len()).into_par_iter().map(|i| (class[i] == i).then(|| compute(i))).collect();
+    class.iter().map(|&c| done[c].clone().unwrap()).collect()
+}
+
+#[cfg(test)]
+thread_local!(pub(crate) static COMPUTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+pub fn stored_answer<T: serde::de::DeserializeOwned>(key: Option<u128>) -> Option<T> {
+    load(ANSWERS, stored(key)?)
+}
+
 pub fn question(fp: &mut Fingerprint, tapes: &[&Tape], ctx: &Ctx) -> Option<Names> {
     let names = Names::of(tapes, ctx);
     fp.word(tapes.len() as u64);
@@ -280,18 +255,7 @@ pub fn question(fp: &mut Fingerprint, tapes: &[&Tape], ctx: &Ctx) -> Option<Name
     ctx.fingerprint(fp, &names).then_some(names)
 }
 
-/// After a store of `wrote` bytes under `root` (the cache: a directory per
-/// kind), delete the least recently used entries of every kind beyond
-/// `budget` bytes on disk (a small entry takes a 4 KiB block: a million of
-/// them several times their length). Reading every entry's metadata takes
-/// a second over a million entries, so it is done once a tenth of the
-/// budget has been written since the last time, by any process: each store
-/// appends a byte per 4 KiB it wrote to `root/written`, which pruning
-/// empties. One pass prunes at a time, in any thread of any process: the
-/// one holding the lock on that file (the others skip it: passes over one
-/// listing, each deleting to the budget counting its own deletions alone,
-/// would together empty the cache). It reads the count again once it holds
-/// the lock, since a pass that just ended has emptied it.
+/// One pass prunes at a time (the lock): overlapping passes each deleting to the budget would empty the cache.
 fn prune(root: &std::path::Path, wrote: u64, budget: u64) {
     use std::io::Write;
     let Ok(mut f) = std::fs::File::options().create(true).append(true).open(root.join("written")) else { return };
@@ -300,7 +264,6 @@ fn prune(root: &std::path::Path, wrote: u64, budget: u64) {
         return;
     }
     // Windows needs a writable handle to lock and truncate the counter.
-    // Keep the writes above append-only so concurrent stores add to it.
     #[cfg(windows)]
     let Ok(f) = std::fs::File::options().read(true).write(true).open(root.join("written")) else { return };
     if f.try_lock().is_err() || !due(&f) {
@@ -351,7 +314,6 @@ mod trial_tests {
             assert!(on());
             trial(|| assert!(on()));
             assert!(on(), "an inner scope leaves the outer one a trial");
-            // A trial's work on rayon's workers is in it too.
             assert!(rayon::join(on, on) == (true, true));
         });
         assert!(!on());
@@ -368,8 +330,6 @@ mod tests {
     use super::key;
     use std::path::PathBuf;
 
-    /// A directory at `tag` (a name, then perhaps a path in it) in the
-    /// temporary directory; the directory named is removed when dropped.
     struct Fixture(PathBuf, PathBuf);
 
     impl Fixture {
@@ -389,12 +349,6 @@ mod tests {
 
     #[test]
     fn the_cache_is_pruned_once_a_tenth_of_its_budget_is_written() {
-        // 64 entries of a block, over a budget of 16 blocks: a store of a
-        // block (under a tenth of it) leaves them, the second takes the
-        // oldest out to 90% of it, of every kind: a kind no build writes
-        // any more goes as the others' entries come. The kind's directory
-        // holds its entries alone (a count of them is what
-        // crates/ink/tests/cache.rs reads).
         let f = Fixture::new("prune/answers");
         std::fs::create_dir_all(&f.0).unwrap();
         let t0 = std::time::SystemTime::now() - std::time::Duration::from_secs(1000);
@@ -404,7 +358,6 @@ mod tests {
             std::fs::File::options().append(true).open(&p).unwrap().set_modified(t0 + std::time::Duration::from_secs(i)).unwrap();
         }
         let left = || std::fs::read_dir(&f.0).unwrap().count();
-        // Another kind's entries, older than all of them.
         let old = f.1.join("reads");
         std::fs::create_dir_all(&old).unwrap();
         for i in 0..4u64 {
@@ -426,11 +379,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn concurrent_prunes_leave_the_cache_at_its_budget() {
-        // 512 entries of a block and 4 of 64, over a budget of 256 blocks,
-        // pruned by 8 threads at once (as by a test suite's many ink processes),
-        // each having written past a tenth of it: one prunes, to 90% of
-        // the budget. Passes over overlapping listings each deleted to the
-        // budget counting their own deletions alone, and left nothing.
         let f = Fixture::new("concurrent/answers");
         std::fs::create_dir_all(&f.0).unwrap();
         let t0 = std::time::SystemTime::now() - std::time::Duration::from_secs(1000);
@@ -456,10 +404,6 @@ mod tests {
 
     #[test]
     fn a_proof_key_holds_all_it_reads() {
-        // Every input of a proof changes its key (cache::ask): the tape, t,
-        // the motion's span, a ranged param's span, band and value, a param
-        // it reads, the region, each option; a param it does not read, ranged
-        // or not, does not.
         use crate::ranged::ProofOptions;
         use ink_core::eval::{Ctx, ParamSpans};
         use ink_core::graph::{Graph, Var};
@@ -475,10 +419,10 @@ mod tests {
         };
         let ctx = Ctx { p_spans: ParamSpans::new([(0, (0.5, 1.5))]), ..Ctx::new(0.25, vec![1.0, 7.0]) };
         let opts = ProofOptions { res: None, finest: 0.01, depth: 8, tol: 0.05, boxes: crate::query::BOXES };
-        let k = |t: &Tape, c: &Ctx, lo: f64, o: ProofOptions| super::ask_region("prove", &[t], c, ([lo; 3], [1.0; 3]), |fp| o.fingerprint(fp)).0;
+        let k = |t: &Tape, c: &Ctx, lo: f64, o: ProofOptions| super::ask_region(crate::code(), "prove", &[t], c, ([lo; 3], [1.0; 3]), |fp| o.fingerprint(fp)).0;
         let (t0, base) = (tape(2.0), k(&tape(2.0), &ctx, -1.0, opts));
         if base.is_none() {
-            return; // caching is off
+            return;
         }
         let with = |f: &dyn Fn(&mut Ctx)| {
             let mut c = ctx.clone();
@@ -504,12 +448,8 @@ mod tests {
         }
         assert_eq!(with(&|c| c.params[1] = 8.0), base, "a param the tape does not read");
         assert_eq!(with(&|c| c.p_spans = ParamSpans::new([(0, (0.5, 1.5)), (1, (6.0, 8.0))])), base, "a ranged param the tape does not read");
-        // which the proof is not given: it is computed in the context its
-        // key hashes
-        let (_, given) = super::ask_region("prove", &[&t0], &ctx, ([-1.0; 3], [1.0; 3]), |_| {});
+        let (_, given) = super::ask_region(crate::code(), "prove", &[&t0], &ctx, ([-1.0; 3], [1.0; 3]), |_| {});
         assert_eq!((given.params.len(), given.params[0], given.t, &given.p_spans), (1, 1.0, 0.25, &ctx.p_spans));
-        // The same expression built another way, in a graph holding more,
-        // is the same tape.
         let mut g = Graph::new();
         let (y, p, t) = (g.var(Var::Y), g.var(Var::Param(0)), g.var(Var::T));
         let c = g.constant(2.0);
@@ -523,14 +463,9 @@ mod tests {
 
     #[test]
     fn a_key_holds_names_by_their_place_in_the_question() {
-        // A part imported into two models: its tags and params numbered
-        // after what each declared before it. Its questions' keys are the
-        // same in both, but where a ranged param (which a witness names by
-        // the model's number) or the order of the part's names differs.
         use ink_core::eval::{Ctx, ParamSpans};
         use ink_core::graph::{Graph, Var};
         use ink_core::tape::Tape;
-        // The part, after `before` tags and params of the model's own.
         let part = |before: u32, swap: bool| {
             let mut g = Graph::new();
             for i in 0..before {
@@ -551,10 +486,10 @@ mod tests {
             params.extend([1.0, 2.0]);
             Ctx { p_spans: ParamSpans::new(ranged.map(|k| (k, (0.5, 1.5)))), ..Ctx::new(0.0, params) }
         };
-        let k = |t: &Tape, c: &Ctx| super::ask_region("prove", &[t], c, ([-1.0; 3], [1.0; 3]), |_| {}).0;
+        let k = |t: &Tape, c: &Ctx| super::ask_region(crate::code(), "prove", &[t], c, ([-1.0; 3], [1.0; 3]), |_| {}).0;
         let base = k(&part(0, false), &ctx(0, None));
         if base.is_none() {
-            return; // caching is off
+            return;
         }
         assert_eq!(k(&part(3, false), &ctx(3, None)), base, "the same part after three tags and params of the model's");
         assert_ne!(k(&part(3, true), &ctx(3, None)), base, "its params read the other way round");
@@ -562,17 +497,12 @@ mod tests {
         assert_ne!(ranged, base, "a param ranged");
         assert_ne!(k(&part(3, false), &ctx(3, Some(3))), ranged, "a ranged param, which a witness names, numbered otherwise");
         assert_eq!(k(&part(0, false), &ctx(0, Some(0))), ranged);
-        // It does not read t: its key is the same at every moment of a
-        // motion; a tape reading t keys each moment (a_proof_key_holds_all_it_reads).
         let at = |t: f64, span: Option<(f64, f64)>| Ctx { t, t_span: span, ..ctx(0, None) };
         assert_eq!(k(&part(0, false), &at(2.5, Some((0.0, 8.0)))), base, "a moment and a span the part does not read");
     }
 
     #[test]
     fn a_grid_key_holds_its_samples() {
-        // A grid's samples are fixed once made (a mutation would not
-        // compile: GridData), and each of them is in the key of an answer
-        // on it.
         use ink_core::eval::Ctx;
         use ink_core::graph::{Graph, Var};
         use ink_core::grid::GridData;
@@ -581,11 +511,11 @@ mod tests {
             let mut g = Graph::new();
             let at = [g.var(Var::X), g.var(Var::Y), g.var(Var::Z)];
             let f = g.grid(std::sync::Arc::new(d), at);
-            super::ask_region("prove", &[&Tape::new(&g, f)], &Ctx::new(0.0, vec![]), ([0.0; 3], [1.0; 3]), |_| {}).0
+            super::ask_region(crate::code(), "prove", &[&Tape::new(&g, f)], &Ctx::new(0.0, vec![]), ([0.0; 3], [1.0; 3]), |_| {}).0
         };
         let base = key(GridData::new([0.0; 3], 1.0, [2; 3], vec![1.0; 8]));
         if base.is_none() {
-            return; // caching is off
+            return;
         }
         let mut one = vec![1.0; 8];
         one[7] = -1.0;
@@ -603,9 +533,13 @@ mod tests {
 
     #[test]
     fn keys_hold_the_code_and_the_inputs() {
-        assert_ne!(key(1), key(2));
-        assert!(super::code().is_some(), "the test binary is readable");
-        // any word, its place, or the length changes the code's hash
+        let code = crate::code();
+        assert_ne!(key(code, 1), key(code, 2));
+        assert_eq!(code, crate::code());
+        assert!(code != 0 && code != ink_core::code());
+        assert_ne!(key(code, 1), key(ink_core::code(), 1));
+        let program = super::program().expect("the test binary is readable");
+        assert_ne!(key(code, 1), key(program, 1));
         let bytes: Vec<u8> = (0..1000u32).map(|i| (i * 7) as u8).collect();
         let h = super::hash(&bytes);
         let mut other = bytes.clone();
@@ -618,11 +552,37 @@ mod tests {
         assert_eq!(super::hash(&bytes), h);
     }
 
-    /// `code` hashes once for every thread, on whichever asks first: here
-    /// a thread outside rayon's pool, while every worker waits for it. A
-    /// hash on the pool's workers deadlocked so (a viewer's tests did).
+    #[cfg(target_os = "linux")]
     #[test]
-    fn the_code_is_hashed_while_every_rayon_worker_waits_for_it() {
+    fn the_code_is_the_same_in_another_program_holding_it() {
+        use std::io::Write;
+        let said = || format!("code {:032x} program {:032x}", crate::code(), super::program().unwrap());
+        if std::env::var_os("INK_CODE_TEST").is_some() {
+            println!("{}", said());
+            return;
+        }
+        let f = Fixture::new("code");
+        std::fs::create_dir_all(&f.0).unwrap();
+        let copy = f.0.join("other");
+        std::fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
+        std::fs::File::options().append(true).open(&copy).unwrap().write_all(b"another program").unwrap();
+        let mut other = std::process::Command::new(&copy);
+        other.args(["--exact", "cache::tests::the_code_is_the_same_in_another_program_holding_it", "--nocapture", "--test-threads=1"]).env("INK_CODE_TEST", "1");
+        let out = loop {
+            match other.output() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => std::thread::sleep(std::time::Duration::from_millis(10)),
+                out => break out.unwrap(),
+            }
+        };
+        let printed = String::from_utf8_lossy(&out.stdout).into_owned();
+        let theirs = printed.lines().find_map(|l| l.find("code ").map(|at| l[at..].to_string())).unwrap_or_else(|| panic!("{printed}"));
+        let ours = said();
+        assert_eq!(ours.split(" program ").next(), theirs.split(" program ").next());
+        assert_ne!(ours, theirs, "another program");
+    }
+
+    #[test]
+    fn the_program_is_hashed_while_every_rayon_worker_waits_for_it() {
         use std::sync::{Arc, OnceLock, mpsc};
         let bytes = vec![7u8; 1 << 22];
         let once: Arc<OnceLock<u128>> = Arc::default();

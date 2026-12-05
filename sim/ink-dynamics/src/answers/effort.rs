@@ -1,20 +1,13 @@
-//! Effort limits, mass bounds, and sampling over a motion.
-
 use super::{BAR, asserts_at, claim_value, claims, claims_at, claims_at_moment, every_claim_at, load_error, model, near, rotor, witness, words};
 use crate::Model;
 use ink_lang::claims::Status;
 
-/// The peak |effort| of actuator a over the span's measured moments.
 fn peak(m: &Model, a: usize, span: (f64, f64)) -> f64 {
     let s = m.steps(span);
     let middles = s.ends.windows(2).map(|w| ink_core::eval::span_mid((w[0], w[1])));
     [span.0, span.1].into_iter().chain(middles).map(|t| m.at(t).effort[a].abs()).fold(0.0, f64::max)
 }
 
-/// A bar spinning 16 times a second under gravity in its plane: its
-/// effort varies with its angle at constant speed, which the coordinate's
-/// speed and acceleration give no steps for; 16 steps all land at one
-/// phase. Its rotation's steps find the peak, m g r.
 #[test]
 fn steps_follow_a_turning_body() {
     let src = format!(
@@ -31,8 +24,6 @@ fn steps_follow_a_turning_body() {
     assert_eq!(c[0].1, Status::Fails, "{c:?}");
 }
 
-/// A cart pushed harder to the end: its peak is at the span's end, which
-/// a step's middle never is.
 #[test]
 fn the_span_ends_are_measured() {
     let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s)
@@ -45,10 +36,6 @@ fn the_span_ends_are_measured() {
     assert_eq!(claims(src)[0].1, Status::Fails);
 }
 
-/// A drive limited to 5 N for a moment (a 0.2 ms outage, and dips of 2e-10
-/// and 2e-12 s), pushing 10 N all along: each of the limit's jumps is found
-/// apart from the other to the resolution of t, so the moment inside the
-/// outage is measured and the claim fails there.
 #[test]
 fn a_limits_own_jumps_are_steps() {
     for half in ["0.0001", "1e-10", "1e-12"] {
@@ -64,9 +51,30 @@ fn a_limits_own_jumps_are_steps() {
     }
 }
 
-/// A turntable spinning about its axis, gravity along it: no effort, so
-/// what the efforts differ by is rounding, which splits no step and leaves
-/// none loose.
+#[test]
+fn a_crossed_or_undefined_limit_refuses_only_actuators_sharing_its_coordinate() {
+    let m = model(
+        r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
+        (body block (shape (box 10 10 10)) (attr density 1g/cm3))
+        (assembly (drives (x 0) (y 0))
+          (instance a block (at) (slide x x) (effort-limits -50N 50N))
+          (instance b block (at (move 0 20 0)) (slide x x) (effort-limits -50N 50N))
+          (instance c block (at (move 0 40 0)) (slide x y) (effort-limits -50N 50N)))
+        (assembly root (instance d (drives (/ t 1s) (* 2 (/ t 1s)))))"#,
+    );
+    let actuator = |path: &str| m.actuators.iter().position(|a| a.path == path).unwrap();
+    let (a, b, c) = (actuator("root/d/a"), actuator("root/d/b"), actuator("root/d/c"));
+    let mut at = m.at_once(0.5);
+    assert!([a, b, c].into_iter().all(|k| m.refusal(k, &at).is_none()));
+    for lo in [60.0, f64::NAN] {
+        at.lo[b] = lo;
+        let why = m.refusal(b, &at).unwrap();
+        assert!(why.contains("root/d/b"), "{why}");
+        assert_eq!(m.refusal(a, &at), Some(why));
+        assert!(m.refusal(c, &at).is_none());
+    }
+}
+
 #[test]
 fn rounding_splits_no_step() {
     let src = format!(
@@ -79,9 +87,6 @@ fn rounding_splits_no_step() {
     assert_eq!(claims(&src)[0].1, Status::Holds);
 }
 
-/// What an effort leaves out makes its claim unknown, saying so: a block
-/// whose shape rides the screw's coordinate (its weight is not counted),
-/// and a passive elbow moved as if driven (the motion cannot happen).
 #[test]
 fn a_claim_says_what_its_effort_leaves_out() {
     let lift = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s)
@@ -91,6 +96,9 @@ fn a_claim_says_what_its_effort_leaves_out() {
         (assembly root (instance l (lift (* 50 (/ t 1s) (/ t 1s)))))"#;
     let c = claims(lift);
     assert!(c[0].1 == Status::Unknown && c[0].2.contains("root/l/b"), "{c:?}");
+    // Its mass alone is measured (its inertia is not counted): a 50 mm cube of steel.
+    let m = model(lift).deforming;
+    assert!(matches!(m.as_slice(), [(l, Some(g))] if l == "root/l/b" && (g - 981.25).abs() <= 0.02 * 981.25), "{m:?}");
     let arm = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s)
         (body link (shape (move (box 200 10 10) 100 0 0)) (attr density 2.7g/cm3) (frame tip (at (move 200 0 0))))
         (assembly (arm (sh 0) (el 0)) (instance a link (at (rot-x 90)) (turn z sh) (effort-limits -2000N*mm 2000N*mm)) (instance b link (frame-of a tip) (turn z el)))
@@ -99,10 +107,6 @@ fn a_claim_says_what_its_effort_leaves_out() {
     assert!(c[0].1 == Status::Unknown && c[0].2.contains("r.el"), "{c:?}");
 }
 
-/// A smooth band circulating round two fixed pulleys, its pulley turned by
-/// the coordinate: its shape does not move, its material does, as its
-/// `carried` says, so its inertia is counted: its mass at the pulley's
-/// surface speed, m r^2.
 #[test]
 fn a_carried_belt_counts_its_material_moving() {
     let mut m = model(
@@ -120,16 +124,12 @@ fn a_carried_belt_counts_its_material_moving() {
     m.set_mass("root/d/p", 0.0, [0.0; 3], [[0.0; 3]; 3]);
     assert!(m.deforming.is_empty() && m.carried.iter().map(|(l, _)| l.as_str()).eq(["root/d/b"]), "{:?} {:?}", m.deforming, m.carried);
     let (lam, _, len) = m.strip("root/d/b");
-    // N mm per rad/s^2 of the pulley: m r^2, g mm^2 as 1e-6 N mm s^2.
     let (r, alpha) = (10.0, 720.0f64.to_radians());
     let want = 1e-6 * lam * len * r * r * alpha;
     let got = m.at(0.5).effort[0];
     assert!((got - want).abs() < 1e-9 * want, "{got} against {want}");
 }
 
-/// A length passed as a constant, read by the bar's shape and by its
-/// drive (a ratio): a size, not a coordinate, so the bar is rigid and
-/// weighs; the claim fails as the same bar of fixed length does.
 #[test]
 fn a_constant_a_shape_reads_is_a_size() {
     let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s)
@@ -141,8 +141,6 @@ fn a_constant_a_shape_reads_is_a_size() {
     assert_eq!(claims(src)[0].1, Status::Fails);
 }
 
-/// A bar whose length is toleranced: an effort found at one length says
-/// nothing of the others, so the claim over the band is unknown.
 #[test]
 fn an_effort_over_a_toleranced_param_is_unknown() {
     let c = claims(
@@ -155,8 +153,6 @@ fn an_effort_over_a_toleranced_param_is_unknown() {
     assert!(c[0].1 == Status::Unknown && words(&c[0].2).contains(&"L"), "{c:?}");
 }
 
-/// A massless planet that only t turns adds nothing to any effort: it
-/// needs no mass, and is driven by nothing.
 #[test]
 fn a_body_only_t_moves_needs_no_mass() {
     let m = model(
@@ -169,11 +165,6 @@ fn a_body_only_t_moves_needs_no_mass() {
     assert_eq!(m.driven_by_nothing, ["root/planet"]);
 }
 
-/// A rotor at 6000 rpm for 2 s, its axis across gravity: round about its
-/// spin, its effort reads the spin's rate and acceleration, not its angle,
-/// so its steps need not resolve the rotation (4500 would, past the
-/// budget), and its measured centre and inertia are made round, so its
-/// effort is the same at every angle, to rounding.
 #[test]
 fn a_round_rotor_needs_no_steps_for_its_spin() {
     let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
@@ -182,14 +173,10 @@ fn a_round_rotor_needs_no_steps_for_its_spin() {
         (assembly root (instance m (motor (* 36000 (/ t 1s)))))"#;
     let s = model(src).steps((0.0, 2.0));
     assert!(s.ends.len() < 100 && s.loose.is_empty(), "{} steps, {} loose", s.ends.len() - 1, s.loose.len());
-    assert_eq!(claims(src)[0].1, Status::Holds);
+    let c = claims(src);
+    assert!(c[0].1 == Status::Holds && c[0].3.contains("(0 halvings") && c[0].3.contains("at every moment of the span"), "{c:?}");
 }
 
-/// A stepper's rotor modelled as its D-cut shaft (turn symmetry of order
-/// 1, its centre 0.1 mm off its axis), given its datasheet's 54 g cm2 as
-/// its spin-inertia: a balanced rotor about its own z axis, read as round.
-/// Spun up to 6000 rpm over 2 s, its axis across gravity, it needs no steps
-/// for its spin, and its effort is J alpha throughout.
 #[test]
 fn a_rotor_with_a_spin_inertia_is_balanced_about_its_axis() {
     let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
@@ -207,14 +194,6 @@ fn a_rotor_with_a_spin_inertia_is_balanced_about_its_axis() {
     assert_eq!(claims(src)[0].1, Status::Holds);
 }
 
-/// The same rotor 1 mm off its axis, a balanced one (a spin-inertia)
-/// carried 1 mm off it, and a rotor 1 mm off its axis spun up on a
-/// carriage, its axis along gravity (its centre circling shakes the
-/// carriage, m r omega^2 along its slide): each one's departure from round
-/// reaches past its limits (0.72 N mm of weight against 0.7; 29 N of
-/// shaking against 20), so its claim is not decided with it as a margin:
-/// its rotation is resolved, past the budget, and the claim fails at a
-/// step it measures past its limits, or is unknown; it never holds.
 #[test]
 fn an_eccentric_past_its_limits_is_still_resolved() {
     let eccentric = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
@@ -240,12 +219,6 @@ fn an_eccentric_past_its_limits_is_still_resolved() {
     }
 }
 
-/// An FRC-style shooter shaft: a 1/2" hex shaft (round: a hexagon's turn
-/// symmetry) turned by a joint, level, carrying on its frames a hub with
-/// six bolt holes and a set screw's hole, a 22-tooth sprocket on a hex
-/// bore (turn symmetry of order 2) bolted to the hub's face, and a clamp
-/// collar with its screw on the collar's frame; its motor's limits +-limit
-/// (N mm), turned by `angle` (degrees).
 fn frc_shaft(limit: f64, angle: &str) -> String {
     format!(
         r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
@@ -274,18 +247,8 @@ fn frc_shaft(limit: f64, angle: &str) -> String {
     )
 }
 
-/// A spin-up to 6000 rpm with a 0.25 s time constant, and held.
 const SPIN_UP: &str = "(* 36000 (- (/ t 1s) (* 0.25 (- 1 (exp (* -4 (/ t 1s)))))))";
 
-/// The FRC shaft spun up to 6000 rpm and held: the hub, sprocket, collar
-/// and screw ride the shaft's frames, so they spin with it as one mass.
-/// Its weight off the axis (29 g mm) moves the effort by at most m r g,
-/// 0.29 N mm, under 1% of the spin-up's 47 N mm: the steps read them with
-/// the spin at rest (4096, loose, without) and say so. Held at 6000 rpm
-/// from the start, that weight is all its effort, but far inside +-400 N
-/// mm: taken as the claim's margin it decides, so the rotation is not
-/// resolved, and the claim says the margin. So does the eccentric rotor
-/// held at 6000 rpm, 0.72 N mm against +-100.
 #[test]
 fn a_hub_sprocket_and_collar_riding_a_hex_shaft_decide_at_6000_rpm() {
     let eccentric = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
@@ -301,19 +264,9 @@ fn a_hub_sprocket_and_collar_riding_a_hex_shaft_decide_at_6000_rpm() {
     let held = frc_shaft(400.0, "(* 36000 (/ t 1s))");
     assert!(model(&held).steps((0.0, 2.0)).basis.contains("root/s/shaft with root/s/hub, root/s/sprocket, root/s/collar, root/s/screw"));
     let c = claims(&held);
-    // (0.2884, from what departs: the hub, the collar and the screw repeat about their own lines, every
-    // half turn or more, which leaves nothing of their measures' changes across them.)
     assert!(c[0].3.contains("within 0.2884"), "{}", c[0].3);
 }
 
-/// The FRC shaft spun up against limits of +-47 N mm: its effort read
-/// round peaks at 46.84 at the start, 0.16 inside them, and its departure
-/// from round can move it 0.29 at any angle. Started at 180 degrees its
-/// effort there is 46.56: within its bound of a limit the claim is
-/// undecided, never holding on the angle a step happens to sample (it held
-/// so before). Started at 0, its effort there is 47.10, past a limit of
-/// 46.7 at a moment the steps measure by more than its bodies' measures can
-/// move it (0.35): a witness, so it fails (past 47 by 0.10, it is undecided).
 #[test]
 fn an_effort_within_its_bound_of_a_limit_is_undecided() {
     let c = claims(&frc_shaft(47.0, &format!("(+ 180 {SPIN_UP})")));
@@ -322,12 +275,6 @@ fn an_effort_within_its_bound_of_a_limit_is_undecided() {
     assert!(c[0].1 == Status::Fails, "{c:?}");
 }
 
-/// Round bodies turning together spun up to 6000 rpm: a roller line (a
-/// sub-assembly turned by one joint, tilted by a float turn) whose roller
-/// sits along the axis and whose 20-tooth gear (turn symmetry of order 20)
-/// is flipped onto it, and a gear riding a round rotor's shaft frame. None
-/// needs steps for its spin; the effort is their inertia times the
-/// spin-up, constant.
 #[test]
 fn round_bodies_turning_together_need_no_steps_for_their_spin() {
     let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
@@ -345,11 +292,6 @@ fn round_bodies_turning_together_need_no_steps_for_their_spin() {
     assert!(claims(src).iter().all(|c| c.1 == Status::Holds), "{:?}", claims(src));
 }
 
-/// A follower on a sine track behind a carriage at constant speed, 16
-/// periods over the span: no body turns and no coordinate accelerates,
-/// and the steps' middles all fall at one phase of the track. Its
-/// translation's acceleration and its partial velocity, kept within 1%
-/// inside each step, find the peak.
 #[test]
 fn steps_follow_a_translation_and_its_partial_velocity() {
     let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s)
@@ -362,7 +304,6 @@ fn steps_follow_a_translation_and_its_partial_velocity() {
     let mut m = model(src);
     m.set_mass("root/r/c", 0.0, [0.0; 3], [[0.0; 3]; 3]);
     m.set_mass("root/r/f", 62.8, [0.0; 3], [[0.0; 3]; 3]);
-    // Along s: dz/ds m (z'' - g), z = 5 cos(k s), s = 1000 t.
     let k = 0.10053096491487338;
     let f = |th: f64| -5.0 * k * th.sin() * 62.8 * (-5.0 * k * k * 1e6 * th.cos() + 9810.0) * 1e-6;
     let exact = (0..100000).map(|i| f(i as f64 * std::f64::consts::TAU / 100000.0).abs()).fold(0.0, f64::max);
@@ -371,8 +312,6 @@ fn steps_follow_a_translation_and_its_partial_velocity() {
     assert_eq!(claims(src)[0].1, Status::Fails);
 }
 
-/// A toleranced size on a body that does not move is nothing the effort
-/// reads: the claim is decided over the band.
 #[test]
 fn a_tolerance_the_effort_does_not_read_leaves_it_decided() {
     let c = claims(
@@ -386,10 +325,6 @@ fn a_tolerance_the_effort_does_not_read_leaves_it_decided() {
     assert_eq!(c[0].1, Status::Holds, "{c:?}");
 }
 
-/// A published mass written as a param follows its value: pinned at 172
-/// g, a pendulum held level needs 253.1 N mm and fails its 245 (it held
-/// at 238.4, its 162 g default's, whatever --param said); over its
-/// tolerance the claim is unknown, sent to single values.
 #[test]
 fn a_published_mass_param_follows_its_value() {
     let src = r#"(import "std") (gravity 0 0 -9.81m/s2)
@@ -403,9 +338,6 @@ fn a_published_mass_param_follows_its_value() {
     assert_eq!((at(162.0), at(172.0)), (Status::Holds, Status::Fails));
 }
 
-/// An actuator held at a pose a body's shape follows (a boot over the
-/// joint): that body is left out, and the claim says so; the rest of the
-/// model answers.
 #[test]
 fn a_held_pose_a_shape_follows_leaves_that_body_out() {
     let src = r#"(import "std") (gravity 0 0 -9.81m/s2)
@@ -419,12 +351,6 @@ fn a_held_pose_a_shape_follows_leaves_that_body_out() {
     assert!(c[0].1 == Status::Unknown && c[0].2.contains("root/p/boot"), "{c:?}");
 }
 
-/// Past its curve's last speed a stepper's limits cross, and plain effort
-/// says so: 17HS19-2004S1 lowering 5 kg at 1 m/s on a 6 mm drum turns at
-/// 1591.5 rpm, past its 24 V curve's 1200: the motion needs 5 x 9.81 x 6 =
-/// 294.3 N mm of it (no coordinate unpowered), and its effort and its
-/// claim are refused, naming the joint, its speed and the speed its curve
-/// ends at.
 #[test]
 fn an_effort_past_a_steppers_curve_says_so() {
     let src = r#"(import "std") (import "../tests/fixtures/dynamics/stepper.ink" as m) (gravity 0 0 -9.81m/s2) (t-span 0 1s)
@@ -441,14 +367,6 @@ fn an_effort_past_a_steppers_curve_says_so() {
     assert!(claim.1 == Status::Unknown && claim.2.contains("curve ends at 1200.0 rpm"), "{claim:?}");
 }
 
-/// `(effort-rms PATH)`: a 1 kg cart
-/// moved 100 mm in 1 s by a cycloid, x = H (t - sin(2 pi t) / 2 pi): its
-/// slide's force is m a, a = 2 pi H sin(2 pi t), so its RMS over the
-/// second is m 2 pi H / sqrt 2 = 0.444288 N exactly; the midpoint rule on
-/// the efforts' steps (chosen for peaks, not for a quadrature) gives
-/// 0.443301, 0.22% under. Over the span it holds under a rating 1% above
-/// that and fails under one 1% below; a path naming no actuator is an error
-/// naming it.
 #[test]
 fn an_rms_effort_is_a_value_over_the_span() {
     let v = |e: &str| {
@@ -464,15 +382,13 @@ fn an_rms_effort_is_a_value_over_the_span() {
     let m = model(&v("1"));
     let (rms, band) = m.rms(0, (0.0, 1.0)).unwrap();
     near(rms, want, 3e-3 * want, "m 2 pi H / sqrt 2");
-    assert_eq!(band, 0.0);
+    assert!(band > 0.0 && band < 1e-8 * want, "{band}");
     assert_eq!(every_claim_at(&v(&format!("{}", want * 1.01)), &[]).iter().find(|c| c.0 == "cool").unwrap().1, Status::Holds);
     assert_eq!(every_claim_at(&v(&format!("{}", want * 0.99)), &[]).iter().find(|c| c.0 == "cool").unwrap().1, Status::Fails);
     let why = load_error(&v("1").replace("root/c/b) <", "root/c) <"));
     assert!(why.contains("root/c is no actuator"), "{why}");
 }
 
-/// A 1 kg cart moves 100 mm in a second with equal acceleration, cruise
-/// and braking times. Its clamped position has continuous speed.
 #[test]
 fn a_clamped_stroke_has_no_impulses() {
     let m = model(
@@ -528,16 +444,10 @@ fn a_clamped_cycloid_needs_no_impulse_at_a_full_turn() {
     let unchecked = exact.steps(span).unchecked;
     assert!(unchecked.is_empty(), "{unchecked:?}");
     near(exact.rms(0, span).unwrap().0, 0.1 * std::f64::consts::PI, 1e-3, "RMS force in N");
-    // A rounded angle leaves a nonzero speed just before the stop.
     let rounded = cart("(* 2 pi)");
     assert!(rounded.steps(span).unchecked.iter().any(|&(a, b)| a <= 1.0 && 1.0 <= b));
 }
 
-/// An arm eased -45..+45 deg in 2 s by a 3-4-5 polynomial of (clamp (/ t 2s) 0 1),
-/// against a DC motor's torque line, whose corner is at no speed: at t = 0.
-/// The steps halve toward that corner until no float lies between their ends
-/// (down to 5e-324 s), each such step its two ends, read: nothing between the
-/// moments to jump, so none is unchecked (the catalog's trial8 slider's servo).
 #[test]
 fn steps_halved_to_no_float_at_a_clamped_start_are_their_ends() {
     let m = model(
@@ -553,9 +463,6 @@ fn steps_halved_to_no_float_at_a_clamped_start_are_their_ends() {
     assert!(steps.unchecked.is_empty(), "{:?} unchecked", steps.unchecked);
 }
 
-/// A jump in speed, or in position, against a DC motor's torque line read at
-/// its speed: the limit's corner is isolated down to steps with no float inside,
-/// and the jump in such a step still needs an impulse, never a quiet yes.
 #[test]
 fn a_jump_isolated_to_no_float_against_a_dc_line_is_unchecked() {
     for (drive, limits) in [
@@ -578,8 +485,6 @@ fn a_jump_isolated_to_no_float_against_a_dc_line_is_unchecked() {
     }
 }
 
-/// A position or speed jump requires an impulse even if the smooth
-/// acceleration on both sides is zero.
 #[test]
 fn an_rms_over_an_impulse_is_refused() {
     for x in ["(select s 0 10)", "(max s 0)", "(* 1e-9 (max s 0))", "(floor (+ 1 s))", "(select s 0 (select (neg s) 0 10))"] {
@@ -605,9 +510,6 @@ fn a_turning_arms_peak_on_a_step_boundary_is_measured() {
         (body bar (shape (move (box 20 300 10) 0 150 0)) (attr mass 162g))
         (assembly (link (angle 0)) (instance bar bar (at (rot-x -90)) (turn z angle) (effort-limits -237N*mm 237N*mm)))
         (assembly root (instance arm (link (* 180 (/ t 1s)))))"#;
-    // Its peak, m g r = 0.162 x 9.81 x 150 = 238.383 N mm at t = 0.5 (its centre exactly on its own line, which it
-    // repeats about every half turn), is a step's end, read there, and the failure's witness: the moment of least
-    // margin, not the first past 237.
     let m = model(src);
     assert!(m.steps((0.0, 1.0)).ends.iter().any(|&t| (t - 0.5).abs() < 1e-12));
     near(m.at(0.5).effort[0], 238.383, 1e-6, "m g r");
@@ -624,8 +526,6 @@ fn a_rating_dip_on_a_step_boundary_is_measured() {
           (instance c block (at) (slide x q)
             (effort-limits -2N (* 1N (min 2 (* 0.0016 (square (- (diff q t) 250))))))))
         (assembly root (instance a (slide-axis (* 500 (/ t 1s) (/ t 1s)))))"#;
-    // A span failure returns its first witness. The rate is 1000 t and
-    // the required effort 1 N, so the margin at that reported time is known.
     let a = asserts_at(src, &[]).remove(0).check;
     let t = a.motion.unwrap().motion.t.unwrap();
     let x = witness(&a.evidence);
@@ -633,8 +533,6 @@ fn a_rating_dip_on_a_step_boundary_is_measured() {
     let m = model(src);
     let minimum = m.steps((0.0, 1.0)).ends.windows(2).map(|w| m.at(ink_core::eval::span_mid((w[0], w[1]))).margin(0)).fold(f64::INFINITY, f64::min);
     near(minimum, -1.0, 1e-6, "margin at the bottom of the rating dip");
-    // A dip 2 microseconds wide, between every moment the steps read: bounded over each step, the one holding
-    // it is halved down to it, and a moment inside it fails (it was undecided, read at the moments alone).
     let narrow = src.replace("0.0016", "1000000").replace("t) 250", "t) 251.23");
     let a = asserts_at(&narrow, &[]).remove(0).check;
     let t = a.motion.as_ref().and_then(|m| m.motion.t).unwrap_or(f64::NAN);
@@ -643,15 +541,125 @@ fn a_rating_dip_on_a_step_boundary_is_measured() {
     assert!(point.1 == Status::Fails && (point.3 + 1.0).abs() < 1e-6, "{point:?}");
 }
 
-/// A steel cylinder r 7.3, h 41.9 spun up at 8726.646 rad/s2 needs
-/// I alpha = (pi r^2 h rho) r^2 / 2 alpha = 12.8039 N mm, inside a limit of
-/// 12.806 by 0.0021. Its inertia measured 0.03% high read 12.8077, and the
-/// limit failed: a measured mass with no band decided it. Within what the
-/// measure is known to it is undecided; past it, decided.
+/// By hand: I alpha = (pi r^2 h rho) r^2 / 2 alpha = 12.8039 N mm; measured 0.03% high it reads 12.8077.
 #[test]
 fn an_effort_within_its_masses_accuracy_of_its_limit_is_not_decided() {
     for (limit, want) in [("12.806", Status::Unknown), ("12.5", Status::Fails), ("13.5", Status::Holds)] {
         let r = asserts_at(&rotor(limit, ""), &[]).into_iter().find(|x| x.name == "effort-limits:root/j/r").unwrap();
         assert_eq!(r.check.status, want, "{limit}: {:?}", r.check.evidence);
     }
+}
+
+#[test]
+fn an_effort_claims_accuracy_eases_its_limits_by_no_more_than_its_band_allows() {
+    let src = |e: f64, pair: bool| {
+        let pair = if pair { "(load p root/c/b (force 1e8N 0 0)) (load n root/c/b (force -1e8N 0 0))" } else { "" };
+        format!(
+            r#"(import "std") (gravity 0 0 0)
+            (body block (shape (box 100 100 100)) (attr mass 1kg))
+            (assembly (cart (x 0)) (instance b block (at) (slide x x) (effort-limits -10N 10N (accuracy 0.6N))))
+            (assembly root (instance c (cart 0)))
+            (load e root/c/b (force {e}N 0 0)) {pair}"#
+        )
+    };
+    let status = |e: f64, pair: bool| claims_at_moment(&src(e, pair), 0.0).into_iter().find(|c| c.0 == "effort-limits:root/c/b").expect("its claim");
+    let m = model(&src(10.5, true));
+    let band = m.effort_band(0, &m.at(0.0));
+    assert!((0.19..0.21).contains(&band), "{band}");
+    let mut seen = Vec::new();
+    for e in [9.9, 10.0, 10.2, 10.3, 10.4, 10.5, 10.7, 10.8, 10.9, 11.0] {
+        let c = status(e, true);
+        let want = if e <= 10.6 - band - 1e-9 {
+            Status::Holds
+        } else if e > 10.6 + band + 1e-9 {
+            Status::Fails
+        } else {
+            Status::Unknown
+        };
+        assert_eq!(c.1, want, "{e}: {c:?}");
+        if c.1 == Status::Unknown {
+            assert!(c.2.contains("eased by its accuracy") && c.2.contains("only within rounding"), "{e}: {c:?}");
+        }
+        seen.push(c.1);
+    }
+    assert!(seen.contains(&Status::Unknown) && seen.windows(2).all(|w| !(w[0] != Status::Holds && w[1] == Status::Holds)), "{seen:?}");
+    assert_eq!(status(10.5, false).1, Status::Holds);
+    assert_eq!(status(10.7, false).1, Status::Fails);
+}
+
+#[test]
+fn a_measured_effort_eased_by_its_accuracy_carries_its_band() {
+    let t = 0.05;
+    let base = rotor("12", "");
+    let m = model(&base);
+    let read = m.point_effort(0, t, 0.0).expect("past its limit");
+    let over = read.effort.abs() - 12.0;
+    assert!(read.measured && !read.holds && read.band > 0.0 && over > 2.0 * read.band, "{read:?}");
+    let src = |tol: f64| base.replace("12N*mm)", &format!("12N*mm (accuracy {tol}N*mm))"));
+    let claim = |tol: f64| claims_at_moment(&src(tol), t).into_iter().find(|c| c.0 == "effort-limits:root/j/r").expect("its claim").1;
+    assert_eq!(claim(0.5 * (over - read.band)), Status::Fails);
+    assert_eq!(claim(over), Status::Unknown);
+    assert_eq!(claim(over + 2.0 * read.band), Status::Holds);
+}
+
+#[test]
+fn an_eased_rating_the_effort_never_meets_needs_no_halving() {
+    let src = |limits: &str| {
+        format!(
+            r#"(import "std") (gravity 0 0 0) (t-span 0 1.1s)
+        (body rotor (shape (cylinder-z 4 30)) (attr mass 10g))
+        (body block (shape (box 40 40 20)) (attr mass 100g))
+        (assembly (lift (a 0))
+          (instance rotor rotor (at) (turn z a) (effort-limits {limits}))
+          (instance c block (at (move 0 0 100)) (slide z (* 8 (/ a 360))))
+          (relate rotor c (lead-screw 8 (+ 0.4 (* 1e-12 (/ t 1s))) 0.3)))
+        (assembly root (instance l (lift (* 360 (/ t 1s)))))
+        (load w root/l/c (force 0 0 -10N))"#
+        )
+    };
+    let e = model(&src("-1e6N*mm 1e6N*mm")).at(0.5).effort[0];
+    assert!(e > 1.0, "{e}");
+    let rating = |under: f64| format!("(* 1N*mm (+ {:.9} (* 0.75 (sin (* 1340509.0909deg/s t))))) 1e6N*mm", e - under);
+    let (eased, literal) = (src(&format!("{} (accuracy 2N*mm)", rating(0.5))), src(&rating(2.5)));
+    let steps = |s: &str| model(s).steps_eased((0.0, 1.1), 0, 2.0).ends.len() - 1;
+    let (n, want) = (steps(&eased), steps(&literal));
+    assert!(n <= want + 4, "{n} steps, against {want} for the literal rating");
+    let nominal = model(&eased).steps((0.0, 1.1)).ends.len() - 1;
+    assert!(nominal > 64 * want, "the efforts' steps eased by a claim's accuracy: {nominal}");
+    for s in [&eased, &literal] {
+        let c = claims(s);
+        assert!(c[0].1 == Status::Holds && c[0].3.contains("not bounded between its moments ("), "{c:?}");
+    }
+    assert_ne!(claims(&src(&rating(0.5)))[0].1, Status::Holds);
+}
+
+#[test]
+fn an_effort_claims_accuracy_eases_no_other_claim() {
+    let src = |limits: &str| {
+        format!(
+            r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1.1s)
+            (body block (shape (box 100 100 100)) (attr mass 1kg))
+            (assembly (lift (z 0)) (instance b block (at) (slide z z) (effort-limits {limits})))
+            (assembly (cart (x 0)) (instance b block (at) (slide x x) (effort-limits -1e3N 1e3N)))
+            (assembly root (instance a (lift 0)) (instance c (cart (* 100 (- (/ t 1.1s) (/ (sin (* 327.2727272727deg/s t)) (* 2 pi)))))))
+            (require cool (value (effort-rms root/c/b) < 1N))
+            (require up (value (nth (reaction root) 2) > 0))"#
+        )
+    };
+    let e = model(&src("-1e3N 1e3N")).at(0.5).effort[0];
+    assert!((e - 9.81).abs() < 1e-6, "{e}");
+    let rating = format!("(* 1N (+ {:.9} (* 0.75 (sin (* 1340509.0909deg/s t))))) 1e3N", e - 0.5);
+    let (eased, nominal) = (src(&format!("{rating} (accuracy 2N)")), src(&rating));
+    let span = (0.0, 1.1);
+    let (me, mn) = (model(&eased), model(&nominal));
+    let (se, sn) = (me.steps(span), mn.steps(span));
+    assert!(se.ends == sn.ends && se.loose == sn.loose, "{} steps eased, {} not", se.ends.len() - 1, sn.ends.len() - 1);
+    let (re, rn) = (me.rms(1, span).unwrap(), mn.rms(1, span).unwrap());
+    assert!(re.0.to_bits() == rn.0.to_bits() && re.1.to_bits() == rn.1.to_bits(), "{re:?} {rn:?}");
+    assert!(me.steps_eased(span, 0, 2.0).ends.len() * 64 < se.ends.len(), "a's claim's steps not eased");
+    let (ce, cn) = (every_claim_at(&eased, &[]), every_claim_at(&nominal, &[]));
+    let others = |c: &[(String, Status, String, String)]| c.iter().filter(|x| !x.0.contains("root/a/")).cloned().collect::<Vec<_>>();
+    assert!(others(&ce) == others(&cn) && others(&ce).len() == 3, "{ce:?}\n{cn:?}");
+    let a = |c: &[(String, Status, String, String)]| c.iter().find(|x| x.0 == "effort-limits:root/a/b").expect("a's claim").1;
+    assert!(a(&ce) == Status::Holds && a(&cn) != Status::Holds, "{ce:?}");
 }

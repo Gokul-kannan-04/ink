@@ -1,4 +1,4 @@
-//! `ink topology`: run a (topology ...) and answer its layout's history.
+//! `ink topology`.
 
 use crate::TopologyDef;
 use ink_lang::InkError;
@@ -6,7 +6,6 @@ use ink_lang::command::{Args, Command, Opt, form_named, inexact_reads, measured,
 use ink_lang::view::ModelView;
 use serde_json::{Value as J, json};
 
-/// The package's commands.
 pub(crate) static COMMANDS: [Command; 1] = [Command {
     name: "topology",
     options: &[Opt::reads("name"), Opt::reads("res")],
@@ -37,8 +36,6 @@ fn cmd_topology(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
             "history_columns": ["design", "compliance", "volume fraction", "max density change", "projection steepness"],
             "use": "(study-field TOPOLOGY solid) is the optimized part as a field (negative inside); intersect it with the domain and verify it with a normal study",
         });
-        // Its part's buckling, as a study of the part has it (Part): said where the loads may reach it,
-        // or why it is not known.
         let p = &l.part;
         match (p.buckle.as_ref().and_then(|b| b.answer()), &p.failure) {
             (Some((low, factor)), _) => {
@@ -53,8 +50,6 @@ fn cmd_topology(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
                 why.as_deref().unwrap_or("no analysis")
             )),
         }
-        // Unsettled; unless keep fills the budget, whose warning says why
-        // no number of iterations would settle it.
         let (held, vf) = rec.fixed;
         if held >= vf - 0.02 {
             warnings.push(format!(
@@ -72,8 +67,6 @@ fn cmd_topology(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
             ));
         }
     }
-    // What the answer is: an estimate, by a local search, of the density
-    // model (grey cells' stiffness density^3), not of the part extracted.
     out["accuracy"] = J::Null;
     out["estimate"] = json!(format!("a numerical solve on cells of {} mm, not a bound", n(l.sol.h)));
     out["method"] = json!(

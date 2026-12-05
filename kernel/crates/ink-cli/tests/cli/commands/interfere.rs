@@ -1,6 +1,3 @@
-//! `ink interfere`: each pair of an assembly's instances, its verdict and
-//! how it was obtained, copies asked once, witnesses where the parts lie.
-
 use super::*;
 use serde_json::json;
 
@@ -36,8 +33,6 @@ fn seated_screws_hold_to_the_accuracy_and_threads_are_excused_by_their_zones() {
     );
 }
 
-/// An insert tapped M3 (std's thread-iso, 0.05 clear) and a screw on
-/// its axis, placed `place`.
 fn threads(place: &str) -> String {
     format!(
         "(import \"std\")\n(body insert (shape (subtract (cylinder-z 3 4) (- (thread-iso 3 .5) .05))))\n\
@@ -47,9 +42,6 @@ fn threads(place: &str) -> String {
 
 #[test]
 fn threads_in_phase_hold_outright_and_out_of_phase_fail() {
-    // A screw moved along its axis by whole turns of its pitch is in phase:
-    // its engagement is proven clear outright on one cross-section. Turned
-    // half a turn, it overlaps.
     let s = Scratch::new("threads");
     let pair = |place: &str| {
         let d = s.ink(["interfere", &s.model(&format!("threads-{}.ink", place.len()), &threads(place)), "--accuracy", "0.02575"]).ok();
@@ -64,10 +56,6 @@ fn threads_in_phase_hold_outright_and_out_of_phase_fail() {
 #[test]
 #[ignore = "slow: owed for a change to threads or interfere over tolerances"]
 fn a_seated_thread_moved_over_a_tolerance_holds_only_where_every_value_is_clear() {
-    // The screw lifted up its axis by a toleranced param: through half a
-    // pitch it meets the insert's thread, 0.07 deep at the band's end (by
-    // sampling), and is never held; over a hundredth of a pitch it stays
-    // clear, held outright.
     let s = Scratch::new("threads-ranged");
     let pair = |tol: f64| {
         let text = format!("(param lift 0 (tol 0 {tol}))\n{}", threads("(move 0 0 (+ 1.5 lift))"));
@@ -82,8 +70,6 @@ fn a_seated_thread_moved_over_a_tolerance_holds_only_where_every_value_is_clear(
 
 #[test]
 fn parts_seated_by_frames_hold_guaranteed() {
-    // A part seated by frames is placed exactly: its touching faces are
-    // guaranteed to the accuracy, not estimates.
     let d = ink(["interfere", &fixture("frames.ink")]);
     assert!(!pairs(&d).is_empty() && pairs(&d).iter().all(|p| verdict(p) == "holds"), "{}", pretty(&d));
 }
@@ -94,10 +80,6 @@ const PLACES: [&str; 5] = ["(move 100 0 0)", "(move 0 250.3 7)", "(rot-z 30) (mo
 
 #[test]
 fn copies_of_a_subassembly_ask_its_pairs_once_each_witness_where_its_copy_lies() {
-    // Copies of a sub-assembly ask its pairs once:
-    // a still pair is asked in the frame of the deepest instance holding it,
-    // so five copies moved and turned apart store the kernel answers one
-    // copy does, and each copy's witness is moved to where that copy lies.
     let s = Scratch::new("copies");
     let copies = |n: usize| {
         let body: String = PLACES[..n].iter().enumerate().map(|(k, w)| format!(" (instance c{k} unit (at {w}))")).collect();
@@ -135,12 +117,6 @@ fn copies_of_a_subassembly_ask_its_pairs_once_each_witness_where_its_copy_lies()
 
 #[test]
 fn a_witness_cube_lies_inside_both_parts_in_a_copy_turned_45_degrees() {
-    // A witness's whole cube of half-side the accuracy lies in the overlap
-    // in the world, in a copy turned 45 degrees (its corners stick out past
-    // the ball of radius the accuracy), on an overlap slab 0.3 thick: at
-    // --accuracy 0.1 the cube's width across the slab is 0.283. (At 0.135
-    // thick, as written for a finer accuracy, the pair holds with no
-    // witness.)
     let s = Scratch::new("slab");
     let slab = s.model(
         "slab.ink",
@@ -180,12 +156,6 @@ fn nuts(r: f64) -> String {
 
 #[test]
 fn pairs_placed_alike_are_one_question_wherever_each_lies() {
-    // A pair is asked in the frame of one of its parts, the other placed
-    // relative to it in numbers rounded to a grid, so a screw seated on
-    // each of four nuts placed one by one, turned and moved apart, is one
-    // proof, not four; a fat screw's witness (0.8 mm into the nut: a
-    // shallow one's cube is not shown inside in a turned frame, so the
-    // world is asked) is moved to each pair's world.
     let s = Scratch::new("nuts");
     let d = ink(["interfere", &s.model("nuts.ink", &nuts(1.5))]);
     let rows = pairs(&d);
@@ -202,11 +172,26 @@ fn pairs_placed_alike_are_one_question_wherever_each_lies() {
 }
 
 #[test]
+fn a_nut_seated_a_third_of_a_turn_round_its_screw_is_one_question() {
+    let s = Scratch::new("nut-thirds");
+    for h in ["37.5", "5.2"] {
+        let m = s.model(
+            &format!("thirds-{h}.ink"),
+            &format!(
+                "(import \"std\")\n(body nut (shape (subtract (cylinder-z 2.5 2) (- (thread-iso 2.5 .45) .05))))\n\
+                 (body screw (shape (max (thread-iso 2.45 .45) (move (cylinder-z 1.3 40) 0 0 20))))\n\
+                 (assembly joint (instance screw screw) (instance nut nut (at (along-thread {h} .45))))\n\
+                 (assembly root (instance c0 joint (at (rot-y 30) (move 10 0 0))) (instance c1 joint (at (rot-x 50) (rot-z 10) (move -40 7 3))))\n"
+            ),
+        );
+        let d = ink(["interfere", &m]);
+        let rows = pairs(&d);
+        assert!(rows.len() == 2 && rows.iter().all(|p| verdict(p) == "holds") && uncached(rows) == 1, "{h}: {:?}", summary(rows));
+    }
+}
+
+#[test]
 fn interfere_asks_to_a_claims_default_accuracy_or_the_one_given() {
-    // A shaft 0.4 over its bore's diameter: an overlap 0.2 thick, 0.1 deep.
-    // By default interfere asks as the file's claim does, and fails it as
-    // the claim does. Asked coarser, it passes, at the accuracy given, and
-    // says how deep it found the overlap.
     let s = Scratch::new("press-fit");
     let m = s.model(
         "fit.ink",
@@ -222,15 +207,12 @@ fn interfere_asks_to_a_claims_default_accuracy_or_the_one_given() {
     assert!(p["near"]["depth"].as_f64().is_some_and(|x| (x - 0.1).abs() <= 0.01) && d["near_pairs"] == 1, "{}", pretty(p));
     let bad = ink_err(["interfere", &m, "--target", "fit", "--accuracy", "0"]);
     assert!(bad["error"]["message"].as_str().is_some_and(|m| m.contains("--accuracy expects a depth above 0")), "{bad}");
-    // Past ink's range it is refused, as the claim's own (accuracy 1e101) is.
     let far = ink_err(["interfere", &m, "--target", "fit", "--accuracy", "1e101"]);
     assert!(far["error"]["message"].as_str().is_some_and(|m| m.contains("outside ink's range")), "{far}");
 }
 
 #[test]
 fn pairs_that_fail_come_first() {
-    // Two pins clear of their rings, then two blocks overlapping: the
-    // failing pair leads, so an answer shortened to its first rows keeps it.
     let s = Scratch::new("pairs-order");
     let m = s.model(
         "rows.ink",
@@ -244,13 +226,28 @@ fn pairs_that_fail_come_first() {
 }
 
 #[test]
+fn moving_pairs_answer_alike_on_one_thread_and_four() {
+    let s = Scratch::new("moving-threads");
+    let m = s.model(
+        "moving.ink",
+        "(import \"std\")\n(t-span 0 1s)\n(param w 2 (tol -.05 .05))\n(def side (estimate-when 2 (> (+ 0.5 (/ t 1s)) 0) \"needs positive\"))\n\
+         (body cube (shape (box w w w)))\n(body grown (shape (box side side side)))\n\
+         (assembly root (instance a cube) (instance b cube (at (move (- 10 (* 9mm/s t)) 0 0)))\n\
+           (instance c grown (at (move 0 (- 6 (* 3mm/s t)) 0))) (instance d cube (at (move 0 0 (- 5 (* 2mm/s t))))))\n",
+    );
+    let rows = |threads: &str| -> Vec<Value> {
+        let d = s.ink(["interfere", &m]).env("RAYON_NUM_THREADS", threads).env("INK_NO_CACHE", "1").ok();
+        pairs(&d).iter().map(|p| p.as_object().unwrap().iter().filter(|(k, _)| !["ms", "cached"].contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()).collect()
+    };
+    let one = rows("1");
+    assert_eq!(one, rows("4"));
+    let ab = one.iter().find(|p| p["pair"] == json!(["root/a", "root/b"])).expect("a and b");
+    assert!(verdict(ab) == "fails" && ab["motion"]["how"] == "measured" && ab["t"] == 0.9375, "{}", pretty(ab));
+    assert!(one.iter().filter(|p| pretty(&p["pair"]).contains("root/c")).all(|p| verdict(p) == "holds estimate"), "{one:?}");
+}
+
+#[test]
 fn a_pair_is_checked_to_the_finer_of_its_parts_tolerances_unless_an_accuracy_is_given() {
-    // Printed blocks a and b (0.2) meet in a slab 0.3 thick, 0.15 deep; a
-    // machined pin (0.01) meets b 0.03 deep; plain, declaring none, meets a
-    // 0.15 deep. At the default 0.05 the printed pair failed and the pin
-    // held; each is checked to the finer of its parts' tolerances, the
-    // printed pair holding to 0.2 and the pin failing at 0.01. A pair with
-    // a part declaring none is checked as before.
     let s = Scratch::new("tolerances");
     let parts = "(import \"std\")\n(body a (shape (box 10 10 10)) (attr tolerance 0.2mm))\n(body b (shape (box 10 10 10)) (attr tolerance 0.2mm))\n\
         (body pin (shape (box 2 2 10)) (attr tolerance 0.01mm))\n(body plain (shape (box 10 10 10)))\n\
@@ -264,18 +261,13 @@ fn a_pair_is_checked_to_the_finer_of_its_parts_tolerances_unless_an_accuracy_is_
     assert!(verdict(&printed) == "holds" && printed["accuracy"] == 0.2 && printed["accuracy_given_by"] == "tolerance", "{}", pretty(&printed));
     assert!(printed["tolerances"] == json!({"a": 0.2, "b": 0.2}), "{}", pretty(&printed));
     assert!(verdict(&machined) == "fails" && machined["accuracy"] == 0.01 && machined["tolerances"] == json!({"pin": 0.01, "b": 0.2}), "{}", pretty(&machined));
-    // The claim's own accuracy comes first.
     assert!(verdict(&stated) == "fails" && stated["accuracy"] == 0.05 && stated["accuracy_given_by"] == "require", "{}", pretty(&stated));
-    // Without the attributes, every claim answers as `mixed` does: the
-    // model's accuracy, saying nothing of where it came from.
     let bare = ink(["require", &s.model("bare.ink", &parts.replace(" (attr tolerance 0.2mm)", "").replace(" (attr tolerance 0.01mm)", ""))]);
     let bare_row = |n: &str| bare["requirements"].as_array().unwrap().iter().find(|r| r["name"] == n).unwrap().clone();
     assert!(verdict(&bare_row("printed")) == "fails" && verdict(&bare_row("machined")) == "holds", "{}", pretty(&bare));
     for r in [&mixed, &bare_row("mixed"), &bare_row("printed")] {
         assert!(r["accuracy"] == 0.05 && r.get("accuracy_given_by").is_none() && r.get("tolerances").is_none(), "{}", pretty(r));
     }
-    // interfere: each pair to its own, as a claim; --accuracy overrides
-    // them all, and says so.
     let d = ink(["interfere", &m]);
     let pair = |d: &Value, a: &str, b: &str| pairs(d).iter().find(|p| p["pair"] == json!([a, b])).unwrap().clone();
     let (ab, bp, ap) = (pair(&d, "root/a", "root/b"), pair(&d, "root/b", "root/pin"), pair(&d, "root/a", "root/plain"));
@@ -291,7 +283,6 @@ fn a_pair_is_checked_to_the_finer_of_its_parts_tolerances_unless_an_accuracy_is_
         "{}",
         pretty(&d)
     );
-    // A tolerance is a constant length above 0.
     for bad in ["(attr tolerance 0)", "(attr tolerance 2g)", "(attr tolerance x)"] {
         let e = ink_err(["check", &s.model("bad.ink", &format!("(import \"std\")\n(body p (shape (box 1 1 1)) {bad})\n"))]);
         assert!(e["error"]["message"].as_str().is_some_and(|m| m.contains("tolerance")), "{bad}: {e}");
@@ -300,10 +291,6 @@ fn a_pair_is_checked_to_the_finer_of_its_parts_tolerances_unless_an_accuracy_is_
 
 #[test]
 fn a_shape_is_checked_to_every_part_it_is_made_of_grouped_moved_or_a_piece() {
-    // A part made to 0.01 meets a wall 0.03 deep: the claim fails at 0.01
-    // however the part is named, as a leaf, in a group with another part,
-    // moved by hand, or by a piece of it. A group and a moved part were
-    // checked at the default 0.05, and held.
     let s = Scratch::new("tolerance-operands");
     let m = s.model(
         "operands.ink",
@@ -324,10 +311,6 @@ fn a_shape_is_checked_to_every_part_it_is_made_of_grouped_moved_or_a_piece() {
 
 #[test]
 fn a_part_inside_another_parts_shape_or_a_tag_still_counts() {
-    // A part made to 0.01 meets a wall 0.03 deep, inside a body made to
-    // 0.2 (its shape is the part's) or a tag written with that body's name:
-    // each fails at 0.01, as the part alone does. The outer tag hid the
-    // part, and the claim held at 0.05.
     let s = Scratch::new("tolerance-nested");
     let m = s.model(
         "nested.ink",
@@ -349,9 +332,6 @@ fn a_part_inside_another_parts_shape_or_a_tag_still_counts() {
 
 #[test]
 fn an_undecided_pair_is_counted_and_its_hint_names_what_interfere_takes() {
-    // A shaft 0.4 over its bore with a collar on the bushing's face: the
-    // pair is unknown at 0.1. The summary said overlapping_pairs 0 and
-    // counted it nowhere, and its hint offered (accuracy x), a claim's.
     let s = Scratch::new("undecided-pair");
     let m = s.model(
         "fit.ink",
@@ -366,11 +346,6 @@ fn an_undecided_pair_is_counted_and_its_hint_names_what_interfere_takes() {
 
 #[test]
 fn a_pair_held_only_to_the_accuracy_says_how_deep_it_was_found_and_seated_faces_read_0() {
-    // A shaft 0.1 over its bore's radius overlaps it in a shell 0.1 thick,
-    // 0.05 deep, which --accuracy 0.1 lets pass: the pair says so, with a
-    // point on the bore. Seated (shaft and bore alike: the bounds split at
-    // the face they share) it holds outright, as 0.5 clear does. A disjoint
-    // claim alike.
     let s = Scratch::new("near-pairs");
     for (shaft_d, held, near) in [(10.2, "to the accuracy", 1), (10.0, "outright", 0), (9.0, "outright", 0)] {
         let m = s.model(
@@ -402,8 +377,6 @@ fn a_pair_held_only_to_the_accuracy_says_how_deep_it_was_found_and_seated_faces_
 
 #[test]
 fn a_near_point_is_confirmed_by_its_bounds_not_a_float_that_rounds_t_away() {
-    // (2^53 + t) - 2^53 is 0 in floats, 0.2 at t 0.2: the ball is at 0.2,
-    // and a float sample inside the one at 0 is no point inside it.
     let s = Scratch::new("near-confirmed");
     let m = s.model(
         "time.ink",
@@ -416,9 +389,6 @@ fn a_near_point_is_confirmed_by_its_bounds_not_a_float_that_rounds_t_away() {
 
 #[test]
 fn a_pair_in_a_frame_that_reads_back_inexactly_never_held_outright() {
-    // Boxes overlapping by 6e-10, asked in the block's frame, whose
-    // placement is off by about as much: outright in the frame says nothing
-    // of the world, where the claim held only to the accuracy.
     let s = Scratch::new("frame-not-outright");
     let m = s.model(
         "boxes.ink",
@@ -431,9 +401,6 @@ fn a_pair_in_a_frame_that_reads_back_inexactly_never_held_outright() {
 
 const FIT: &str = "(import \"std\")\n(body bush (shape (subtract (cylinder-z 10 12) (cylinder-z 5 20))))\n(body shaft (shape (cylinder-z r 12)))\n(assembly fit (instance b bush) (instance s shaft))\n";
 
-/// The first pair held to the accuracy, its near point inside both shapes
-/// as placed (the bush's bore, radius 5, and the shaft's, at most 5.06,
-/// about axis `x`, `y`), deeper than 0; the answer counts it near.
 fn held_near(d: &Value, (x, y): (f64, f64)) {
     let p = &pairs(d)[0];
     let at = p["near"]["at"].as_array().map_or(0.0, |a| (a[0].as_f64().unwrap() - x).hypot(a[1].as_f64().unwrap() - y));
@@ -446,9 +413,6 @@ fn held_near(d: &Value, (x, y): (f64, f64)) {
 
 #[test]
 fn how_a_claim_held_over_ranged_params_is_said_with_where_in_the_band() {
-    // A shaft 5.04 to 5.06 in a bore 5: the claim held only to the
-    // accuracy, its near point inside both shapes at the r it was found
-    // at; an interfere pair over the band too.
     let s = Scratch::new("held-over-ranged-params");
     let m = s.model("ranged.ink", &format!("(param r 5.05 (tol -0.01 0.01))\n{FIT}(require fit (disjoint (shape-of bush) (shape-of shaft)) (accuracy 0.1))\n"));
     let d = ink(["require", &m]);
@@ -473,11 +437,6 @@ fn how_a_claim_held_over_ranged_params_is_said_with_where_in_the_band() {
 
 #[test]
 fn how_a_turning_pair_held_over_the_motion_is_said_with_its_moment() {
-    // The shaft turns in the bush, each with a tab clear of the other: in
-    // no frame does nothing move, so it is searched with t ranged beside
-    // the other pairs, its near point at a moment of the span. (Round, the
-    // shaft moves nothing where the bush rests: asked once, its near point
-    // holds at every moment.)
     let s = Scratch::new("held-turning");
     let tabbed = "(body tabbed (shape (min (cylinder-z r 12) (move (box 1 1 1) 0 8 20))))\n\
                   (body tab-bush (shape (min (subtract (cylinder-z 10 12) (cylinder-z 5 20)) (move (box 1 1 1) 0 12 0))))\n";
@@ -490,8 +449,6 @@ fn how_a_turning_pair_held_over_the_motion_is_said_with_its_moment() {
 
 #[test]
 fn how_a_pair_riding_a_moving_frame_held_is_said() {
-    // Asked once in the frame it rides, its near point at the view's
-    // moment (t = 0: the unit at x = 0).
     let s = Scratch::new("held-riding");
     let m = s.model("moving.ink", &format!("(t-span 0 1s)\n(param r 5.05)\n{FIT}(assembly root (instance unit fit (at) (slide x (* 10mm/s t))))\n"));
     held_near(&ink(["interfere", &m, "--accuracy", "0.1"]), (0.0, 0.0));
@@ -499,9 +456,6 @@ fn how_a_pair_riding_a_moving_frame_held_is_said() {
 
 #[test]
 fn every_near_point_of_a_pair_in_a_shared_frame_is_inside_both_shapes_as_placed() {
-    // A bush whose field also reads sin(1e10 x), its shaft 1e-9 off, asked
-    // in the bush's frame: a point inside both there was outside the bush
-    // as placed. And copies of a press fit placed apart still give theirs.
     let s = Scratch::new("near-framed");
     let wavy = s.model(
         "wavy.ink",
@@ -530,8 +484,6 @@ fn every_near_point_of_a_pair_in_a_shared_frame_is_inside_both_shapes_as_placed(
 
 #[test]
 fn how_a_pair_in_a_shared_frame_held_is_said_where_its_placement_reads_a_ranged_param() {
-    // The frame takes the move up, ranged by 1e-9: its near point is moved
-    // to the world at dx's value and confirmed there.
     let s = Scratch::new("held-framed-ranged");
     let m = s.model("ranged.ink", &format!("(param dx 100 (tol -1e-09 1e-09))\n(param r 5.05)\n{FIT}(assembly root (instance unit fit (at (move dx 0 0))))\n"));
     held_near(&ink(["interfere", &m]), (100.0, 0.0));

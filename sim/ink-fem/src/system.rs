@@ -1,11 +1,18 @@
-//! The assembled system: the cells' matrices, applied matrix-free on all
-//! cores.
-
 use crate::cells::SimCell;
 use crate::multigrid::{Transfer, color_cells};
 use crate::numerics::dot;
 use crate::{CELL_GRAIN, GRAIN};
 use rayon::prelude::*;
+
+pub(crate) fn cells_at(cells: &[SimCell], cell_at: &[u32], dims: [i64; 3], idx: [i64; 3]) -> std::ops::Range<usize> {
+    if (0..3).any(|a| !(0..dims[a]).contains(&idx[a])) {
+        return 0..0;
+    }
+    match cell_at[ink_core::grid::index(idx.map(|v| v as usize), dims.map(|v| v as usize))] {
+        u32::MAX => 0..0,
+        k => k as usize..k as usize + cells[k as usize..].iter().take_while(|c| c.idx == idx).count(),
+    }
+}
 
 pub(crate) struct Ptr(pub(crate) *mut f64);
 unsafe impl Sync for Ptr {}
@@ -16,38 +23,20 @@ pub(crate) struct System {
     pub(crate) ne: usize,
     pub(crate) cells: Vec<SimCell>,
     pub(crate) colors: Vec<Vec<u32>>,
-    /// Full-cell matrix for unit coefficient, one per distinct nu of the full cells.
-    /// It and `k_cut` hold each matrix by columns (`System::new`).
     k_ref: Vec<Vec<f64>>,
     pub(crate) k_cut: Vec<Vec<f64>>,
     pub(crate) ndofs: usize,
-    /// Optional diagonal added to the operator (lumped mass terms of a
-    /// time step): the system is K + diag(shift).
     pub(crate) shift: Vec<f64>,
-    /// Low-rank terms: the system gains w g g^T for each (w, g), g a full
-    /// vector of dofs. Supports with free rigid motions (their amplitudes
-    /// eliminated) and pinned mechanisms; restricted to coarse levels
-    /// exactly, as P^T g.
+    /// The system gains w g g^T per term; restricted to coarse levels exactly, as P^T g.
     pub(crate) lowrank: Vec<(f64, Vec<f64>)>,
-    /// Children's cells (`MAX_DEPTH`), in colours as `colors`: runs of one
-    /// grid cell's children, each applied in order by one thread (they
-    /// share nodes, and the nodes their hanging corners hang on).
     pub(crate) runs: Vec<Vec<(u32, u32)>>,
-    /// Per node, its index in `hang` where it hangs (u32::MAX where not;
-    /// empty where none does). A hanging node is no unknown: its dofs stay
-    /// 0 in the system's vectors (`fold`, `expand`).
+    /// A hanging node is no unknown: its dofs stay 0 in the system's vectors (`fold`, `expand`).
     pub(crate) hang_of: Vec<u32>,
-    /// The nodes a hanging node interpolates, weighted.
     pub(crate) hang: Vec<Vec<(u32, f64)>>,
-    /// Lattice steps per cell of `cells` at level 0 (node indices' unit).
     pub(crate) scale: i64,
-    /// Terms between two cells' dofs, added to the cells' (a hold's traction
-    /// read in the cell beside its piece's: `Lent`).
     pub(crate) across: Option<DofMatrix>,
 }
 
-/// A sparse symmetric matrix over the dofs (CSR): terms that couple the
-/// nodes of two cells, which no cell's matrix holds.
 pub(crate) struct DofMatrix {
     rows: Vec<u32>,
     cols: Vec<u32>,
@@ -72,7 +61,6 @@ impl DofMatrix {
         (0..self.rows.len() - 1).flat_map(move |r| (self.rows[r] as usize..self.rows[r + 1] as usize).map(move |e| (r, self.cols[e] as usize, self.vals[e])))
     }
 
-    /// y += E x.
     fn apply_add(&self, x: &[f64], y: &mut [f64]) {
         y.par_iter_mut().with_min_len(GRAIN).enumerate().for_each(|(r, out)| {
             for e in self.rows[r] as usize..self.rows[r + 1] as usize {
@@ -81,8 +69,6 @@ impl DofMatrix {
         });
     }
 
-    /// P^T E P (P a node's, each of its dofs alike): exact, as the cells'
-    /// Galerkin products are.
     pub(crate) fn coarsen(&self, t: &Transfer, ncoarse: usize, nd: usize) -> DofMatrix {
         let mut out = std::collections::HashMap::new();
         for (r, c, v) in self.entries() {
@@ -98,11 +84,8 @@ impl DofMatrix {
 }
 
 impl System {
-    /// The cells' matrices `k_ref` and `k_cut` are given by rows, and kept
-    /// by columns: a cell's product then adds whole columns into every row
-    /// at once (`element`). They are not symmetric to the bit (a cut
-    /// cell's integration, a coarse cell's Galerkin product), so the
-    /// column of an entry is its own, not its row's.
+    /// `k_ref` and `k_cut` arrive by rows and are kept by columns. They are not symmetric to the bit,
+    /// so an entry's column is its own, not its row's.
     pub(crate) fn new(ndof: usize, cells: Vec<SimCell>, mut k_ref: Vec<Vec<f64>>, mut k_cut: Vec<Vec<f64>>, nodes: usize, hang: &[(u32, Vec<(u32, f64)>)], scale: i64) -> System {
         let ne = 8 * ndof;
         k_ref.par_iter_mut().chain(k_cut.par_iter_mut()).for_each(|k| transpose(k, ne));
@@ -112,16 +95,13 @@ impl System {
             hang_of[*n as usize] = i as u32;
         }
         let hang = hang.iter().map(|h| h.1.clone()).collect();
-        System { ndof, ne: 8 * ndof, cells, colors, k_ref, k_cut, ndofs: nodes * ndof, shift: Vec::new(), lowrank: Vec::new(), runs, hang_of, hang, scale, across: None }
+        System { ndof, ne, cells, colors, k_ref, k_cut, ndofs: nodes * ndof, shift: Vec::new(), lowrank: Vec::new(), runs, hang_of, hang, scale, across: None }
     }
 
-    /// Whether a corner of the cell hangs.
     pub(crate) fn hangs(&self, c: &SimCell) -> bool {
         !self.hang_of.is_empty() && c.nodes.iter().any(|&n| self.hang_of[n as usize] != u32::MAX)
     }
 
-    /// A cell's dofs with their weights: each corner's, or, where it
-    /// hangs, the nodes it hangs on (`ne` lists).
     pub(crate) fn weighted_dofs(&self, c: &SimCell) -> Vec<Vec<(u32, f64)>> {
         let nd = self.ndof;
         (0..self.ne)
@@ -135,9 +115,6 @@ impl System {
             .collect()
     }
 
-    /// v += C^T v on hanging nodes' dofs (their share to the nodes they
-    /// hang on), which are then 0: a vector of the nodes made one of the
-    /// system's unknowns (loads, masses, low-rank terms).
     pub(crate) fn fold(&self, v: &mut [f64], nd: usize) {
         for (n, &h) in self.hang_of.iter().enumerate().filter(|(_, h)| **h != u32::MAX) {
             for d in 0..nd {
@@ -149,7 +126,6 @@ impl System {
         }
     }
 
-    /// Low-rank terms of the nodes, folded (`fold`).
     pub(crate) fn folded(&self, terms: Vec<(f64, Vec<f64>)>) -> Vec<(f64, Vec<f64>)> {
         terms
             .into_iter()
@@ -160,7 +136,6 @@ impl System {
             .collect()
     }
 
-    /// Hanging nodes' values from those they hang on (a solution's).
     pub(crate) fn expand(&self, v: &mut [f64], nd: usize) {
         for (n, &h) in self.hang_of.iter().enumerate().filter(|(_, h)| **h != u32::MAX) {
             for d in 0..nd {
@@ -169,7 +144,6 @@ impl System {
         }
     }
 
-    /// ye = s K ue for a cell.
     pub(crate) fn element(&self, c: &SimCell, ue: &[f64], ye: &mut [f64]) {
         let mut u = [[0.0; 24]];
         u[0][..ue.len()].copy_from_slice(ue);
@@ -178,11 +152,6 @@ impl System {
         ye.copy_from_slice(&y[0][..ye.len()]);
     }
 
-    /// ye = s K ue for a cell, for each of M vectors, its matrix read once
-    /// for them all. Each row's sum is taken in order from -0.0, as the
-    /// row's own `sum` would be (the same bits), but the rows side by side,
-    /// a column at a time: a row alone is a chain of additions each waiting
-    /// on the last, and its entries lie a row apart.
     fn elements<const M: usize>(&self, c: &SimCell, ue: &[[f64; 24]; M], ye: &mut [[f64; 24]; M]) {
         let (k, s) = self.matrix(c);
         match self.ne {
@@ -208,14 +177,10 @@ impl System {
         d
     }
 
-    /// y = K x (all dofs, unconstrained).
     pub(crate) fn apply(&self, x: &[f64], y: &mut [f64]) {
         self.applies([x], [y]);
     }
 
-    /// y = K x for each of M pairs, as `apply` does each (the same bits),
-    /// in one pass over the cells: each cell's matrix and nodes read once
-    /// for them all.
     pub(crate) fn applies<const M: usize>(&self, x: [&[f64]; M], mut y: [&mut [f64]; M]) {
         let ne = self.ne;
         for y in y.iter_mut() {
@@ -231,8 +196,7 @@ impl System {
                 self.elements(c, &ue, &mut ye);
                 for (p, ye) in yp.iter().zip(&ye) {
                     for i in 0..ne {
-                        // SAFETY: cells of one colour share no nodes, so no two
-                        // threads write the same dof in this phase.
+                        // SAFETY: cells of one colour share no nodes, so no two threads write the same dof.
                         unsafe { *p.0.add(d[i] as usize) += ye[i] };
                     }
                 }
@@ -248,7 +212,7 @@ impl System {
                         self.elements(c, &ue, &mut ye);
                         for (p, ye) in yp.iter().zip(&ye) {
                             for i in 0..ne {
-                                // SAFETY: as below.
+                                // SAFETY: runs of one colour are grid cells sharing no nodes, nor any their children hang on.
                                 unsafe { *p.0.add(d[i] as usize) += ye[i] };
                             }
                         }
@@ -260,9 +224,7 @@ impl System {
                     for (p, ye) in yp.iter().zip(&ye) {
                         for (l, y) in dofs.iter().zip(ye) {
                             for &(g, w) in l {
-                                // SAFETY: runs of one colour are grid cells
-                                // that share no nodes, nor any their children
-                                // hang on (their own corners).
+                                // SAFETY: as above.
                                 unsafe { *p.0.add(g as usize) += w * y };
                             }
                         }
@@ -284,7 +246,6 @@ impl System {
         }
     }
 
-    /// The cells' diagonal alone (no shift, no low-rank terms).
     fn cell_diagonal(&self) -> Vec<f64> {
         let mut diag = vec![0.0; self.ndofs];
         let ne = self.ne;
@@ -318,18 +279,8 @@ impl System {
         diag
     }
 
-    /// Holds free rigid motions at rest (mechanisms the loads do not
-    /// drive): appends to the low-rank terms one per motion g,
-    /// w h h^T with h = D g, D the cells' diagonal, and w = 1 / (g^T D g).
-    /// The stiffness gives g no energy, so the term only picks, of the
-    /// solutions that differ by g, the one with h^T u = 0; on g the system
-    /// acts as its own diagonal (A g = D g), and the term's diagonal, a
-    /// share D_i g_i^2 / g^T D g of each D_i, leaves the smoother's alone
-    /// however far D ranges (a redesign's void cells, at 1e-9 of solid,
-    /// say). A uniform weight (the mean diagonal over g^T g) swamped the
-    /// void nodes' diagonal 1e5 times over, so the smoother left their
-    /// errors alone: an MBB beam free to slide out of its plane stalled at
-    /// a residual of 1.3e-5. Called again when the cells' stiffness changes.
+    /// Holds unloaded free motions g by w h h^T, h = D g, w = 1 / g^T D g: the smoother's diagonal is left
+    /// alone however far D ranges (a uniform weight swamped void cells' diagonal and stalled CG).
     pub(crate) fn hold(&mut self, motions: &[Vec<f64>]) {
         let d = self.cell_diagonal();
         for g in motions {
@@ -350,16 +301,12 @@ impl System {
         }
         diag
     }
-}
 
-impl System {
-    /// Element matrix of a cell (by columns) and the factor it is scaled by.
     pub(crate) fn matrix(&self, c: &SimCell) -> (&[f64], f64) {
         if c.cut == u32::MAX { (&self.k_ref[c.mat as usize], c.coef * c.mult) } else { (&self.k_cut[c.cut as usize], c.mult) }
     }
 }
 
-/// A square matrix of `n` rows, by rows, in place by columns.
 fn transpose(k: &mut [f64], n: usize) {
     for i in 0..n {
         for j in i + 1..n {
@@ -368,7 +315,7 @@ fn transpose(k: &mut [f64], n: usize) {
     }
 }
 
-/// `System::elements` for a matrix of NE columns.
+/// Each row's sum runs in order from -0.0: the same bits as the row's own `sum`.
 fn by_columns<const NE: usize, const M: usize>(k: &[f64], s: f64, ue: &[[f64; 24]; M], ye: &mut [[f64; 24]; M]) {
     let columns: &[[f64; NE]; NE] = k.as_chunks::<NE>().0[..NE].try_into().expect("a cell's matrix");
     let mut sum = [[-0.0; NE]; M];

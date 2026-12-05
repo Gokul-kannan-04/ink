@@ -7,8 +7,7 @@ use ink_core::sign::{drawn, inside};
 use ink_core::tape::Tape;
 use std::collections::HashMap;
 
-/// Cell corner `c` has offset bits (x = 1, y = 2, z = 4). The 12 cell edges
-/// join corners differing in one bit.
+/// Corner bits: x = 1, y = 2, z = 4; the 12 edges join corners differing in one bit.
 pub(super) const EDGES: [(usize, usize); 12] = {
     let mut e = [(0, 0); 12];
     let mut n = 0;
@@ -32,7 +31,6 @@ fn edge_id(a: usize, b: usize) -> usize {
     EDGES.iter().position(|&e| e == (a, b)).unwrap()
 }
 
-/// The six faces as rings of four corners, and the four ring edges.
 pub(super) struct Face {
     axis: usize,
     pub(super) ring: [usize; 4],
@@ -53,7 +51,6 @@ pub(super) fn faces() -> &'static [Face; 6] {
     })
 }
 
-/// Group a cell's crossing edges into patches (bit masks over the 12 edges).
 pub(super) fn patches(inside_c: &[bool; 8], face_center_inside: impl Fn(usize) -> bool) -> Vec<u16> {
     let mut parent: [usize; 12] = std::array::from_fn(|i| i);
     fn find(p: &mut [usize; 12], mut x: usize) -> usize {
@@ -72,8 +69,7 @@ pub(super) fn patches(inside_c: &[bool; 8], face_center_inside: impl Fn(usize) -
         match crossing.len() {
             2 => union(&mut parent, f.edges[crossing[0]], f.edges[crossing[1]]),
             4 => {
-                // Saddle: if the centre matches ring corner 0, corners 0 and 2
-                // connect through it and the segments cut off corners 1 and 3.
+                // Saddle: if the centre matches ring corner 0, corners 0 and 2 connect and the segments cut off 1 and 3.
                 if face_center_inside(fi) == r[0] {
                     union(&mut parent, f.edges[0], f.edges[1]);
                     union(&mut parent, f.edges[2], f.edges[3]);
@@ -99,15 +95,13 @@ pub(super) fn patches(inside_c: &[bool; 8], face_center_inside: impl Fn(usize) -
     out.into_iter().map(|(_, m)| m).collect()
 }
 
-/// Canonical key of a cell face: (global min corner of the face, normal axis).
 pub(super) fn face_key(cell: [i64; 3], f: &Face) -> ([i64; 3], usize) {
     let mut g = cell;
     g[f.axis] += ((f.ring[0] >> f.axis) & 1) as i64;
     (g, f.axis)
 }
 
-/// Face centre, computed only from the canonical key so every cell sharing the
-/// face gets bit-identical coordinates (and therefore the same field value).
+/// From the canonical key alone, so every cell sharing the face gets bit-identical coordinates.
 pub(super) fn face_center(grid: &Grid, (g, axis): ([i64; 3], usize)) -> V3 {
     std::array::from_fn(|a| {
         let i = g[a] as f64 + if a == axis { 0.0 } else { 0.5 };
@@ -117,12 +111,6 @@ pub(super) fn face_center(grid: &Grid, (g, axis): ([i64; 3], usize)) -> V3 {
 
 pub(super) const REFINE_STEPS: usize = 6;
 
-/// Move each edge crossing onto the surface: batched false-position steps,
-/// safeguarded to shrink the bracket every iteration. Linear interpolation
-/// alone lands off the surface near sharp features, where distance fields curve.
-/// A step sample on 0 is read as every sample is (`drawn`, `within` where
-/// given), and those undecided are returned with the crossings, for the
-/// mesh's report.
 pub(super) fn refine_crossings(tape: &Tape, within: Option<([I; 3], &Tape)>, ctx: &Ctx, br: &mut [(V3, f64, V3, f64)]) -> (Vec<V3>, Vec<V3>) {
     let mut open = Vec::new();
     let lerp = |(pa, va, pb, vb): (V3, f64, V3, f64)| {
@@ -156,8 +144,7 @@ pub(super) fn refine_crossings(tape: &Tape, within: Option<([I; 3], &Tape)>, ctx
     (cross, open)
 }
 
-/// Minimize sum (n . (v - p))^2 + lambda |v - mass|^2, clamped near the cell;
-/// and the mass point, clamped into the cell (`untangle`).
+/// Minimize sum (n . (v - p))^2 + lambda |v - mass|^2, clamped near the cell.
 pub(super) fn qef(pts: &[V3], grads: &[[f64; 4]], cmin: V3, h: f64) -> (V3, V3) {
     let n = pts.len() as f64;
     let mut mass = [0.0; 3];
@@ -187,14 +174,12 @@ pub(super) fn qef(pts: &[V3], grads: &[[f64; 4]], cmin: V3, h: f64) -> (V3, V3) 
         }
     }
     let x = solve3(m, rhs);
-    // Features can sit just outside the cell whose edges detected them; allow
-    // half a cell of slack so sharp edges and corners are reproduced exactly.
+    // Features can sit just outside the cell whose edges found them: half a cell of slack.
     let m = 0.5 * h;
     (std::array::from_fn(|a| (mass[a] + x[a]).clamp(cmin[a] - m, cmin[a] + h + m)), std::array::from_fn(|a| mass[a].clamp(cmin[a], cmin[a] + h)))
 }
 
-/// m x = b by Cramer's rule. m is lambda I plus outer products of unit
-/// normals: positive definite, its determinant at least lambda^3.
+/// Cramer's rule: m is lambda I plus outer products of unit normals, so det >= lambda^3.
 fn solve3(m: [[f64; 3]; 3], b: [f64; 3]) -> [f64; 3] {
     let det = |m: &[[f64; 3]; 3]| {
         m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
@@ -209,14 +194,7 @@ fn solve3(m: [[f64; 3]; 3], b: [f64; 3]) -> [f64; 3] {
     })
 }
 
-/// Split each quad along the diagonal whose midpoint lies closer to the true
-/// surface. At sharp creases the wrong diagonal cuts a notch into the edge.
-/// Ties within floating-point evaluation error are broken deterministically
-/// by the ordered grid coordinates of each diagonal's endpoints, so one-bit
-/// roundoff on a flat or symmetric face cannot flip its triangles.
-/// The midpoints are evaluated with the tape simplified over each block
-/// they fall in (`Local`): the same values, without the whole field's cost
-/// at each. In runs, each begun only until `stopped` (None then).
+/// Ties within evaluation error break by grid coordinates, so one-bit roundoff cannot flip triangles.
 pub(super) fn split_quads(local: &Local, verts: &[V3], cells: &[[i64; 3]], quads: Vec<[u32; 4]>, h: f64, stopped: &dyn Fn() -> bool) -> Option<Vec<[u32; 3]>> {
     let mid = |a: u32, b: u32| {
         let (p, q) = (verts[a as usize], verts[b as usize]);
@@ -250,9 +228,6 @@ pub(super) fn split_quads(local: &Local, verts: &[V3], cells: &[[i64; 3]], quads
     Some(out)
 }
 
-/// The quads brick `b`'s sign changes make, but those whose four cells lie
-/// in one block drawn whole (`block_of`, Flat); and of the others, each
-/// edge joining two cells of one such block, with the block.
 #[allow(clippy::type_complexity)]
 pub(super) fn quads(
     b: &Brick,
@@ -264,8 +239,6 @@ pub(super) fn quads(
     if b.patches.is_empty() {
         return (out, rims);
     }
-    // Vertex of the patch in `cell` that owns the grid edge from global corner
-    // `g` along axis `d`.
     let vertex = |cell: [i64; 3], g: [i64; 3], d: usize| -> Option<u32> {
         let &(start, count) = cells.get(&cell)?;
         let c0 = ((g[0] - cell[0]) | ((g[1] - cell[1]) << 1) | ((g[2] - cell[2]) << 2)) as usize;

@@ -1,5 +1,4 @@
-//! What has to be defined for a design expression to have a value. Kept
-//! independently of the numerical formula, which is free to fold to zero.
+//! Kept independently of the numerical formula, which is free to fold to zero.
 //! A parameter can acquire a provider later, so keep its identity too.
 use super::{Graph, Node, NodeId, Var};
 use rustc_hash::FxHashMap as HashMap;
@@ -9,8 +8,8 @@ use std::sync::Arc;
 pub struct DriveRead {
     pub field: NodeId,
     pub at: Option<[NodeId; 4]>,
-    /// A further spatial or parameter derivative needs values on both
-    /// sides along its axis, even if the jump vanishes at its centre.
+    /// A further spatial or parameter derivative needs values on both sides along
+    /// its axis, even if the jump vanishes at its centre.
     pub near_space: [bool; 3],
     pub near_params: bool,
 }
@@ -18,9 +17,8 @@ pub struct DriveRead {
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum MotionRead {
     Param(u32),
-    /// The original drive and where its derivative is read. No map means
-    /// the current (x,y,z,t). Never differentiate the map to find whether
-    /// the original drive jumps: even a frozen clock can read a switch.
+    /// Never differentiate the map to find whether the original drive jumps: even a
+    /// frozen clock can read a switch.
     Drive(DriveRead),
 }
 
@@ -87,8 +85,6 @@ impl Graph {
     pub fn motion_reads(&self, n: NodeId) -> &[MotionRead] {
         self.domains.set(self.domains.of[n as usize])
     }
-    /// Intern a separate design identity if folding would give two
-    /// expressions with different requirements the same numerical node.
     /// Its tape and arithmetic are exactly those of the folded value.
     pub(super) fn with_domain(&mut self, value: NodeId, domain: u32) -> NodeId {
         if self.domains.of[value as usize] == domain {
@@ -114,8 +110,6 @@ impl Graph {
         id
     }
 
-    /// A piece extracted from a design field still requires the enclosing
-    /// expression to be defined, including reads absent from the piece.
     pub fn with_reads_of(&mut self, value: NodeId, from: NodeId) -> NodeId {
         self.keeping_inputs(value, &[value, from])
     }
@@ -154,10 +148,8 @@ impl Graph {
                 }
             }
         }
-        // Coordinates specify where a field is read. Keep their domains
-        // even if its numerical formula stopped reading that coordinate
-        // (e.g. warp x-x to an undefined speed). Parameters are ordinary
-        // substitutions; their original occurrences were recorded above.
+        // Keep the coordinates' domains even if the formula stopped reading them (warp
+        // x - x to an undefined speed).
         for &(var, n) in map {
             if !matches!(var, Var::Param(_)) {
                 reads.extend_from_slice(self.motion_reads(n));
@@ -228,9 +220,8 @@ mod tests {
             assert!(g.motion_reads(component).contains(&g.motion_reads(marked)[0]));
         }
         covered.insert("turn_components".to_owned());
-        // Numerical frame identities (a zero times a parameter) must still
-        // fold identically when the zero has a drive to check. Otherwise a
-        // rigid linkage can lose its proof that two placements share a pivot.
+        // A zero times a parameter must still fold when the zero has a drive to check,
+        // or a rigid linkage loses its proof that two placements share a pivot.
         let product = check!(bin_real(BinOp::Mul, marked, p));
         assert_eq!(g.constant_value(product), Some(0.0));
         assert!(g.motion_reads(product).contains(&MotionRead::Param(0)));
@@ -280,7 +271,6 @@ mod tests {
         check!(speed_read(zero, &[marked]));
         check!(with_reads_of(zero, marked));
 
-        // A marker is read as a param is, and what folds it away keeps reading it, in its formula too.
         let m = g.marker(7);
         assert_eq!(g.motion_reads(m), [MotionRead::Param(7)]);
         covered.insert("marker".to_owned());
@@ -298,9 +288,8 @@ mod tests {
             assert!(g.motion_reads(leaf).is_empty(), "{method} has no field input");
             covered.insert(method.to_owned());
         }
-        // Rust has no reflection over inherent methods. Discover public graph
-        // constructors in the implementation, so adding one requires an example
-        // in this test (including shortcuts which never call intern).
+        // Rust has no reflection over inherent methods: public graph constructors are
+        // found in the source, so adding one requires an example here.
         let mut constructors = BTreeSet::new();
         let mut paths = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
         while let Some(path) = paths.pop() {
@@ -319,8 +308,6 @@ mod tests {
                 }
                 for m in i.items {
                     let syn::ImplItem::Fn(f) = m else { continue };
-                    // Include every public builder even if it returns fields
-                    // in an array, Option, or a new representation.
                     if matches!(f.vis, syn::Visibility::Public(_))
                         && f.sig.receiver().is_some_and(|r| matches!(r.kind, syn::ReceiverKind::Reference(_, _, Some(_))))
                         && matches!(f.sig.output, syn::ReturnType::Type(..))

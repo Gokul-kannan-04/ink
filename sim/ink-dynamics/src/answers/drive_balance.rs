@@ -1,11 +1,6 @@
-//! How drives share effort, and when they cannot supply it.
-
-use super::{BAR, asserts_at, claim_value, claims, claims_at_moment, model};
+use super::{BAR, READ, asserts_at, claim_value, claims, claims_at_moment, model};
 use ink_lang::claims::Status;
 
-/// Two actuators on one shaft, limits 10 and 1000 N mm: the split weights
-/// each by its span of limits (least sum of (effort / span)^2), so the
-/// small one is not given half, and the shares do not depend on units.
 #[test]
 fn actuators_share_by_their_limits() {
     let src = format!(
@@ -55,8 +50,6 @@ fn coupled_slide_and_turn_balance_each_coordinate_regardless_of_rating() {
         let c = cs.iter().find(|c| c.0.ends_with(name)).unwrap();
         assert!(c.1 == Status::Fails && (c.3 - margin).abs() < 1e-5, "{c:?}");
     }
-    // Reparameterise the actual drive matrix: s is now metres and a radians.
-    // The slide margin is still in N; the same turn margin is -0.008 N m.
     let metric = r#"(import "std")
         (gravity 0 -10m/s2 0)
         (body arm (shape (move (box .020m .040m .040m) -.010m 0 0)) (attr mass .1kg))
@@ -76,14 +69,10 @@ fn coupled_slide_and_turn_balance_each_coordinate_regardless_of_rating() {
         }
         assert!((si_margin - margin).abs() < 1e-7, "{si:?}");
     }
-    // Generalized loads, in N mm per *written* unit, change by the
-    // coordinate conversion; joint efforts above are physical loads.
     let (mm, metres) = (model(src).at(0.0), model(metric).at(0.0));
     for (i, factor) in [1000.0, 180.0 / std::f64::consts::PI].into_iter().enumerate() {
         assert!((metres.f[i] / factor - mm.f[i]).abs() < 1e-7, "{:?}, {:?}", mm.f, metres.f);
     }
-    // One more coordinate, with its own gravitational load, but still
-    // only two drive directions. Neither motor can claim a complete balance.
     let missing = src
         .replace("(s 0) (a 0)", "(s 0) (a 0) (b 0)")
         .replace("(+ a (* 60 s))", "(+ b a (* 60 s))")
@@ -107,39 +96,28 @@ fn a_held_motor_with_fixed_limits_reports_the_required_effort() {
         assert!(cs[0].1 == status && (cs[0].3 - margin).abs() < 1e-8, "{cs:?}");
     }
     let equal = src.replace("effort-limits 0 0", "effort-limits 10N 10N");
-    // Measuring the block with its published density can leave a few
-    // ulps of weight beyond exactly 10. That cannot establish a failure.
     let c = &claims_at_moment(&equal, 0.0)[0];
-    assert!(c.1 == Status::Holds && c.3 == 0.0 || c.1 == Status::Unknown && c.2.contains("only within rounding"), "{c:?}");
+    assert!(c.1 == Status::Unknown && c.2.contains("only within rounding"), "{c:?}");
     let applied = equal.replace("(gravity 0 0 -10m/s2)", "(gravity 0 0 0)") + "\n(load weight root/a/cart (force 0 0 -10N))";
     let c = &claims_at_moment(&applied, 0.0)[0];
-    assert!(c.1 == Status::Holds && c.3 == 0.0, "{c:?}");
-    // One representable step above and below the fixed rating, then a
-    // discrepancy larger than the load's rounding, on each side.
+    assert!(c.1 == Status::Unknown && c.2.contains("only within rounding"), "{c:?}");
     for (weight, expected) in [("10.000000000000002", Status::Holds), ("9.999999999999998", Status::Holds), ("10.000001", Status::Unknown), ("9.999999", Status::Unknown)] {
         let loaded = applied.replace("(force 0 0 -10N)", &format!("(force 0 0 -{weight}N)")) + "\n(require support (value (nth (reaction root/a/cart) 2) < 11N))";
         let cs = claims_at_moment(&loaded, 0.0);
         let c = cs.iter().find(|c| c.0 == "support").unwrap();
         assert_eq!(c.1, expected, "{weight}: {cs:?}");
         if expected == Status::Holds {
-            assert!((c.3 - 10.0).abs() < 1e-12, "{weight}: {cs:?}");
+            assert!((c.3 - 10.0).abs() < READ * 10.0, "{weight}: {cs:?}");
         } else {
             assert!(c.2.contains("fixed rating"), "{weight}: {cs:?}");
         }
     }
-    // Short of the rating by 5e-9 N, half the rounding of the drive's 10 N
-    // load (1e-9 of it): whether it supplies the motion is undecided, and
-    // the reaction is the drive's to that half of its own rounding, 10 N's
-    // 1e-8 / 2 = 5e-9 either way. A claim whose margin is within it (10.000000005
-    // against 10.00000001) is undecided; one past it holds.
     let short = applied.replace("(force 0 0 -10N)", "(force 0 0 -10.000000005N)")
         + "\n(require edge (value (nth (reaction root/a/cart) 2) < 10.00000001N))\n(require far (value (nth (reaction root/a/cart) 2) < 11N))";
     let cs = claims_at_moment(&short, 0.0);
     let of = |n: &str| cs.iter().find(|c| c.0 == n).unwrap_or_else(|| panic!("no claim {n}: {cs:?}"));
     assert!(of("edge").1 == Status::Unknown && of("edge").2.contains("band either way"), "{cs:?}");
-    assert!(of("far").1 == Status::Holds && (of("far").3 - 10.00000001).abs() < 1e-12, "{cs:?}");
-    // A stationary passive support can carry the same load while a motor
-    // moves the payload horizontally.
+    assert!(of("far").1 == Status::Holds && (of("far").3 - 10.00000002).abs() < 1e-12, "{cs:?}");
     let passive = r#"(import "std") (gravity 0 0 -10m/s2)
         (body payload (shape (box 50 50 50)) (attr mass 1000g))
         (assembly (carriage (x 0))
@@ -164,12 +142,6 @@ fn a_perpendicular_load_cannot_hide_an_unsupplied_coordinate() {
     assert!(cs[0].1 == Status::Unknown && cs[0].2.contains("0.500000") && cs[0].2.contains("no actuator supplies"), "{cs:?}");
 }
 
-/// A swerve module parked: the steer motor holds the heading, which no
-/// load turns (gravity about a vertical axis), and the drive motor,
-/// geared to both the wheel and the heading, holds the wheel's weight.
-/// The steer motor cancels the drive motor's pull on the heading; the
-/// sum leaves a residual of their products' rounding alone, which is not
-/// a load no actuator supplies (it was, before the residual counted it).
 #[test]
 fn rounding_in_the_drives_sum_is_not_an_unsupplied_load() {
     let src = r#"(import "std") (gravity 0 0 -9.81m/s2)
@@ -202,12 +174,6 @@ fn nearly_parallel_drives_cannot_pass_as_redundant() {
     assert!(cs.iter().all(|c| c.1 == Status::Unknown && c.2.contains("too close")), "{cs:?}");
 }
 
-/// The idler translates on the cart. Its turn s + |100-s| is constant
-/// throughout the travel, but its calculated partial sometimes differs
-/// from zero by a rounding step. The two 100 g masses need at most
-/// 0.2 kg x (10 + 0.05) m/s^2 = 2.01 N, each its published mass exactly
-/// (read as the density it implies times the volume the dynamics
-/// measures, the cylinder made it 2.009937).
 #[test]
 fn a_cancelling_idler_partial_resolves_the_cart_rating() {
     let src = r#"(import "std") (gravity 0 -10m/s2 0) (t-span 0 12s)
@@ -220,11 +186,18 @@ fn a_cancelling_idler_partial_resolves_the_cart_rating() {
     claim_value(src, "effort-limits:root/a/cart", Status::Holds, 1.99, 1e-6);
 }
 
-/// The small partial is the only one the side load acts through. Its
-/// narrow peak falls between the starting samples. Scaling its resolution
-/// by 1e-9 of the unit x-partial alone gives a false hold over the span.
-/// Bounded over each step, the step holding the peak is halved down to it,
-/// and a moment there fails (read at its moments alone, it was undecided).
+#[test]
+fn a_partial_zero_where_sampled_resolves_the_cart_rating() {
+    let src = r#"(import "std") (gravity 0 -10m/s2 0) (t-span 0 12s)
+        (body cart (shape (box 25 25 25)) (attr mass 100g))
+        (body wheel (shape (cylinder-z 15 20)) (attr mass 100g))
+        (assembly (axis (s 0))
+          (instance cart cart (at) (slide y (* 0.02 (square s))) (effort-limits -4N 4N))
+          (instance idler wheel (frame-of cart) (turn z (rad->deg (+ s (sqrt (square (- 100 s))))))))
+        (assembly root (instance a (axis (* 50 (sin (* 1rad/s t))))))"#;
+    claim_value(src, "effort-limits:root/a/cart", Status::Holds, 1.98, 1e-6);
+}
+
 #[test]
 fn a_tiny_partial_with_a_real_load_peak_is_still_checked() {
     let src = r#"(import "std") (gravity 0 0 0) (t-span 0 1s)
@@ -261,8 +234,6 @@ fn rounded_proportional_drives_leave_the_balance_undecided() {
 
 #[test]
 fn a_missing_moving_mass_blocks_only_drives_coupled_to_it() {
-    // Two independent drives: one carries a massed body, the other a massless body.
-    // The massed drive's effort-limits claim still holds; only the massless drive is unknown.
     let independent = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s)
         (body weighted (shape (box 10 10 10)) (attr density 2.7g/cm3))
         (body bare (shape (box 10 10 10)))
@@ -277,8 +248,6 @@ fn a_missing_moving_mass_blocks_only_drives_coupled_to_it() {
     assert_eq!(a.1, Status::Holds, "{cs:?}");
     assert!(b.1 == Status::Unknown && b.2.contains("these moving bodies have no mass"), "{cs:?}");
 
-    // When a drive IS coupled through a belt to a massless driven pulley/shaft, the missing
-    // mass propagates across the coupling and blocks that drive, while an unrelated drive still holds.
     let coupled = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s)
         (body rotor (shape (cylinder-z 4 20)) (attr density 7.85g/cm3))
         (body disc (shape (cylinder-z 10 6)) (attr density 2.7g/cm3))

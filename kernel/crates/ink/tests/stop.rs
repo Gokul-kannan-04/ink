@@ -1,6 +1,4 @@
-//! The call's time limit (ink::stop) holds for the whole process, so its
-//! tests are a binary of their own: a timed mesher and a mesh's distance
-//! tree check it in every step, so neither answers past it.
+//! Separate binary because `ink::stop` sets a process-wide deadline.
 
 use ink::eval::Ctx;
 use ink::graph::{BinOp, Graph, UnOp, Var};
@@ -8,16 +6,8 @@ use ink::tape::Tape;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// `run` stopped at small shares of its quickest of three unstopped runs
-/// gives nothing each time: no run finishes several times faster than its
-/// quickest, so each stop falls before its end (no clock is compared to
-/// the stop but the limit's own). That is the premise: where the machine's
-/// load fell after the runs were timed, so that a run finished before its
-/// stop came (no search saw it: stop::within's second answer), they are
-/// timed again (twice at most), the assertion the same.
 fn stops_every_time<T>(what: &str, run: impl Fn() -> Option<T>) {
     let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
-    // A limit far off, so stop::within sets each run's own.
     const FAR: f64 = 1e6;
     ink::stop::at(now() + FAR);
     let quickest = || {
@@ -41,7 +31,6 @@ fn stops_every_time<T>(what: &str, run: impl Fn() -> Option<T>) {
     }
 }
 
-/// A sphere of radius 10, meshed at 0.05: about a million triangles.
 fn sphere() -> (Arc<Tape>, Ctx) {
     let mut g = Graph::new();
     let mut s = None;

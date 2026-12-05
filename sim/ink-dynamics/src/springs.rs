@@ -1,45 +1,16 @@
-//! A mechanism's springs in a simulation (simulate.rs): the model its modes
-//! linearise (modes.rs), stepped forward. Each joint a stiff coupling line's
-//! end rests on (the one it rides and those supporting it), and each joint
-//! stating `(stiffness K)`, is released: it gets a coordinate of its own,
-//! its deviation from what the coordinates command it to (a small turn,
-//! radians, or slide, mm, beside what they move it by), but an actuator
-//! commanded (its command moves its coordinate: the coordinate is its
-//! motion) or stating no stiffness (the written motion holds it, its loop
-//! taken as rigid, as an effort takes it). The bodies it carries are
-//! placed where the coordinates put them, and its deviation moves them by
-//! its unit motion there: their
-//! inertia along it is the modes' (their partial velocities), and the
-//! effort it needs is what those bodies' motion and the loads on them need
-//! along it, as along a coordinate (Model::compute_in). A stiff line
-//! carries its pretension plus its stiffness times its stretch, its ends'
-//! points drawing apart along it as the deviations move them (the modes'
-//! stretch per unit of each), and pulls nothing below 0 (a line that would
-//! push goes slack, as a coupling's does: couple.rs); a joint's stiffness
-//! holds its deviation at 0, at what its drive commands (a stepper's rotor
-//! at its commanded angle). Its coupling is no rigid relation there: the
-//! springs carry it.
-
 use super::*;
 
-/// A joint released for the springs: its path, kind, frame in the world
-/// (its axis the frame's column `axis`), its drive's value, rate and
-/// acceleration as the coordinates command it (deg a turn, mm a slide), its
-/// drive's rate along each coordinate (radians a turn), and its stiffness
-/// with where it is stated.
 pub(crate) struct Sprung {
     pub path: String,
     pub turn: bool,
     axis: usize,
     frame: [Num; 12],
     drive: [Num; 3],
+    solved: [bool; 3],
     along: Vec<(usize, Num)>,
     stiffness: Option<(Num, String)>,
 }
 
-/// A coupling line stating a stiffness: its name, point, direction, pitch,
-/// stiffness and its coupling's pretension, where it is stated, and each
-/// end's placement in the world with the released joints carrying it.
 pub(crate) struct Line {
     pub name: String,
     pair: (String, String),
@@ -49,24 +20,15 @@ pub(crate) struct Line {
     k: Num,
     t0: Num,
     pub site: String,
-    /// The released joints carrying each end.
     ends: [Vec<usize>; 2],
 }
 
-/// The springs of a model of states (Model::compile_springs).
 pub(crate) struct Springs {
     pub joints: Vec<Sprung>,
     pub lines: Vec<Line>,
-    /// What the actuators that keep their coordinates carry (commanded, or
-    /// stating no stiffness: the gauge the deviations are measured from).
     kept: Vec<String>,
 }
 
-/// The springs at a state: each line's stretch per unit of each released
-/// joint's deviation (N mm of work per N of tension), stiffness and
-/// pretension; each joint's stiffness (0 where none is stated), its drive's
-/// value, rate and acceleration (radians a turn), and the mass it carries
-/// (g).
 pub struct At {
     pub g: Vec<Vec<f64>>,
     pub kl: Vec<f64>,
@@ -76,28 +38,15 @@ pub struct At {
     pub mass: Vec<f64>,
 }
 
-/// What a spring's stretch along a motion reads as none below: this share
-/// of what its stretch's terms would sum to, its stretch per unit of each
-/// coordinate times the motion's part along it, each in units scaled alike
-/// (1e-12 of a stiffness, squared). Each spring is judged on its own, so a
-/// stiff one elsewhere hides no soft one's hold.
 pub(crate) const HELD: f64 = 1e-6;
 
-/// Whether spring row h (its stretch per unit of each coordinate) stretches
-/// along motion z, both in the same scaled coordinates: past HELD of |h| |z|,
-/// which a motion it does not reach (its rounding, of z and of h) is not.
 pub(crate) fn stretches(h: &[f64], z: &[f64]) -> bool {
     let size = h.iter().map(|x| x * x).sum::<f64>().sqrt() * z.iter().map(|x| x * x).sum::<f64>().sqrt();
     dot_n(h, z).abs() > HELD * size
 }
 
-/// A line pulls on extension only. At the threshold, equal lines with
-/// opposite stretch have a single two-sided tangent: one line's stiffness.
-/// For an unmatched line keep its tensile-side tangent for the solver's
-/// iteration, and name it so a modal answer can decline that linearisation.
+// At zero tension, opposing lines give a two-sided tangent; unmatched lines use the tensile side and are flagged so modal analysis declines.
 pub(super) fn line_tangents(g: &[Vec<f64>], lines: impl Iterator<Item = (f64, f64)>) -> (Vec<f64>, Option<usize>) {
-    // Compare each stretch with its counterpart in the same joint units.
-    // Roundoff in a long moment arm cannot hide a different slide component.
     let same = |a: f64, b: f64| (a - b).abs() <= 64.0 * f64::EPSILON * a.abs().max(b.abs());
     let mut tangent = Vec::new();
     let mut unmatched: Vec<usize> = Vec::new();
@@ -117,16 +66,10 @@ pub(super) fn line_tangents(g: &[Vec<f64>], lines: impl Iterator<Item = (f64, f6
 }
 
 impl At {
-    /// Each line's tension at deviations `d` (all released joints'): its
-    /// pretension plus its stiffness times its stretch, at least 0.
     pub fn tensions(&self, d: &[f64]) -> Vec<f64> {
         (0..self.kl.len()).map(|l| (self.t0[l] + self.kl[l] * dot_n(&self.g[l], d)).max(0.0)).collect()
     }
 
-    /// What the springs exert along each released joint at deviations `d`
-    /// (N a slide, N mm per radian a turn): each line's tension beyond its
-    /// pretension (the pretensions balanced at rest), each joint's
-    /// stiffness times its deviation, both against it.
     pub fn force(&self, d: &[f64]) -> Vec<f64> {
         let mut out: Vec<f64> = (0..d.len()).map(|j| -self.kj[j] * d[j]).collect();
         for (l, t) in self.tensions(d).into_iter().enumerate() {
@@ -138,13 +81,10 @@ impl At {
         out
     }
 
-    /// Stiffness for a solver iteration, using a one-sided tangent where
-    /// the force has no two-sided derivative.
     pub fn stiffness(&self, d: &[f64]) -> Vec<Vec<f64>> {
         self.tangent(d).0
     }
 
-    /// The stiffness matrix and whether it is a two-sided linearisation.
     pub(crate) fn tangent(&self, d: &[f64]) -> (Vec<Vec<f64>>, bool) {
         let n = d.len();
         let (springs, two_sided) = self.springs(d);
@@ -155,10 +95,6 @@ impl At {
         (k, two_sided)
     }
 
-    /// Each spring pulling at deviations `d`, its stretch per unit of each
-    /// released joint's deviation and its tangent stiffness (a joint's
-    /// stiffness, its own deviation; a line's, where it pulls), and whether
-    /// that is a two-sided linearisation.
     pub(crate) fn springs(&self, d: &[f64]) -> (Vec<(Vec<f64>, f64)>, bool) {
         let n = d.len();
         let mut out: Vec<(Vec<f64>, f64)> = (0..n).filter(|&j| self.kj[j] > 0.0).map(|j| ((0..n).map(|i| f64::from(u8::from(i == j))).collect(), self.kj[j])).collect();
@@ -168,9 +104,6 @@ impl At {
     }
 }
 
-/// The joints a part's motion rests on: the one it rides and every one
-/// supporting it, up to the target (a pulley's turn and the carriage
-/// carrying it), those with joints (`jointed`).
 pub(crate) fn resting(items: &[ink_lang::Item], jointed: &HashSet<&str>, path: &str, target: &str) -> Vec<String> {
     let (own, supports) = rides(items, path, target);
     let mut out: Vec<String> = own.map(|(p, _)| p).into_iter().collect();
@@ -180,18 +113,10 @@ pub(crate) fn resting(items: &[ink_lang::Item], jointed: &HashSet<&str>, path: &
     out
 }
 
-/// Whether a coupling's line states a stiffness.
 fn stiff(c: &crate::coupling::Couple) -> bool {
     c.lines.iter().any(|l| l.stiffness.is_some())
 }
 
-/// The joints a simulation releases for its springs under `target`: each a
-/// stiff line's end rests on, then each stating a stiffness, but those of
-/// `commanded` actuators, and actuators stating no stiffness: the written
-/// motion holds those (a servo's or a motor's loop taken as rigid, as an
-/// effort takes it). Err: a coupling with stiff and rigid lines, or a rigid
-/// line reaching a released joint (a constraint between deviations a
-/// simulation does not hold yet).
 pub(crate) fn released(items: &[ink_lang::Item], relations: &[crate::coupling::Related], target: &str, commanded: &[String]) -> Result<Vec<String>, InkError> {
     let jointed: HashSet<&str> = items.iter().flat_map(|it| &it.links).filter(|l| l.joint.is_some()).map(|l| l.path.as_str()).collect();
     let held: Vec<String> = items
@@ -248,18 +173,14 @@ pub(crate) fn released(items: &[ink_lang::Item], relations: &[crate::coupling::R
 }
 
 impl Model {
-    /// The mechanism under `target` in a view of a load with states, its
-    /// springs released (springs::released): the stiff couplings are no
-    /// relations of it, and each released joint carries its bodies and
-    /// loads along its deviation (Model::compute_in). Err: as
-    /// Model::compile, or as `released`.
     pub(crate) fn compile_springs(v: &mut ModelView, target: &str, gravity: [f64; 3]) -> Result<Model, InkError> {
         let items = v.doc.items(target).map_err(InkError::msg)?;
         let relations: Vec<crate::coupling::Related> = crate::coupling::related(&mut v.doc, target).into_iter().filter(|r| r.couple.is_some()).collect();
         let commanded: Vec<String> = v.doc.forms::<crate::Command>().filter(|c| c.run).map(|c| c.path.clone()).collect();
         let released = released(&items, &relations, target, &commanded)?;
-        let (mut model, (joints, sprung)) = Model::compile_in(v, target, gravity, &released, false, true, false, |v, eps, joints| {
+        let (mut model, (joints, mut sprung, drives)) = Model::compile_in(v, target, gravity, &released, false, true, false, |v, eps, joints| {
             let mut sprung = Vec::new();
+            let mut drives = Vec::new();
             for p in &released {
                 let j = &joints.iter().find(|(q, _)| q == p).expect("a released joint").1;
                 let frame = path_frame(v, &items, target, p).expect("a joint placed under the target");
@@ -282,12 +203,20 @@ impl Model {
                     axis: j.axis,
                     frame: nums(&d.g, &frame),
                     drive: [j.drive, rate, acc].map(|n| Num::of(&d.g, n)),
+                    solved: [false; 3],
                     along,
                     stiffness,
                 });
+                drives.push([j.drive, rate, acc]);
             }
-            (joints, sprung)
+            (joints, sprung, drives)
         })?;
+        let simulated: Vec<usize> = model.simulated.iter().flat_map(|(_, owns)| *owns).collect();
+        let moving: Vec<usize> =
+            (0..v.doc.solves.len()).filter(|&i| (model.solves.contains(&i) || v.doc.solves[i].on_t) && !v.doc.solves[i].owns.iter().any(|k| simulated.contains(k))).collect();
+        for (j, nodes) in sprung.iter_mut().zip(&drives) {
+            j.solved = nodes.map(|n| v.doc.solves_read(&[n]).iter().any(|i| moving.contains(i)));
+        }
         if released.is_empty() {
             return Ok(model);
         }
@@ -299,8 +228,6 @@ impl Model {
         for l in &mut model.loads {
             l.released = carriers(&l.path);
         }
-        // What the springs read besides the model's own: the stiffnesses,
-        // and the stiff couplings' lines and pretensions.
         let mut read: Vec<NodeId> = joints.iter().filter(|(p, _)| released.contains(p)).filter_map(|(_, j)| crate::joint::stiffness(j).map(|s| s.k)).collect();
         let mut lines = Vec::new();
         for r in relations.iter().filter(|r| stiff(r.couple.as_ref().unwrap())) {
@@ -332,8 +259,6 @@ impl Model {
         }
         let kept: Vec<String> = joints.iter().filter(|(p, j)| crate::joint::effort(j).is_some() && !released.contains(p)).map(|(p, _)| p.clone()).collect();
         let kept = carried(&items, &kept).0.into_iter().flatten().collect();
-        // A stiffness is at least 0 and finite, as a mode reads it (modes): a
-        // negative spring pushes its stretch further, and none is a number.
         let ctx = Ctx::new(0.0, model.params.clone());
         let wrong = |k: f64| !(k >= 0.0 && k.is_finite());
         let bad =
@@ -345,29 +270,15 @@ impl Model {
         Ok(model)
     }
 
-    /// Joint i's unit motion at a placement (R row major, then T): its
-    /// rate dR, dT per radian of a turn about its axis, per mm of a slide
-    /// along it; `frames` each released joint's axis and origin.
     pub(crate) fn unit_motion(&self, frames: &[(V3, V3, bool)], i: usize, r: &[f64], p: &[f64]) -> [f64; 12] {
-        let (a, o, turn) = frames[i];
+        let (axis, origin, turn) = frames[i];
+        let (dr, dp) = joint_partial(&rot(r), p, axis, origin, turn);
         let mut out = [0.0; 12];
-        if turn {
-            let w: M3 = [[0.0, -a[2], a[1]], [a[2], 0.0, -a[0]], [-a[1], a[0], 0.0]];
-            let dr = mul(&w, &rot(r));
-            for x in 0..3 {
-                for y in 0..3 {
-                    out[3 * x + y] = dr[x][y];
-                }
-            }
-            let arm: V3 = std::array::from_fn(|k| p[k] - o[k]);
-            out[9..].copy_from_slice(&mv(&w, &arm));
-        } else {
-            out[9..].copy_from_slice(&a);
-        }
+        out[..9].as_chunks_mut::<3>().0.copy_from_slice(&dr);
+        out[9..].copy_from_slice(&dp);
         out
     }
 
-    /// Each released joint's axis, origin and kind at `ctx`.
     pub(crate) fn spring_frames(&self, ctx: &Ctx) -> Vec<(V3, V3, bool)> {
         let Some(s) = &self.springs else { return Vec::new() };
         s.joints
@@ -379,7 +290,55 @@ impl Model {
             .collect()
     }
 
-    /// The springs at `ctx` (At), given the mass each joint carries.
+    pub(crate) fn drive_reach(&self, span: (f64, f64), start: &[[f64; 3]], end: &[[f64; 3]]) -> Vec<[[f64; 2]; 3]> {
+        let Some(s) = &self.springs else { return Vec::new() };
+        let none = vec![[[f64::NEG_INFINITY, f64::INFINITY]; 3]; s.joints.len()];
+        let Ok(q) = self.beside(span.0, start) else { return none };
+        let Ok(mut ctx) = self.ctx_with(span.0, self.state_params(span.0, &q)) else { return none };
+        ctx.t_span = Some(span);
+        let h = span.1 - span.0;
+        let hull = |a: f64, b: f64, rate: f64| I { lo: (a.min(b) - h * rate).next_down(), hi: (a.max(b) + h * rate).next_up() };
+        let boxes: Vec<[I; 3]> = (self.coords.iter().enumerate())
+            .map(|(k, c)| match self.simulated.iter().position(|s| s.0 == k) {
+                Some(i) => {
+                    let ([x0, v0, a0], [x1, v1, a1]) = (start[i], end[i]);
+                    let (v, a) = (v0.abs().max(v1.abs()), a0.abs().max(a1.abs()));
+                    [hull(x0, x1, v + h * a), hull(v0, v1, a), hull(a0, a1, 0.0)]
+                }
+                None => [&c.q, &c.dq, &c.ddq].map(|n| n.over(&ctx)),
+            })
+            .collect();
+        let whole = I::new(span.0, span.1);
+        let mut spans: Vec<(u32, I)> = Vec::new();
+        if let Some(st) = &self.states {
+            spans.push((st.t0 as u32, whole));
+            for (&(k, jet), b) in st.of.iter().zip(&boxes) {
+                if let Some((r, a)) = jet {
+                    spans.extend([(k, b[0]), (r, b[1]), (a, b[2])].map(|(p, x)| (p as u32, x)));
+                }
+            }
+        }
+        for &(k, [_, v, a, _, _, t0]) in &self.simulated {
+            spans.extend([(v as u32, boxes[k][1]), (a as u32, boxes[k][2]), (t0 as u32, whole)]);
+        }
+        if spans.iter().any(|(_, x)| !(x.lo <= x.hi && x.lo.is_finite() && x.hi.is_finite())) {
+            return none;
+        }
+        ctx.p_spans = ink_core::eval::ParamSpans::new(spans.into_iter().filter(|(_, x)| x.lo < x.hi).map(|(p, x)| (p, (x.lo, x.hi))));
+        (s.joints.iter())
+            .map(|j| {
+                let unit = if j.turn { std::f64::consts::PI / 180.0 } else { 1.0 };
+                std::array::from_fn(|o| {
+                    if j.solved[o] {
+                        return [f64::NEG_INFINITY, f64::INFINITY];
+                    }
+                    let b = j.drive[o].over(&ctx);
+                    if b.lo.is_finite() && b.hi.is_finite() && b.lo <= b.hi { [(unit * b.lo).next_down(), (unit * b.hi).next_up()] } else { [f64::NEG_INFINITY, f64::INFINITY] }
+                })
+            })
+            .collect()
+    }
+
     pub(crate) fn springs_at(&self, ctx: &Ctx, frames: &[(V3, V3, bool)], mass: Vec<f64>) -> At {
         let s = self.springs.as_ref().expect("a model with springs");
         let nr = s.joints.len();
@@ -391,8 +350,6 @@ impl Model {
             let u = u.map(|x| x / len);
             let h = l.h.at(ctx);
             let mut g = vec![0.0; nr];
-            // Each end's point on the line moving along it, and turning
-            // about it times its pitch, per unit of each joint carrying it.
             for (carriers, sign) in l.ends.iter().zip([1.0, -1.0]) {
                 for &i in carriers {
                     let (a, o, turn) = frames[i];
@@ -414,13 +371,6 @@ impl Model {
         at
     }
 
-    /// The bodies a written motion moves otherwise than through the
-    /// released joints carrying them, where it commands one of those too:
-    /// tied to them only by the drives' expressions, which releasing them
-    /// cuts (the modes refuse it alike), each with that coordinate's name.
-    /// A coordinate held at a pose moves nothing, and a simulated one is the
-    /// motion of what it moves; an actuator keeping its coordinate (commanded,
-    /// or stating no stiffness) carries what it carries on it.
     pub(crate) fn springs_cut(&self, t: f64, q: &[[f64; 3]]) -> Result<Vec<(String, String)>, String> {
         let Some(s) = &self.springs else { return Ok(Vec::new()) };
         let ctx = &self.ctx_with(t, self.state_params(t, q))?;
@@ -452,27 +402,19 @@ impl Model {
         Ok(cut)
     }
 
-    /// The released joints' paths, kinds and stiffness's sites, in order
-    /// (none without springs).
     pub fn released(&self) -> Vec<(&str, bool)> {
         self.springs.as_ref().map_or_else(Vec::new, |s| s.joints.iter().map(|j| (j.path.as_str(), j.turn)).collect())
     }
 
-    /// The spring lines' names, and where each is stated.
     pub fn spring_lines(&self) -> Vec<(&str, &str)> {
         self.springs.as_ref().map_or_else(Vec::new, |s| s.lines.iter().map(|l| (l.name.as_str(), l.site.as_str())).collect())
     }
 
-    /// Released joint j's stiffness (0 where it states none: N/mm a slide,
-    /// N mm per radian a turn; of params alone).
     pub fn released_stiffness(&self, j: usize) -> f64 {
         let s = self.springs.as_ref().expect("a model with springs");
         s.joints[j].stiffness.as_ref().map_or(0.0, |(k, _)| k.at(&Ctx::new(0.0, self.params.clone())))
     }
 
-    /// The joints released for springs whose parts move along the
-    /// coordinates actuator `path`'s effort rests on: its load runs through
-    /// them, so its effort is not the rigid model's.
     pub fn springs_behind(&self, path: &str) -> Vec<String> {
         let (Some(s), Some(a)) = (&self.springs, self.actuators.iter().find(|a| a.path == path)) else { return Vec::new() };
         let mut out: Vec<String> = Vec::new();
@@ -486,17 +428,14 @@ impl Model {
         out
     }
 
-    /// Whether a coupling of springs relates a and b.
     pub fn sprung(&self, a: &str, b: &str) -> bool {
         self.springs.as_ref().is_some_and(|s| s.lines.iter().any(|l| (l.pair.0 == a && l.pair.1 == b) || (l.pair.0 == b && l.pair.1 == a)))
     }
 
-    /// The bodies the released joints carry.
     pub fn sprung_bodies(&self) -> Vec<String> {
         self.bodies.iter().filter(|b| !b.released.is_empty()).map(|b| b.label.clone()).collect()
     }
 
-    /// Which of `labels` reaction r carries.
     pub fn carried_by(&self, r: usize, labels: &[String]) -> Vec<String> {
         self.bodies.iter().filter(|b| b.of.contains(&r) && labels.contains(&b.label)).map(|b| b.label.clone()).collect()
     }
@@ -515,7 +454,6 @@ mod tests {
         Doc::load_str_in(&REGISTRY, src, "springs.ink", Path::new("."), &[]).unwrap_or_else(|e| panic!("{} at {}", e.message, e.line))
     }
 
-    /// The file's simulation (it reads a following error).
     fn sim(d: &Doc) -> Arc<Simulation> {
         crate::simulation(d).expect("a simulation").unwrap_or_else(|e| panic!("{e}"))
     }
@@ -524,11 +462,6 @@ mod tests {
         w2.sqrt() / (2.0 * std::f64::consts::PI)
     }
 
-    /// A 1 kg block on a slide its (stiffness 100N/mm) holds at its command,
-    /// the command stepping from 5 to 0 mm at 0.01 s: released from a
-    /// stretch of 5 mm, it rings at sqrt(k / m), 50.33 Hz, the frequency
-    /// its modes give, 5 cos(omega (t - 0.01)) after the step, its energy
-    /// (k x^2 + m v^2) / 2 held.
     #[test]
     fn a_mass_on_a_spring_rings_at_its_mode_and_keeps_its_energy() {
         let d = doc(r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 0.1s)
@@ -544,7 +477,6 @@ mod tests {
         let w = (1e6 * 100.0 / mass).sqrt();
         assert!(modes.modes.len() == 1 && (modes.modes[0].frequency / (w / (2.0 * std::f64::consts::PI)) - 1.0).abs() < 1e-9, "{}", modes.modes[0].frequency);
         assert!((modes.modes[0].frequency - 50.329).abs() < 1e-3);
-        // Still before the step, then the cosine.
         for t in [0.0, 0.005, 0.0099] {
             let x = s.at(i, t).unwrap();
             assert!(x[0].abs() < 1e-12 && x[1].abs() < 1e-9, "at {t}: {x:?}");
@@ -559,25 +491,12 @@ mod tests {
             assert!((energy(x) / 1250.0 - 1.0).abs() < 3e-5, "its energy at {t}: {}", energy(x));
         }
         assert!(worst < 1e-4, "{worst} mm from 5 cos(omega t)");
-        // Its steps follow the ringing (some 25 a period at its tolerance,
-        // 1e-6 of its 5 mm swing).
         assert!(s.reach(0.1, |tr| tr.t.len()) < 500);
-        // Its half period between the following error's turning points.
         let turns = s.moments(i, (0.011, 0.1));
         let half = (turns[turns.len() - 1] - turns[0]) / (turns.len() - 1) as f64;
         assert!((0.5 / half / modes.modes[0].frequency - 1.0).abs() < 1e-6, "{} Hz against {}", 0.5 / half, modes.modes[0].frequency);
     }
 
-    /// modes.rs's printer axis (a stepper's rotor and pulley, 5478.7 g mm2,
-    /// on its holding stiffness 22500 N mm/rad; an idler without inertia;
-    /// the carriage between spans of EA 16903 N), its command stepping one
-    /// full step, 1.8 deg (0.2 mm of belt), at 2 ms. By hand, in carriage
-    /// mm (the rotor's rim x_r = R theta): M = diag(J / R^2, m), K = [[k_h /
-    /// R^2 + k_b, -k_b], [-k_b, k_b]], k_b = EA / 295.2 + EA / (600 +
-    /// 294.8) at the new pose (the idler's spans in series); each joint
-    /// still at the old angle, 0.2 mm behind: x(t) = sum phi_i (phi_i^T M
-    /// x0) cos(omega_i t). The carriage's and the rotor's following errors
-    /// match it, and its modes there are the two roots.
     #[test]
     fn a_stepped_belt_axis_follows_its_two_mass_response() {
         let r = 20.0 / std::f64::consts::PI;
@@ -607,7 +526,6 @@ mod tests {
         let ea = 16903.0;
         let kb = ea / 295.2 + ea / (600.0 + 294.8);
         let (m1, m2, k11, k12, k22) = (5478.7 / (r * r), mc, 22500.0 / (r * r) + kb, -kb, kb);
-        // The two modes, omega^2 (in 1e6 / s^2: N/mm over g), and shapes.
         let (a, b, c) = (m1 * m2, -(k11 * m2 + k22 * m1), k11 * k22 - k12 * k12);
         let sq = (b * b - 4.0 * a * c).sqrt();
         let w2 = [(-b - sq) / (2.0 * a), (-b + sq) / (2.0 * a)];
@@ -639,10 +557,6 @@ mod tests {
             worst = [worst[0].max((xc - want[1]).abs()), worst[1].max((xr - want[0]).abs())];
         }
         assert!(worst[0] < 2e-5 && worst[1] < 2e-5, "{worst:?} mm from the two-mass response");
-        // Its ringing, by mode (before the fix: the turning points of two
-        // modes ringing together gave a frequency of neither): each joint's
-        // the mode carrying most of it, with its share, as the closed form
-        // splits it.
         let r = s.springs();
         for (k, path) in [(1, "root/a/cart"), (0, "root/a/rotor")] {
             let parts: Vec<f64> = (0..2).map(|i| (amp[i] * phi[i][k]).abs()).collect();
@@ -656,18 +570,9 @@ mod tests {
                 parts[top] / (parts[0] + parts[1])
             );
         }
-        // Still before the step.
         assert!(s.at(ci, 0.001).unwrap()[0].abs() < 1e-12);
     }
 
-    /// The same axis with its rotor (no stiffness) commanded 10 N mm and its
-    /// coordinate simulated: the rotor keeps the coordinate (its command
-    /// moves it), the carriage is released on its spans. By hand, from rest,
-    /// the drive's force F = 10 / R on the rotor's rim and the carriage
-    /// (J / R^2 + m) accelerate at a = F / (J / R^2 + m), and the carriage
-    /// lags by delta = -(m a / k_b) (1 - cos omega t), omega^2 = k_b (1 / m +
-    /// R^2 / J): 3.8 um at 278 Hz, matched over its first 5 ms (as it moves
-    /// 0.12 mm, its spans' stiffness changes by 4e-4).
     #[test]
     fn a_commanded_motor_drags_its_sprung_carriage_behind() {
         let r = 20.0 / std::f64::consts::PI;
@@ -707,17 +612,11 @@ mod tests {
             1e-6 * mc * a / kb,
             w / (2.0 * std::f64::consts::PI)
         );
-        // Its coordinate is the rotor's rim: half a t^2, less the carriage's
-        // share of the lag.
         let x = s.at(0, 0.005).unwrap()[0];
         let want = 300.0 + 0.5 * a * 0.005 * 0.005 - mc / (mc + j / (r * r)) * (-(1e-6 * mc * a / kb) * (1.0 - (w * 0.005).cos()));
         assert!((x - want).abs() < 2e-6, "{x} against {want}");
     }
 
-    /// A rigid belt between joints the springs release (modes.rs's rotor
-    /// geared rigidly to a shaft that a stiff belt joins to a flywheel) is
-    /// refused in a simulation, naming it (the modes hold it); a following error of a joint no spring
-    /// releases names those that are.
     #[test]
     fn a_simulation_refuses_a_rigid_line_between_released_joints_and_names_its_joints() {
         let d = doc(r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 0.1s)
@@ -743,9 +642,6 @@ mod tests {
         assert!(e.contains("root/a/f is no joint released for springs (those are: root/a/b)"), "{e}");
     }
 
-    /// A simulation refuses a negative or infinite tensile stiffness, as a
-    /// mode does (it stepped a spring pushing its stretch further): a
-    /// param's where it starts, one known at load as it is read.
     #[test]
     fn a_simulation_refuses_a_stiffness_below_0_or_not_finite() {
         let src = |ea: &str, param: &str| {
@@ -770,9 +666,6 @@ mod tests {
         }
     }
 
-    /// A 1 kg slide along gravity on (stiffness 100N/mm), its command held:
-    /// it starts where its spring holds it, m g / k = 0.0981 mm down, and
-    /// stays there (from its command's place it would ring by as much).
     #[test]
     fn a_spring_starts_where_it_holds_its_load() {
         let d = doc(r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 0.05s)
@@ -789,9 +682,6 @@ mod tests {
         }
     }
 
-    /// A body a written motion moves beside a joint its springs release,
-    /// tied to it by their drives alone (a second slide on the same
-    /// command), is refused in a simulation, named, as the modes refuse it.
     #[test]
     fn a_body_tied_by_drives_alone_to_a_released_joint_is_refused() {
         let d = doc(r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 0.1s)
@@ -803,26 +693,17 @@ mod tests {
         assert!(e.contains("root/a/f (with a.c) move with a coordinate that also commands joints released for springs"), "{e}");
     }
 
-    /// A spring line pulls with its pretension plus its stiffness times its
-    /// stretch, never below 0: slack, it holds nothing and its pretension's
-    /// pull on the joint goes with it.
     #[test]
     fn a_slack_line_pulls_nothing() {
         let at = super::At { g: vec![vec![1.0, -1.0]], kl: vec![10.0], t0: vec![5.0], kj: vec![0.0, 2.0], drive: vec![[0.0; 3]; 2], mass: vec![1.0; 2] };
-        // Taut: 5 + 10 (0.2 - 0) = 7 N, pulling joint 0 back by its 2 N of stretch.
         assert_eq!(at.tensions(&[0.2, 0.0]), [7.0]);
         assert_eq!(at.force(&[0.2, 0.0]), [-2.0, 2.0]);
         assert_eq!(at.stiffness(&[0.2, 0.0]), [[10.0, -10.0], [-10.0, 12.0]]);
-        // Slack past -0.5: none, and its 5 N of pretension no longer balanced.
         assert_eq!(at.tensions(&[-1.0, 0.0]), [0.0]);
         assert_eq!(at.force(&[-1.0, 0.0]), [5.0, -5.0]);
         assert_eq!(at.stiffness(&[-1.0, 0.0]), [[0.0, 0.0], [0.0, 2.0]]);
     }
 
-    /// A rotor of 1e6 g mm2 on 1e6 N mm/rad stepped one full step, 1.8
-    /// deg, at 0.01 s rings as -1.8 deg cos(1000 (t - 0.01)) whatever its
-    /// command's origin: after 5556 turns (2e6 deg) alike (before the fix
-    /// the step went missing there, its jump judged against the angle).
     #[test]
     fn a_step_rings_alike_whatever_its_commands_origin() {
         let run = |from: f64| {
@@ -844,13 +725,6 @@ mod tests {
         }
     }
 
-    /// A 1000 mm bar of 1000 g (333333333 g mm2 about its pivot) on as many
-    /// N mm/rad, stepped 1e-5 rad at 0.01 s, rings as 1e-5 cos(1000 (t -
-    /// 0.01)) rad, 10 um at its tip, to the span's end at 1 s (before the
-    /// fix, a microradian's tolerance let the steps smooth it away, -3e-15 rad
-    /// at 1 s): its angle is held to a nanometre at the bar's radius of
-    /// gyration: over its last 50 ms it swings by 1e-5 rad within 5% (9.78e-6
-    /// after 160 periods at its tolerance) at 1000 rad/s within 1e-3.
     #[test]
     fn a_long_arms_small_ringing_is_kept() {
         let d = doc(r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s)
@@ -860,19 +734,12 @@ mod tests {
             (springs) (def lag (following-error root/m/b))"#);
         let s = sim(&d);
         let (i, _) = s.released("root/m/b").unwrap();
-        // Over its last 50 ms: its swing, and its frequency from its
-        // turning points (the phase drifting over 160 periods).
         let turns = s.moments(i, (0.95, 1.0));
         let swing = turns.iter().map(|&t| s.at(i, t).unwrap()[0].abs()).fold(0.0, f64::max);
         let f = (turns.len() - 1) as f64 / (2.0 * (turns[turns.len() - 1] - turns[0]));
         assert!((swing / 1e-5 - 1.0).abs() < 0.05 && (f * 2.0 * std::f64::consts::PI / 1000.0 - 1.0).abs() < 1e-3, "{swing} rad at {f} Hz");
     }
 
-    /// A 1 kg slide along gravity hung on a line of 100 N/mm with 5 N of
-    /// pretension, pulling it the way gravity does: slack, the line takes
-    /// 5 N off at most, and 9.81 N is needed, so no rest exists and the
-    /// simulation says so (before the fix it started from the taut line's
-    /// sag, 0.0981 mm, accelerating).
     #[test]
     fn a_start_with_no_rest_is_refused() {
         let d = doc(r#"(import "std") (gravity 0 0 9.81m/s2) (t-span 0 0.1s)
@@ -885,14 +752,6 @@ mod tests {
         assert!(e.contains("the springs do not hold root/b at rest") && e.contains("9.81"), "{e}");
     }
 
-    /// Two 1 kg bodies stacked on z slides, on 100 and 1000 N/mm, their
-    /// command stepping 0.1 mm: the top's ringing is split alike with
-    /// gravity along the slides (the cart sagging 0.196 mm) as without,
-    /// about the springs' static rest (before the fix the sag, not removed,
-    /// weighed on the modes: 35.14 Hz for 227.94). By hand the split is even
-    /// (M = [[2, 1], [1, 1]] kg, K = diag(100, 1000) N/mm, x0 = (-0.1 mm, 0):
-    /// 4.9938e-3 mm in each mode, far above the band; at a 1 um step, 50 nm
-    /// in each, half the band, the 228 Hz part is smoothed by 5%).
     #[test]
     fn a_ringings_mode_ignores_its_sag() {
         let mode = |g: &str| {
@@ -913,9 +772,6 @@ mod tests {
         assert!((still.0 / sagging.0 - 1.0).abs() < 1e-9 && (still.1 - sagging.1).abs() < 1e-4 && (still.1 - 0.5).abs() < 1e-3, "{still:?} {sagging:?}");
     }
 
-    /// 1 kg on a slide its (stiffness K) holds, its command stepping from
-    /// A to 0 mm at 0.01 s: it rings as A cos omega (t - 0.01), omega^2 = K
-    /// / m.
     fn ringing(k: f64, a: f64, span: f64) -> Doc {
         doc(&format!(
             r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 {span}s)
@@ -926,12 +782,6 @@ mod tests {
         ))
     }
 
-    /// Radau IIA damps an undamped ringing a little each period, near the
-    /// tolerance about 0.2 tolerances a period (0.15 um at
-    /// 335 Hz, 1 nm a tolerance, gone by 2.4 s, 150 tolerances from the
-    /// closed form, past the band's 100 then): the band widens by 0.3 a
-    /// period of the springs' fastest mode stepped, so the closed form
-    /// stays within it over 1000 periods at 335 Hz and 750 at 50 Hz.
     #[test]
     fn a_long_ringing_stays_within_its_widening_band() {
         let a = 1.5e-4;
@@ -950,11 +800,125 @@ mod tests {
         }
     }
 
-    /// A simulation of springs is stepped by Radau IIA throughout:
-    /// Dormand-Prince's stability function passes 1 on the
-    /// imaginary axis, so its steps grow an undamped ringing near the
-    /// tolerance (0.1 um at 335 Hz swung 2.27 times as wide by 0.3 s).
-    /// Radau's damp it, by less than its band.
+    #[test]
+    fn a_quiet_fast_mode_leaves_the_band_narrow() {
+        let (a, span, (mc, mp), (kc, kp)): (f64, f64, (f64, f64), (f64, f64)) = (1.5e-4, 10.0, (1000.0, 1.0), (98.7, 987.0));
+        let s = sim(&doc(&format!(
+            r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 {span}s)
+            (body cart (shape (box 100 100 100)) (attr mass {mc}g)) (body part (shape (box 5 5 5)) (attr mass {mp}g))
+            (assembly (axis (c 0)) (instance cart cart (at) (slide x c) (stiffness {kc}N/mm))
+              (instance part part (frame-of cart) (slide x 0) (stiffness {kp}N/mm)))
+            (assembly root (instance a (axis (select (- (/ t 1s) 0.01) {a} 0))))
+            (springs) (def lag (following-error root/a/cart))"#
+        )));
+        let (i, _) = s.released("root/a/cart").unwrap();
+        let (p, q, r) = (mc * mp, -(kc * mp + kp * (mc + mp)), kc * kp);
+        let root = (q * q - 4.0 * p * r).sqrt();
+        let lambdas = [(-q - root) / (2.0 * p), (-q + root) / (2.0 * p)];
+        let shapes = lambdas.map(|l| [kp - l * mp, l * mp]);
+        let det = shapes[0][0] * shapes[1][1] - shapes[1][0] * shapes[0][1];
+        let amps = [a * shapes[1][1] / det, -a * shapes[0][1] / det];
+        let cart = |t: f64| (0..2).map(|m| amps[m] * shapes[m][0] * ((1e6 * lambdas[m]).sqrt() * (t - 0.01)).cos()).sum::<f64>();
+        let worst = (0..=20000).map(|m| 0.0101 + (span - 0.0102) * m as f64 / 20000.0).map(|t| (s.at(i, t).unwrap()[0] - cart(t)).abs() / s.band(i, t)).fold(0.0, f64::max);
+        assert!(worst < 1.0 && s.band(i, span) < 0.5e-3, "{worst} of its band, {} mm at the end", s.band(i, span));
+    }
+
+    #[test]
+    fn a_switch_widens_the_band_inside_its_step_alone() {
+        let jump = 1.5e-4;
+        let s = sim(&doc(&format!(
+            r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s)
+            (body cart (shape (box 100 100 100)) (attr mass 1000g))
+            (assembly (axis (c 0)) (instance cart cart (at) (slide x c) (stiffness 98.7N/mm)))
+            (assembly root (instance a (axis (select (- (/ t 1s) 0.1) {jump} 0))))
+            (springs) (def lag (following-error root/a/cart))"#
+        )));
+        let (i, _) = s.released("root/a/cart").unwrap();
+        let inside = 0.100000000001;
+        let half = s.switch_band(i, inside)[0];
+        assert!((half - 0.5 * jump).abs() < 1e-3 * jump, "{half}");
+        assert!(s.point_band(i, inside) > half && s.band(i, inside) > half);
+        assert_eq!(s.switch_band(i, 0.2), [0.0; 5]);
+        let (over, after) = (s.widest(i, (0.0, 0.3)), s.widest(i, (0.2, 0.3)));
+        assert!((over - after - half).abs() < 1e-9 * jump, "{over} against {after}");
+    }
+
+    struct Clock;
+
+    #[derive(Clone)]
+    struct Ticking([usize; 1]);
+
+    impl ink_lang::Form for Ticking {
+        fn name(&self) -> &str {
+            "clock"
+        }
+        fn provider(&self, _: &Doc) -> Option<Arc<dyn ink_lang::ParamProvider>> {
+            Some(Arc::new(self.clone()))
+        }
+    }
+
+    impl ink_lang::ParamProvider for Ticking {
+        fn name(&self) -> &str {
+            "clock"
+        }
+        fn owns(&self) -> &[usize] {
+            &self.0
+        }
+        fn uses_t(&self) -> bool {
+            true
+        }
+        fn provide(&self, params: &mut [f64], t: f64) -> Result<Option<String>, ink_lang::Refused> {
+            params[self.0[0]] = t;
+            Ok(None)
+        }
+    }
+
+    impl ink_lang::Package for Clock {
+        fn name(&self) -> &'static str {
+            "clock"
+        }
+        fn forms(&self) -> &'static [&'static str] {
+            &[]
+        }
+        fn read(&self, r: &mut ink_lang::Reader, form: &ink_lang::sexp::Sexp, head: &str, _: &[ink_lang::sexp::Sexp]) -> crate::R<Arc<dyn ink_lang::Form>> {
+            Err(r.err(form, format!("clock reads no form '{head}'")))
+        }
+        fn values(&self) -> &'static [&'static str] {
+            &["clock"]
+        }
+        fn value(&self, r: &mut ink_lang::Reader, e: &ink_lang::sexp::Sexp, _: &str, _: &[ink_lang::sexp::Sexp]) -> crate::R<ink_lang::Value> {
+            let k = r.derived("clock");
+            r.solved(k);
+            r.keep("clock", "clock", e, Arc::new(Ticking([k])))?;
+            Ok(ink_lang::Value::Field(r.graph().var(ink_core::graph::Var::Param(k as u32)), None))
+        }
+    }
+
+    #[test]
+    fn a_drive_reading_a_solve_is_unbounded_across_a_switch() {
+        static CLOCKED: ink_lang::Registry = ink_lang::Registry::new(&[&crate::Dynamics, &Clock]);
+        let file = |drive: &str| {
+            let src = format!(
+                r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s)
+                (body cart (shape (box 100 100 100)) (attr mass 1000g))
+                (assembly (axis (c 0)) (instance cart cart (at) (slide x {drive}) (stiffness 98.7N/mm)))
+                (assembly root (instance a (axis (select (- (/ t 1s) 0.1) 1.5e-4 0))))
+                (springs) (def lag (following-error root/a/cart))"#
+            );
+            Doc::load_str_in(&CLOCKED, &src, "springs.ink", Path::new("."), &[]).unwrap_or_else(|e| panic!("{} at {}", e.message, e.line))
+        };
+        let step = (0.09, 0.11);
+        let plain = sim(&file("c"));
+        let reach = plain.model().drive_reach(step, &[], &[]);
+        assert!(reach[0].iter().all(|b| b[0].is_finite() && b[1].is_finite()), "{reach:?}");
+        let s = sim(&file("(+ c (* 1e-3 (clock)))"));
+        let reach = s.model().drive_reach(step, &[], &[]);
+        assert_eq!(reach[0][0], [f64::NEG_INFINITY, f64::INFINITY], "{reach:?}");
+        let (i, _) = s.released("root/a/cart").unwrap();
+        assert!(s.switch_band(i, 0.100000000001)[0].is_infinite());
+        assert_eq!(s.switch_band(i, 0.2), [0.0; 5]);
+    }
+
     #[test]
     fn a_springs_ringing_is_stepped_by_radau_throughout() {
         let s = sim(&ringing(4430.0, 1e-4, 0.3));
@@ -963,11 +927,6 @@ mod tests {
         assert!(swing < 1e-4 && 1e-4 - swing < s.band(i, 0.25), "{swing} mm against 1e-4, its band {}", s.band(i, 0.25));
     }
 
-    /// The stepped belt axis with its rotor a plain written turn (no effort
-    /// limits, no stiffness): released (the spans' ends rest on it), it and
-    /// the cart make a motion no spring resists, so their following error
-    /// would drift with the whole command (before the fix the cart read
-    /// -1.24 mm, the command's own travel): refused, naming them.
     #[test]
     fn a_motion_nothing_holds_is_refused_naming_its_joints() {
         let d = doc(r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 0.008s)
@@ -989,10 +948,6 @@ mod tests {
         assert!(e.contains("nothing holds root/a/rotor, root/a/cart along a motion they make together"), "{e}");
     }
 
-    /// Two 1 kg sliders on their own springs, 1 and 1e13 N/mm: the soft one
-    /// is held by its own (its mode sqrt(1e6 x 1 / 1000) / 2 pi, 5.03 Hz),
-    /// however stiff the other, and the simulation starts (it was refused as
-    /// held by nothing, its mode under 1e-12 of the stiff one's).
     #[test]
     fn a_soft_spring_beside_a_stiff_one_holds_its_joint() {
         let d = doc(r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 0.001s)

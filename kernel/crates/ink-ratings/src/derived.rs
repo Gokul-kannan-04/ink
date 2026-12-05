@@ -1,23 +1,3 @@
-//! A part's formulas as a tool of the claims core: a fact a part works out
-//! from other facts about it, worked out when it is asked for.
-//!
-//! A body says them in `(attr derives (vec (vec NAME FN UNIT ...) ...))`:
-//! the fact NAME, on the part where it is placed, is FN of the facts its
-//! parameters name there, each read in the quantity of the UNIT written for
-//! it. FN is an ink function, called once when the tool is made
-//! (`ink_lang::Doc::formula`), so the fact's units, its band and its
-//! numbers that are none are the language's own.
-//!
-//! Each fact FN reads is asked of the core, so it is what the core says of
-//! it from every source: stated on the part, stated from an assembly above
-//! it, or offered by another tool. The fact is open with the reason of the
-//! first of those that is open (not stated, sources disagree), refused for
-//! its units where one is not in the quantity its parameter reads (never
-//! read as if it were), and has the band the bands of those it reads give
-//! it. Where FN says where it holds (`(vec VALUE OK WHY)`), it is refused
-//! elsewhere, with WHY. A design that asks nothing makes no tool and calls
-//! no FN.
-
 use ink_claims::{About, Claims, Fact, Tool, Unavailable, Verdict, about, resting};
 use ink_lang::view::ModelView;
 use ink_lang::{Formula, Stated, Value};
@@ -29,24 +9,20 @@ pub struct Derived<'a> {
 }
 
 impl<'a> Derived<'a> {
-    /// The tool for the formulas of every part at or under what the design's requirements name, on a design
-    /// loaded by `crate::load`, which it shares with the tools asked beside it. Make it before them: each fact a
-    /// formula reads gets a variable of its own in the design.
+    /// Make it before the tools asked beside it: each fact a formula reads gets a variable of its own.
     pub fn new(view: &'a RefCell<ModelView>) -> Result<Derived<'a>, String> {
         let view_now = &mut *view.borrow_mut();
         let mut formulas: Vec<(About, Formula)> = Vec::new();
         for within in view_now.doc.requires.iter().filter_map(|r| r.within.clone()).collect::<Vec<_>>() {
             for item in view_now.doc.items(&within)? {
                 let Some((_, derives)) = item.attrs.iter().find(|(name, _)| name == "derives") else { continue };
-                let Value::Vec(derives) = derives.clone() else { return Err(format!("{}: (attr derives ...) is a vec of (vec NAME FN UNIT ...)", item.label)) };
+                let Value::Vec(derives) = derives else { return Err(format!("{}: (attr derives ...) is a vec of (vec NAME FN UNIT ...)", item.label)) };
                 for entry in derives.iter() {
                     let formula = view_now.doc.formula(entry, &item.label)?;
                     let fact = about(&formula.what, &item.label);
-                    if formulas.iter().any(|(a, _)| *a == fact) {
-                        // Under two requirements: made once. (Its variables are made twice; the second set is unused.)
-                        continue;
+                    if !formulas.iter().any(|(a, _)| *a == fact) {
+                        formulas.push((fact, formula));
                     }
-                    formulas.push((fact, formula));
                 }
             }
         }
@@ -65,11 +41,9 @@ impl Tool for Derived<'_> {
             fact.notes.extend(note);
             Some(fact)
         };
-        // One that reads nothing is a number its part states (a record's limit): as stated, not proven.
         if reads.is_empty() {
             fact.strength = None;
         }
-        // What it reads that is open leaves it open, for that reason.
         if let Some(open) = reads.iter().find_map(|f| f.held.filter(|v| v.open())) {
             return refuse(fact, open, None);
         }
@@ -91,7 +65,6 @@ impl Tool for Derived<'_> {
                 );
             }
         }
-        // The formula at the values read, each over its band.
         let view = &mut *self.view.borrow_mut();
         let saved = view.ctx.clone();
         let mut spans: Vec<(usize, (f64, f64))> = view.ctx.p_spans.iter().filter(|s| !s.derived).map(|s| (s.k as usize, s.span)).collect();
@@ -105,7 +78,6 @@ impl Tool for Derived<'_> {
             }
             let of = |value| Stated { what: String::new(), under: Vec::new(), frame: None, value, unit: None, file: formula.file.clone(), line: formula.line };
             if let Some((ok, why)) = &formula.only {
-                // It holds where OK is 1 for every value read.
                 let (at, over) = view.stated(&of(*ok)).map_err(|why| (false, why))?;
                 if at != 1.0 || over.is_some_and(|band| band != (1.0, 1.0)) {
                     return Err((true, why.clone()));

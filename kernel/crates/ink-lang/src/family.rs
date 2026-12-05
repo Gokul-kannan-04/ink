@@ -1,20 +1,10 @@
-//! Families: one file that draws many parts, each a member with a name of
-//! its own (docs/IR.md, Top-level forms: Families). A directory's
-//! `families.json` holds the table of each family file beside it, by the
-//! file's name less `.ink`: each member's name and record. `DIR/NAME.ink`,
-//! where NAME is a member there, is that member: one lookup, in that one
-//! file, which is also every tool's list of the directory's members.
-
 use serde_json::{Map, Value as J};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// The file in a directory holding its families' tables.
 pub const INDEX: &str = "families.json";
 
-/// A table's members in order: each its name and its record (its groups'
-/// records, then its own, merged: `merge`), and where each name is.
 #[derive(Debug, Default)]
 pub struct Members {
     pub list: Vec<(String, J)>,
@@ -22,19 +12,15 @@ pub struct Members {
 }
 
 impl Members {
-    /// The record of member `name`.
     pub fn get(&self, name: &str) -> Option<&J> {
         self.at.get(name).map(|&i| &self.list[i].1)
     }
 
-    /// The first member: a family file loaded as itself is it.
     pub fn first(&self) -> Option<&(String, J)> {
         self.list.first()
     }
 }
 
-/// A directory's families (`INDEX`): each family file's name less `.ink`
-/// and its members, in the file's order, and where each member is.
 #[derive(Debug, Default)]
 pub struct Families {
     pub list: Vec<(String, Members)>,
@@ -42,36 +28,25 @@ pub struct Families {
 }
 
 impl Families {
-    /// The members of family file `stem`.ink.
     pub fn family(&self, stem: &str) -> Option<&Members> {
         self.list.iter().find(|(f, _)| f == stem).map(|(_, m)| m)
     }
 
-    /// Member `name`: its family's name and its record.
     pub fn member(&self, name: &str) -> Option<(&str, &J)> {
         let (f, m) = &self.list[*self.at.get(name)?];
         Some((f.as_str(), m.get(name)?))
     }
 
-    /// Every member's name, family by family.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.list.iter().flat_map(|(_, m)| m.list.iter().map(|(k, _)| k.as_str()))
     }
 }
 
-/// What a member's or a family's name is: a file's name, less `.ink`, in
-/// its directory (a tool reading families checks it alike).
 const NAMES: &str = "not empty, no '/' or '\\', not hidden";
 fn is_name(name: &str) -> bool {
     !name.is_empty() && !name.contains(['/', '\\']) && !name.starts_with('.')
 }
 
-/// A table's members (`Members`). A table is a group: an object of
-/// `record` (what each of its members' records has), `members` (each
-/// name's own record) and `groups` (groups within it, each its record over
-/// this one's), all optional. A member's record is its groups' records,
-/// outermost first, then its own, merged (`merge`). Its members come in
-/// order: a group's own, then its groups'.
 pub fn members(table: &J) -> Result<Members, String> {
     fn group(g: &J, at: &str, outer: &J, out: &mut Members) -> Result<(), String> {
         let J::Object(m) = g else { return Err(format!("{at}: a group is an object of \"record\", \"members\" and \"groups\"")) };
@@ -112,9 +87,6 @@ pub fn members(table: &J) -> Result<Members, String> {
     Ok(out)
 }
 
-/// A directory's families from its `INDEX`'s JSON: an object of each
-/// family file's name less `.ink` and its table (`members`). A member's
-/// name is once in the directory, and no family's.
 pub fn families(index: &J) -> Result<Families, String> {
     let J::Object(fs) = index else { return Err("an object of each family file's name (less .ink) and its table".into()) };
     let mut out = Families::default();
@@ -137,9 +109,6 @@ pub fn families(index: &J) -> Result<Families, String> {
     Ok(out)
 }
 
-/// `inner` over `outer`: two objects key by key (`outer`'s keys in its
-/// order, merged where `inner` has them too, then `inner`'s others in its
-/// order); else `inner`.
 pub fn merge(outer: &J, inner: &J) -> J {
     match (outer, inner) {
         (J::Object(o), J::Object(i)) => {
@@ -151,10 +120,6 @@ pub fn merge(outer: &J, inner: &J) -> J {
     }
 }
 
-/// The families of directory `dir` (its `INDEX`) and the index's content
-/// key (`Doc::content_key`); None where it has none. Read once while the
-/// file's size and time are unchanged (the process's: a catalog's members
-/// are asked for many times, and an index is megabytes).
 pub fn in_dir(dir: &Path) -> Result<Option<(Arc<Families>, u128)>, String> {
     type Kept = HashMap<PathBuf, ((u64, std::time::SystemTime), u128, Arc<Families>)>;
     static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
@@ -180,23 +145,15 @@ pub fn in_dir(dir: &Path) -> Result<Option<(Arc<Families>, u128)>, String> {
     Ok(Some((f, key)))
 }
 
-/// A member, as `member_of` finds it.
 #[derive(Debug, Clone)]
 pub struct Member {
-    /// Its family's file, beside it.
     pub family: PathBuf,
-    /// Its name: its path's file name less `.ink`.
     pub name: String,
-    /// The index that names it, and the index's content key.
     pub index: PathBuf,
     pub content: u128,
     pub record: J,
 }
 
-/// The member `DIR/NAME.ink` names: NAME, where `DIR/families.json` lists
-/// it. None for a path no index names (a file, or nothing). An error where
-/// the index cannot be read, or where a file has a member's name too
-/// (`NAME.ink` or its record's `NAME.json`): a name is one part.
 pub fn member_of(path: &Path) -> Result<Option<Member>, String> {
     if path.extension().is_none_or(|x| x != "ink") {
         return Ok(None);
@@ -221,9 +178,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// family_cases.json, which a tool reading families tests itself by too, so
-    /// the two read a table alike: each index's members in order, each its
-    /// family and its record (its keys in order too), or an error.
     #[test]
     fn a_member_is_its_groups_records_then_its_own() {
         let cases: J = serde_json::from_str(include_str!("family_cases.json")).unwrap();

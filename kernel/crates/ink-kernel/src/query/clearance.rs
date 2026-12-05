@@ -1,8 +1,6 @@
-//! Clearance and minimum distance between solids, with witness pairs.
-
 use super::bounds::{focus, max_extent};
 use super::empty::prove_empty;
-use super::proof::{Confirm, Ended, Verdict, at_moment, box_samples, confirm_inside, contract_to, in_span, scope_shares, share, signed};
+use super::proof::{Confirm, Ended, Verdict, at_moment, box_samples, confirm_inside, contract_to, grow_box, in_span, scope_shares, share, signed};
 use super::ray::{Side, crossing};
 use crate::scope::{self, At};
 use crate::search;
@@ -13,9 +11,7 @@ use ink_core::sign::inside;
 use ink_core::tape::{BOTH, Tape};
 use std::sync::Arc;
 
-/// An upper bound on the distance between two points (rounded up). A
-/// difference of 0 is exact: rounded up, the distance between a point and
-/// itself would be 1.5e-323, reported as an overlapping clearance's value.
+/// A difference of 0 is exact: rounded up, a point's distance to itself would be 1.5e-323.
 pub fn distance_up(p: V3, q: V3) -> f64 {
     ink_core::interval::norm(std::array::from_fn(|k| match (p[k] - q[k]).abs() {
         0.0 => 0.0,
@@ -23,10 +19,6 @@ pub fn distance_up(p: V3, q: V3) -> f64 {
     }))
 }
 
-/// Newton steps onto a field's zero set from p, until a step is shorter
-/// than `tol` (a length: the field's own scale does not matter). None: the
-/// steps did not settle (no gradient, or a field that is not a distance
-/// sends them back and forth across a crease).
 pub fn to_surface(tape: &Tape, ctx: &Ctx, mut p: V3, tol: f64) -> Option<V3> {
     for _ in 0..30 {
         let g = eval_grads(tape, ctx, &[p])[0];
@@ -46,14 +38,6 @@ pub fn to_surface(tape: &Tape, ctx: &Ctx, mut p: V3, tol: f64) -> Option<V3> {
     None
 }
 
-/// A pair of points confirmed inside A and B, for a distance search that
-/// found none (`min_distance` walks from B along A's slope, which a field
-/// flat away from its solid, a union with a constant, does not have): a
-/// point proven inside each (the emptiness search's witness, `finest` its
-/// cells, over the boxes `ab` and `bb`), the segment between them cut where
-/// it enters each solid, then moved closer (`closer_pair`). Its distance,
-/// rounded up, is an upper bound on the solids' minimum distance: the
-/// search goes on from it. None: a solid has no point found inside.
 pub fn inside_pair(ta: &Arc<Tape>, tb: &Arc<Tape>, ctx: &Ctx, ab: (V3, V3), bb: (V3, V3), finest: f64) -> Option<(f64, V3, V3)> {
     let scale = max_extent(ab.0, ab.1).max(max_extent(bb.0, bb.1));
     let point_in = |t: &Arc<Tape>, (lo, hi): (V3, V3)| match prove_empty(t, ctx, lo, hi, None, finest, 0.0).verdict {
@@ -61,8 +45,6 @@ pub fn inside_pair(ta: &Arc<Tape>, tb: &Arc<Tape>, ctx: &Ctx, ab: (V3, V3), bb: 
         _ => None,
     };
     let (p, q) = (point_in(ta, ab)?, point_in(tb, bb)?);
-    // Where the segment from x (outside t's solid) to y (inside) first
-    // enters it, confirmed; else y.
     let enter = |t: &Tape, x: V3, y: V3| {
         let at = |s: f64| std::array::from_fn(|k| x[k] + s * (y[k] - x[k]));
         let f = |s: f64| eval_point(t, ctx, at(s));
@@ -73,8 +55,6 @@ pub fn inside_pair(ta: &Arc<Tape>, tb: &Arc<Tape>, ctx: &Ctx, ab: (V3, V3), bb: 
     };
     let p = enter(ta, q, p);
     let q = enter(tb, p, q);
-    // Each in turn slid along its surface toward the other (`slide`),
-    // while that brings them closer.
     let (mut p, mut q) = (p, q);
     let mut dist = distance_up(p, q);
     for _ in 0..64 {
@@ -90,11 +70,6 @@ pub fn inside_pair(ta: &Arc<Tape>, tb: &Arc<Tape>, ctx: &Ctx, ab: (V3, V3), bb: 
     Some(if d2 < dist { (d2, p2, q2) } else { (dist, p, q) })
 }
 
-/// p, confirmed inside t's solid at its surface, moved along the surface
-/// toward x: the part of x - p across t's slope at p, a step back onto the
-/// surface (to_surface) and confirmed inside, halved until it comes closer
-/// to x; p where none does. Only t's slope at its own surface is read, so
-/// a field flat away from its solid moves it.
 fn slide(t: &Tape, ctx: &Ctx, p: V3, x: V3, scale: f64) -> V3 {
     let g = eval_grads(t, ctx, &[p])[0];
     let n2 = g[1] * g[1] + g[2] * g[2] + g[3] * g[3];
@@ -118,11 +93,6 @@ fn slide(t: &Tape, ctx: &Ctx, p: V3, x: V3, scale: f64) -> V3 {
     p
 }
 
-/// A pair of points confirmed inside A and B (p, q) moved closer by
-/// alternating projections (q onto A, then that onto B), a move kept only
-/// while both points stay confirmed inside (`confirm_inside`, `scale` a
-/// length) and the pair comes closer: the pair and its distance rounded
-/// up, an upper bound on the solids' minimum distance.
 pub fn closer_pair(ta: &Tape, tb: &Tape, ctx: &Ctx, mut p: V3, mut q: V3, scale: f64) -> (f64, V3, V3) {
     let tol = 1e-12 * scale;
     let mut dist = distance_up(p, q);
@@ -138,33 +108,8 @@ pub fn closer_pair(ta: &Tape, tb: &Tape, ctx: &Ctx, mut p: V3, mut q: V3, scale:
     (dist, p, q)
 }
 
-/// Samples a box seeks a witness pair from (those nearest both shapes first).
 const WITNESS_STARTS: usize = 8;
 
-/// Every point within d of the box, rounded outward (rounded to nearest,
-/// lo - d may land above the true value and drop points within d: a bound
-/// over it then certifies nothing).
-fn grow(bx: [I; 3], d: f64) -> [I; 3] {
-    bx.map(|x| I::new((x.lo - d).next_down(), (x.hi + d).next_up()))
-}
-
-/// A box's centre (halved first, so it cannot overflow; on an unbounded
-/// side a finite end, else 0) and the distance from it to the box's far
-/// side on each axis, rounded up: the centre may round to one end of a
-/// narrow side.
-fn centre_reach(bx: [I; 3]) -> (V3, V3) {
-    let c: V3 = bx.map(|x| match x.mid() {
-        m if m.is_finite() => m,
-        _ if x.lo.is_finite() => x.lo,
-        _ if x.hi.is_finite() => x.hi,
-        _ => 0.0,
-    });
-    (c, std::array::from_fn(|k| (c[k] - bx[k].lo).max(bx[k].hi - c[k]).next_up()))
-}
-
-/// The share of a field's slope bound along axis k (0 to 1; 1 where the
-/// slope is unbounded): times the box's half-width there, how far along k
-/// it spreads the field's bounds, as a length.
 fn slope_share(g: &ink_core::interval::G, l: f64, k: usize) -> f64 {
     let m = ink_core::interval::mag(g.d[k]);
     if !(m > 0.0) {
@@ -176,91 +121,37 @@ fn slope_share(g: &ink_core::interval::G, l: f64, k: usize) -> f64 {
     }
 }
 
-/// A clearance d as a question of the one search: no point of B (the
-/// covered shape, `b`) in a box within d of A. `a` is A's field near the
-/// region, where witness pairs are sought with `b`; each box keeps A
-/// simplified over it grown by d and B over it.
-///
-/// A box is settled where any test passes, each sound for any fields:
-/// - b >= 0 over it (no point of B), by its bounds;
-/// - a > 0 over it grown by d, by its bounds;
-/// - a >= d L over it, L bounding |grad a| over it grown by d, or the
-///   mean-value form a(centre) >= L (r + d), r its half-diagonal;
-/// - max(b, a - L d) >= 0 by its first-order bound, whose pairs see B's
-///   surface and A's facing each other across the gap, so the boxes need
-///   only be about sqrt(margin x radius), where the tests of a alone need
-///   boxes as small as the margin;
-/// - over the scope's axes (ranged params, time over a step of a motion),
-///   a's or b's bound first order in them;
-/// - where the box is flat (`Flat`: the shapes there are sets in fewer
-///   axes times spans along the rest, an extrusion's), the gap between
-///   their spans at least d, else the tests above of the sets, asked for
-///   the clearance the gap leaves.
-///
-/// Open, it proves every point of B in it at least a / L from A (its
-/// bound, below d; flat, that and the gap in quadrature), and its smear on each axis is a's share of its slope
-/// bound along it times the half-width: the spread a's bounds take along
-/// it, as a length (B's slope would cost a bound per box for no fewer
-/// boxes). A ranged param's, and time's, is its blur of a's bound over L,
-/// or of b's over b's slope bound where more: a step's moments are halved
-/// where the motion blurs a box more than its size does (a face sliding
-/// along itself, little). A witness pair is at the box's moment.
+/// Settled where b >= 0, a > 0 grown by d, a >= d L (L bounding |grad a| grown by d), or
+/// max(b, a - L d) >= 0 to first order; each sound for any fields.
 struct Clear<'a> {
     a: &'a Arc<Tape>,
     b: &'a Arc<Tape>,
     d: f64,
-    /// The region the boxes cover, and its size (the length witness points
-    /// are confirmed at).
     region: [I; 3],
     scale: f64,
 }
 
-/// A point of B, a point of A within d of it, and their moment and ranged
-/// params (the same for both).
 type Near = (V3, V3, At);
 
-/// What a clearance box keeps for its halves: A and B simplified over it
-/// (A over it grown by d), where witness pairs are sought; and where it
-/// is flat, what the tests ask instead.
 type Pair = (Arc<Tape>, Arc<Tape>, Option<Flat>);
 
-/// How finely a flat box's spans are found: their ends to 2^-SPAN_DEPTH of
-/// its side along them (outward), which no halving refines.
 const SPAN_DEPTH: u32 = 40;
 
-/// A clearance box as a question in fewer axes. Where each shape's field
-/// where it is read (B over the box, A over it grown by d), for its sign
-/// alone (`signed`), is a max of terms each reading axis k alone or not
-/// reading it, for each such k (an extrusion's span; a cuboid's sides),
-/// the shape there is the set of the rest of its terms times its span
-/// along those axes. Two such points are then at least sqrt(e^2 + g^2)
-/// apart, e the rests' distance in the other axes and g the gap between
-/// the spans (each found by `contract_to`, outward). So the box is asked
-/// of the rests, for a clearance of sqrt(d^2 - g^2) (settled where g >= d),
-/// and never halved along those axes, which the rests read not; its halves
-/// keep it, their rests the box's simplified, their spans the box's.
-/// Not taken where the spans' terms read the scope (a span over ranged
-/// params narrows as they are halved), nor along an axis whose taking
-/// leaves a shape no rest (a cuboid is taken along all but one).
+/// Two points of such sets are at least sqrt(e^2 + g^2) apart: e the rests' distance, g the spans' gap.
 #[derive(Clone)]
 struct Flat {
     a: Arc<Tape>,
     b: Arc<Tape>,
     still: [bool; 3],
-    /// The gaps between the spans, squared and summed, rounded down
-    /// (infinite: a shape has no point there).
     gap2: f64,
 }
 
 impl Flat {
-    /// Box bx flat, A (`sa`) read over `grown`, B over bx; None where it
-    /// is not.
     fn of(sa: &Arc<Tape>, sb: &Arc<Tape>, ctx: &Ctx, bx: [I; 3], grown: [I; 3]) -> Option<Flat> {
         let (ta, tb) = (signed(sa, ctx, grown), signed(sb, ctx, bx));
         let (ca, cb) = (ta.conjuncts(), tb.conjuncts());
         let alone = |cs: &[(usize, bool, u8)], k: usize| cs.iter().all(|c| c.2 & 1 << k == 0 || c.2 == 1 << k);
         let mut still: [bool; 3] = std::array::from_fn(|k| alone(&ca, k) && alone(&cb, k));
-        // Each shape's terms: (its rest's, its spans').
         let split = |cs: &[(usize, bool, u8)], still: [bool; 3]| -> (Vec<(usize, bool)>, Vec<(usize, bool)>) {
             let (span, rest): (Vec<&(usize, bool, u8)>, Vec<_>) = cs.iter().partition(|c| c.2.count_ones() == 1 && still[c.2.trailing_zeros() as usize]);
             (rest.iter().map(|c| (c.0, c.1)).collect(), span.iter().map(|c| (c.0, c.1)).collect())
@@ -304,12 +195,10 @@ impl search::Question for Clear<'_> {
         let (bx, ctx) = (n.b, &*n.ctx);
         match &n.state {
             (fa, fb, Some(f)) => self.ask(bx, ctx, (fa, fb), (&f.a, &f.b), Some(f)),
-            // The shapes' own tests first; a box they leave open is asked
-            // again of its rests where it is flat.
             (fa, fb, None) => match self.near(bx, ctx, self.d, fa, fb) {
                 None => search::Test::Settled,
                 Some((sa, sb)) => match self.ask(bx, ctx, (&sa, &sb), (&sa, &sb), None) {
-                    open @ search::Test::Open { .. } => match Flat::of(&sa, &sb, ctx, bx, grow(bx, self.d)) {
+                    open @ search::Test::Open { .. } => match Flat::of(&sa, &sb, ctx, bx, grow_box(bx, self.d)) {
                         Some(f) => self.ask(bx, ctx, (&sa, &sb), (&f.a, &f.b), Some(&f)),
                         None => open,
                     },
@@ -319,14 +208,6 @@ impl search::Question for Clear<'_> {
         }
     }
 
-    /// From samples of B in the box (its 4 x 4 x 4), nearest A first,
-    /// Newton steps along grad a toward A's surface, keeping within d;
-    /// else, from the samples nearest both shapes, a point of B at or
-    /// under its surface and one of A beside it, moved closer by
-    /// alternating projections (closer_pair): a gap under d that no sample
-    /// lies within d of. Over ranged params, the same with each param
-    /// pushed to the end of its span that lowers both fields at the sample
-    /// (scope::pushed).
     fn seek(&self, n: &search::Node<Self::State>) -> Option<Near> {
         let (bx, ctx) = (n.b, &*n.ctx);
         let (sa, sb, _) = &n.state;
@@ -338,9 +219,8 @@ impl search::Question for Clear<'_> {
         eval_points(sb, ctx, &pts, &mut vb);
         eval_points(sa, ctx, &pts, &mut va);
         let mut order: Vec<usize> = (0..pts.len()).filter(|&k| pts[k].iter().all(|x| x.is_finite()) && (0..3).all(|j| bx[j].contains(pts[k][j]))).collect();
-        // A sample where a >= L d has no point of A within d (L bounds
-        // |grad a| on the box grown by d): no walk starts there.
-        let reach = ink_core::interval::mul_up(ink_core::interval::lipschitz(&ink_core::eval::eval_interval_grad(sa, ctx, grow(bx, self.d))), self.d);
+        // A sample where a >= L d has no point of A within d.
+        let reach = ink_core::interval::mul_up(ink_core::interval::lipschitz(&ink_core::eval::eval_interval_grad(sa, ctx, grow_box(bx, self.d))), self.d);
         order.sort_by(|&i, &j| va[i].total_cmp(&va[j]));
         let walks = order.iter().filter(|&&k| inside(vb[k]) && !(va[k] >= reach)).take(WITNESS_STARTS);
         if let Some(w) = walks.copied().find_map(|k| self.walk(sa, ctx, pts[k])) {
@@ -361,25 +241,18 @@ impl search::Question for Clear<'_> {
 }
 
 impl Clear<'_> {
-    /// A and B over box bx (A over it grown by d), each simplified there;
-    /// None where either has no point there (a field never negative within
-    /// d of the box has no material there: its zero set has no interior, a
-    /// polygon's hollow turned about an edge on the axis).
     fn near(&self, bx: [I; 3], ctx: &Ctx, d: f64, sa: &Arc<Tape>, sb: &Arc<Tape>) -> Option<(Arc<Tape>, Arc<Tape>)> {
         let mut chb = vec![BOTH; sb.len()];
         if eval_interval(sb, ctx, bx, Some(&mut chb)).none_inside() {
             return None;
         }
         let mut cha = vec![BOTH; sa.len()];
-        if eval_interval(sa, ctx, grow(bx, d), Some(&mut cha)).none_inside() {
+        if eval_interval(sa, ctx, grow_box(bx, d), Some(&mut cha)).none_inside() {
             return None;
         }
         Some((sa.narrowed(&cha), sb.narrowed(&chb)))
     }
 
-    /// Box bx's tests (`Clear`), of `asked`: the shapes simplified over it
-    /// (`near`), or where it is flat its rests, for the clearance its gap
-    /// leaves. `full` is the shapes as simplified, kept for seeking pairs.
     fn ask(&self, bx: [I; 3], ctx: &Ctx, full: (&Arc<Tape>, &Arc<Tape>), asked: (&Arc<Tape>, &Arc<Tape>), flat: Option<&Flat>) -> search::Test<Pair, Near> {
         use ink_core::interval::{add_up, lipschitz, mul_up, norm, sqrt_up};
         use search::Test::{Open, Settled};
@@ -396,15 +269,11 @@ impl Clear<'_> {
             },
             None => (asked.0.clone(), asked.1.clone()),
         };
-        let grown = grow(bx, d);
-        let (c, hw) = centre_reach(bx);
+        let grown = grow_box(bx, d);
+        let (c, hw) = crate::centred::centre_reach(bx);
         let hw: V3 = std::array::from_fn(|k| if still[k] { 0.0 } else { hw[k] });
         let r = norm(hw);
 
-        // The centre values as point intervals (outward-rounded, so sound),
-        // first order in the ranged params: the mean-value forms stay tight
-        // where a formula has dependencies that inflate plain bounds
-        // (helices, rotations).
         let ga = ink_core::eval::eval_interval_grad(&sa, ctx, grown);
         let la = lipschitz(&ga);
         let ac = eval_interval_scope(&sa, ctx, c.map(I::point), None).lo;
@@ -415,9 +284,6 @@ impl Clear<'_> {
         if la.is_finite() && crate::centred::centred_at_least(&[(&sb, 0.0), (&sa, mul_up(la, d))], ctx, bx, 0.0) {
             return Settled;
         }
-        // Over the scope's axes (ranged params; time over a step of a
-        // motion): bounds first order in them, and how much each blurs
-        // them.
         let (mut params, mut t) = (Vec::new(), 0.0);
         let mut ps = scope::splittable(&sa, ctx, scope::PARAM_SPLITS);
         ps.extend(scope::splittable(&sb, ctx, scope::PARAM_SPLITS));
@@ -428,8 +294,6 @@ impl Clear<'_> {
             if ra.none_inside() || rb.none_inside() {
                 return Settled;
             }
-            // Each axis's blur of A's and of B's bounds as a length (over
-            // each one's slope bound), the larger.
             let lb = lipschitz(&ink_core::eval::eval_interval_grad(&sb, ctx, bx));
             let (shares, tb) = scope_shares(ctx, &[(&blur_a, la), (&blur_b, lb)]);
             ps.sort_unstable();
@@ -437,9 +301,7 @@ impl Clear<'_> {
             params = ps.iter().map(|&k| (k, share(&shares, k))).collect();
             t = if ts { tb } else { 0.0 };
         }
-        // Every point of B here is at least a / L from A, where a > 0 there:
-        // a(p) >= alo, or a(centre) - L r, and A's field rises no faster
-        // than L within d of the box.
+        // Every point of B here is at least a / L from A, where a > 0 there.
         let bound = if la.is_finite() && la > 0.0 { (alo / la).next_down().max(((ac / la).next_down() - r.next_up()).next_down()) } else { 0.0 };
         let space: V3 = std::array::from_fn(|k| match slope_share(&ga, la, k) {
             0.0 => 0.0,
@@ -456,11 +318,6 @@ impl Clear<'_> {
         Open { bound, smear: search::Smear { space, params, t, still }, state }
     }
 
-    /// From q in the box, Newton steps toward A's surface along the box's
-    /// tape `sa` (`t`: A over the box grown by d, B over the box),
-    /// overshooting by a sliver of d so a step lands inside: a point of A
-    /// within d of q (so where `sa` is A), confirmed with B's and A's
-    /// whole fields by bounds rounded outward?
     fn walk(&self, sa: &Arc<Tape>, ctx: &Ctx, q: V3) -> Option<Near> {
         let mut p = q;
         for _ in 0..12 {
@@ -478,13 +335,6 @@ impl Clear<'_> {
         None
     }
 
-    /// A pair of points closer than d near x, along the box's tapes: x
-    /// onto B, that onto A, moved closer in turn (closer_pair); then each
-    /// a quarter of the room left (d less their gap) deeper into its shape
-    /// along its slope, so the pair stays within d and inside where the
-    /// scope moves the shapes a little (a touches claim over ranged
-    /// params). Confirmed with the whole fields (`confirmed`), the deeper
-    /// pair first.
     fn pair(&self, (sa, sb): (&Arc<Tape>, &Arc<Tape>), ctx: &Ctx, x: V3) -> Option<Near> {
         let onto = |t: &Tape, p: V3| match Confirm::new(ctx).below(t, p, 0.0) {
             true => Some(p),
@@ -505,9 +355,6 @@ impl Clear<'_> {
         self.confirmed(ctx, deeper(sb, q), deeper(sa, p)).or_else(|| self.confirmed(ctx, q, p))
     }
 
-    /// q in the region and B, p in A and within d of q, by B's and A's
-    /// whole fields (A's holds within d of the region) and bounds rounded
-    /// outward: a witness pair.
     fn confirmed(&self, ctx: &Ctx, q: V3, p: V3) -> Option<Near> {
         let mut confirm = Confirm::new(ctx);
         let ok = q.iter().chain(&p).all(|v| v.is_finite()) && (0..3).all(|k| self.region[k].contains(q[k])) && distance_up(p, q) < self.d;
@@ -515,11 +362,6 @@ impl Clear<'_> {
     }
 }
 
-/// One way round for `clearance`: boxes cover `covered` in lo..hi (all of
-/// it within d of the other shape; infinite ends: all of space, tested
-/// whole), and `grown` is grown by d around each. `swapped`: the covered
-/// shape is the claim's first (a pair found is reported the claim's way
-/// round).
 pub struct Way {
     pub grown: Arc<Tape>,
     pub covered: Arc<Tape>,
@@ -528,91 +370,100 @@ pub struct Way {
     pub swapped: bool,
 }
 
-/// No point of the second shape within d of the first, exactly: the one
-/// search (crate::search) of each way round, its boxes halved down to
-/// `finest`, testing at most `budget` boxes between them.
-///
-/// Either way decides it, and their costs can differ by orders of
-/// magnitude: where one shape's field is far from a distance within d of
-/// the other (a part cut by a half-space reads 0.1 at points 0.3 away),
-/// the boxes covering the other stay undecided at any size. So each round
-/// goes to the way with the least volume undecided (the first on a tie),
-/// and a way that ends undecided leaves the rest to the other. A way's box
-/// stuck at `finest` (the gap there within about it of d, or a field that
-/// reads well under the distance near the other shape: a box of slabs
-/// beside an edge) ends the way's proof, as best first it is the box
-/// nearest a violation. Undecided both ways, both hunt a pair closer than d
-/// in the rest (search::Search::hunt), in turn as before, each to its cap
-/// or the budget (`hunt`); none found, it gives the way that proved more:
-/// the accuracy it holds to (`attained`: every point of the covered
-/// shape at least d less that from the other), its boxes left and the box
-/// that ended it. The answer is a function of the question; it is cached
-/// by it. Returns the verdict, a pair closer than d (the claim's way
-/// round), and how finely it looked (search::Search::res).
 pub fn clearance(ways: &[Way], ctx: &Ctx, d: f64, finest: f64, budget: usize) -> (Verdict, Option<(V3, V3)>, f64) {
-    let tapes: Vec<&Tape> = ways.iter().flat_map(|w| [&*w.grown, &*w.covered]).collect();
-    let region = ways.first().map_or(([0.0; 3], [0.0; 3]), |w| (w.lo, w.hi));
+    let (tapes, region) = ways_meta(ways);
     let inputs = |fp: &mut ink_core::graph::Fingerprint| {
-        for w in ways {
-            w.lo.iter().chain(&w.hi).for_each(|v| _ = fp.f64(*v));
-            fp.word(w.swapped as u64);
-        }
+        ways_fingerprint(ways, fp);
         fp.f64(d).f64(finest).word(budget as u64);
     };
-    let (v, pair, h) = crate::cache::memo_region("clearance", &tapes, ctx, region, inputs, |c| {
+    let (v, pair, h) = crate::cache::memo_region(crate::code(), "clearance", &tapes, ctx, region, inputs, |c| {
         let (v, pair, h, _) = clearance_now(ways, c, d, finest, budget);
         (v, pair, h)
     });
     (at_moment(v, ctx, &tapes), pair, h)
 }
 
-/// `clearance`, uncached, and the boxes it tested.
-pub(super) fn clearance_now(ways: &[Way], ctx: &Ctx, d: f64, finest: f64, budget: usize) -> (Verdict, Option<(V3, V3)>, f64, usize) {
-    let ctx = Arc::new(in_span(ctx));
-    // The grown shape within d of the region (its cells clipped to it,
-    // each grown by d): all of it that matters.
-    let near: Vec<Arc<Tape>> = ways.iter().map(|w| focus(&w.grown, &ctx, w.lo.map(|x| (x - d).next_down()), w.hi.map(|x| (x + d).next_up()))).collect();
-    let qs: Vec<Clear> = ways
+fn ways_meta(ways: &[Way]) -> (Vec<&Tape>, (V3, V3)) {
+    let tapes = ways.iter().flat_map(|w| [&*w.grown, &*w.covered]).collect();
+    let region = ways.first().map_or(([0.0; 3], [0.0; 3]), |w| (w.lo, w.hi));
+    (tapes, region)
+}
+
+fn ways_fingerprint(ways: &[Way], fp: &mut ink_core::graph::Fingerprint) {
+    for w in ways {
+        w.lo.iter().chain(&w.hi).for_each(|v| _ = fp.f64(*v));
+        fp.word(w.swapped as u64);
+    }
+}
+
+fn clear_for<'a>(w: &'a Way, a: &'a Arc<Tape>, d: f64) -> Clear<'a> {
+    Clear { a, b: &w.covered, d, region: std::array::from_fn(|k| I::new(w.lo[k], w.hi[k])), scale: max_extent(w.lo, w.hi).min(f64::MAX) }
+}
+
+fn start_searches(ways: &[Way], ctx: &Arc<Ctx>, d: f64, finest: f64) -> (Vec<Arc<Tape>>, Vec<search::Search<Pair, Near>>) {
+    let near: Vec<Arc<Tape>> = ways.iter().map(|w| focus(&w.grown, ctx, w.lo.map(|x| (x - d).next_down()), w.hi.map(|x| (x + d).next_up()))).collect();
+    let searches = ways
         .iter()
         .zip(&near)
-        .map(|(w, a)| Clear { a, b: &w.covered, d, region: std::array::from_fn(|k| I::new(w.lo[k], w.hi[k])), scale: max_extent(w.lo, w.hi).min(f64::MAX) })
-        .collect();
-    let mut searches: Vec<search::Search<Pair, Near>> = ways
-        .iter()
-        .zip(&qs)
-        .map(|(w, q)| {
-            let b = std::array::from_fn(|k| I::new(w.lo[k], w.hi[k]));
-            search::Search::new(q, vec![search::Node { b, ctx: ctx.clone(), state: (q.a.clone(), w.covered.clone(), None) }], search::Precision::holds(finest))
+        .map(|(w, a)| {
+            let q = clear_for(w, a, d);
+            search::Search::new(&q, vec![search::Node { b: q.region, ctx: ctx.clone(), state: (a.clone(), w.covered.clone(), None) }], search::Precision::holds(finest))
         })
         .collect();
+    (near, searches)
+}
+
+fn decide(
+    ways: &[Way],
+    near: &[Arc<Tape>],
+    searches: &mut [search::Search<Pair, Near>],
+    ended: &mut [Option<search::Undecided>],
+    d: f64,
+    budget: usize,
+) -> Option<(usize, Option<Near>)> {
+    loop {
+        let k = (0..ended.len()).filter(|&k| ended[k].is_none()).min_by(|&i, &j| searches[i].volume().total_cmp(&searches[j].volume()))?;
+        let others: usize = searches.iter().enumerate().filter(|x| x.0 != k).map(|x| x.1.tested()).sum();
+        match searches[k].round(&clear_for(&ways[k], &near[k], d), budget.saturating_sub(others)) {
+            None => {}
+            Some(search::Outcome::Unknown(u)) => ended[k] = Some(u),
+            Some(search::Outcome::Proven) => return Some((k, None)),
+            Some(search::Outcome::Found(w)) => return Some((k, Some(w))),
+        }
+    }
+}
+
+fn total_tested(searches: &[search::Search<Pair, Near>]) -> usize {
+    searches.iter().map(search::Search::tested).sum()
+}
+
+pub(super) fn best(ended: &[Option<search::Undecided>]) -> Option<(usize, search::Undecided)> {
+    let (k, u) = ended.iter().enumerate().filter_map(|(k, u)| Some((k, u.as_ref()?))).max_by(|x, y| x.1.bound.total_cmp(&y.1.bound).then(y.0.cmp(&x.0)))?;
+    let stopped = ended.iter().flatten().any(|u| u.ended == Ended::Stopped);
+    Some((k, search::Undecided { ended: if stopped { Ended::Stopped } else { u.ended }, ..u.clone() }))
+}
+
+pub(super) fn clearance_now(ways: &[Way], ctx: &Ctx, d: f64, finest: f64, budget: usize) -> (Verdict, Option<(V3, V3)>, f64, usize) {
+    let ctx = Arc::new(in_span(ctx));
+    let (near, mut searches) = start_searches(ways, &ctx, d, finest);
     let mut ended: Vec<Option<search::Undecided>> = vec![None; ways.len()];
-    let swap = |w: &Way, (q, p): (V3, V3)| if w.swapped { (p, q) } else { (q, p) };
-    let tested = |s: &[search::Search<Pair, Near>]| s.iter().map(|s| s.tested()).sum::<usize>();
     for hunt in [false, true] {
-        // Neither way proves it: unless stopped, both hunt a pair closer
-        // than d (search::Search::hunt), in turn as before.
         if hunt {
             if ended.iter().flatten().any(|u| u.stopped()) {
                 break;
             }
             searches.iter_mut().for_each(|s| s.hunt());
-            ended.iter_mut().for_each(|u| *u = None);
+            ended.fill(None);
         }
-        while let Some(k) = (0..ways.len()).filter(|&k| ended[k].is_none()).min_by(|&i, &j| searches[i].volume().total_cmp(&searches[j].volume())) {
-            let others: usize = searches.iter().enumerate().filter(|x| x.0 != k).map(|x| x.1.tested()).sum();
-            match searches[k].round(&qs[k], budget.saturating_sub(others)) {
-                None => {}
-                Some(search::Outcome::Proven) => return (Verdict::Proven, None, searches[k].res(), tested(&searches)),
-                Some(search::Outcome::Found((q, p, at))) => {
-                    let v = Verdict::Disproven { witness: q, t: at.t, value: distance_up(p, q), params: at.params };
-                    return (v, Some(swap(&ways[k], (q, p))), searches[k].res(), tested(&searches));
-                }
-                Some(search::Outcome::Unknown(u)) => ended[k] = Some(u),
+        match decide(ways, &near, &mut searches, &mut ended, d, budget) {
+            None => {}
+            Some((k, None)) => return (Verdict::Proven, None, searches[k].res(), total_tested(&searches)),
+            Some((k, Some((q, p, at)))) => {
+                let v = Verdict::Disproven { witness: q, t: at.t, value: distance_up(p, q), params: at.params };
+                return (v, Some(if ways[k].swapped { (p, q) } else { (q, p) }), searches[k].res(), total_tested(&searches));
             }
         }
     }
-    // Both ways' hunts: their cells, stopped by the time limit if either
-    // was, by the refinement limit if both were, else by a cap or the budget.
     let hunts: Vec<search::Hunt> = ended.iter().flatten().filter_map(|u| u.hunt).collect();
     let hunt = (!hunts.is_empty()).then(|| {
         use search::HuntEnd::{Budget, Cap, Stuck, Time};
@@ -628,108 +479,65 @@ pub(super) fn clearance_now(ways: &[Way], ctx: &Ctx, d: f64, finest: f64, budget
         };
         search::Hunt { cells: hunts.iter().map(|h| h.cells).sum(), stopped }
     });
-    // The way that proved the larger clearance (a stop ends both).
-    let Some((k, u)) =
-        ended.into_iter().enumerate().filter_map(|(k, u)| Some((k, u?))).max_by(|x, y| x.1.stopped().cmp(&y.1.stopped()).then(x.1.bound.total_cmp(&y.1.bound)).then(y.0.cmp(&x.0)))
-    else {
-        return (Verdict::Unknown { cells: 0, volume: 0.0, ended: Ended::Finest, cell: None, attained: None, hunt: None }, None, finest, tested(&searches));
+    let Some((k, u)) = best(&ended) else {
+        return (Verdict::Unknown { cells: 0, volume: 0.0, ended: Ended::Finest, cell: None, attained: None, hunt: None }, None, finest, total_tested(&searches));
     };
     let attained = (u.bound > 0.0).then(|| (d - u.bound).next_up());
-    (Verdict::Unknown { cells: u.cells, volume: u.volume, ended: u.ended, cell: u.cell, attained, hunt }, None, searches[k].res(), tested(&searches))
+    (Verdict::Unknown { cells: u.cells, volume: u.volume, ended: u.ended, cell: u.cell, attained, hunt }, None, searches[k].res(), total_tested(&searches))
 }
 
-/// The minimum distance between two shapes, bracketed (`min_distance`):
-/// every point of each at least `lower` from the other, proven; a pair
-/// confirmed inside them (on the first, on the second, the claim's way
-/// round) and its distance rounded up, `upper`; why the search ended short
-/// of the accuracy (None: it reached it); and how finely it looked.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MinDistance {
     pub lower: f64,
     pub upper: Option<(f64, V3, V3)>,
     pub ended: Option<Ended>,
     pub res: f64,
-    /// Boxes tested.
     pub tested: usize,
 }
 
-/// The minimum distance between the shapes of `ways` (`clearance`'s, each
-/// way round), to `tol`: one search, clearance's question asked of a d
-/// that shrinks. It starts at `far` (no pair is farther apart); each pair
-/// a box's seek finds closer than d, moved closer by alternating
-/// projections (closer_pair), is the upper bound, and d becomes it less
-/// `tol`; it starts from `seed`'s where given (a pair confirmed inside
-/// both, the claim's way round: (distance, on the first, on the second)). The boxes already tested keep what they proved (a box settled at
-/// a d is settled at any smaller one, and one whose bound reaches the new d
-/// is settled by it: Search::settle_from), so the search goes on where it
-/// was. Proven at d, the distance is within [d, upper]; ended undecided,
-/// `lower` is the bound the way that proved more attained. Boxes halved to
-/// `finest`, at most `budget` tested. Cached by the question.
 pub fn min_distance(ways: &[Way], ctx: &Ctx, far: f64, seed: Option<(f64, V3, V3)>, tol: f64, finest: f64, budget: usize) -> MinDistance {
-    let tapes: Vec<&Tape> = ways.iter().flat_map(|w| [&*w.grown, &*w.covered]).collect();
-    let region = ways.first().map_or(([0.0; 3], [0.0; 3]), |w| (w.lo, w.hi));
+    let (tapes, region) = ways_meta(ways);
     let inputs = |fp: &mut ink_core::graph::Fingerprint| {
-        for w in ways {
-            w.lo.iter().chain(&w.hi).for_each(|v| _ = fp.f64(*v));
-            fp.word(w.swapped as u64);
-        }
+        ways_fingerprint(ways, fp);
         fp.f64(far).f64(tol).f64(finest).word(budget as u64);
         if let Some((g, p, q)) = seed {
             [g].iter().chain(&p).chain(&q).for_each(|v| _ = fp.f64(*v));
         }
     };
-    crate::cache::memo_region("min distance", &tapes, ctx, region, inputs, |c| min_distance_now(ways, c, far, seed, tol, finest, budget))
+    crate::cache::memo_region(crate::code(), "min distance", &tapes, ctx, region, inputs, |c| min_distance_now(ways, c, far, seed, tol, finest, budget))
 }
 
-fn min_distance_now(ways: &[Way], ctx: &Ctx, far: f64, seed: Option<(f64, V3, V3)>, tol: f64, finest: f64, budget: usize) -> MinDistance {
+pub(super) fn min_distance_now(ways: &[Way], ctx: &Ctx, far: f64, seed: Option<(f64, V3, V3)>, tol: f64, finest: f64, budget: usize) -> MinDistance {
     let ctx = Arc::new(in_span(ctx));
     let mut upper = seed;
     let mut d = seed.map_or(far, |u| u.0 - tol);
     if !(d > 0.0) {
         return MinDistance { lower: 0.0, upper, ended: None, res: f64::INFINITY, tested: 0 };
     }
-    let near: Vec<Arc<Tape>> = ways.iter().map(|w| focus(&w.grown, &ctx, w.lo.map(|x| (x - d).next_down()), w.hi.map(|x| (x + d).next_up()))).collect();
-    let region = |w: &Way| std::array::from_fn(|k| I::new(w.lo[k], w.hi[k]));
-    let scale = |w: &Way| max_extent(w.lo, w.hi).min(f64::MAX);
-    let ask = |k: usize, d: f64| Clear { a: &near[k], b: &ways[k].covered, d, region: region(&ways[k]), scale: scale(&ways[k]) };
-    let mut searches: Vec<search::Search<Pair, Near>> = ways
-        .iter()
-        .enumerate()
-        .map(|(k, w)| {
-            search::Search::new(
-                &ask(k, d),
-                vec![search::Node { b: region(w), ctx: ctx.clone(), state: (near[k].clone(), w.covered.clone(), None) }],
-                search::Precision::holds(finest),
-            )
-        })
-        .collect();
+    let (near, mut searches) = start_searches(ways, &ctx, d, finest);
     let mut ended: Vec<Option<search::Undecided>> = vec![None; ways.len()];
-    let tested = |s: &[search::Search<Pair, Near>]| s.iter().map(|s| s.tested()).sum::<usize>();
     let res = |s: &[search::Search<Pair, Near>]| s.iter().map(|s| s.res()).fold(f64::INFINITY, f64::min);
-    while let Some(k) = (0..ways.len()).filter(|&k| ended[k].is_none()).min_by(|&i, &j| searches[i].volume().total_cmp(&searches[j].volume())) {
-        let others: usize = searches.iter().enumerate().filter(|x| x.0 != k).map(|x| x.1.tested()).sum();
-        match searches[k].round(&ask(k, d), budget.saturating_sub(others)) {
-            None => {}
-            Some(search::Outcome::Proven) => return MinDistance { lower: d.max(0.0), upper, ended: None, res: res(&searches), tested: tested(&searches) },
-            Some(search::Outcome::Found((q, p, _))) => {
-                let w = &ways[k];
-                let (gap, p, q) = closer_pair(&w.grown, &w.covered, &ctx, p, q, scale(w));
-                // The claim's way round: on the first, on the second.
-                let pair = if w.swapped { (gap, q, p) } else { (gap, p, q) };
-                if upper.is_none_or(|u| gap < u.0) {
-                    upper = Some(pair);
-                }
-                d = gap - tol;
-                if !(d > 0.0) {
-                    return MinDistance { lower: 0.0, upper, ended: None, res: res(&searches), tested: tested(&searches) };
-                }
-                searches.iter_mut().for_each(|s| s.settle_from(d));
+    while let Some((k, found)) = decide(ways, &near, &mut searches, &mut ended, d, budget) {
+        let Some((q, p, _)) = found else {
+            return MinDistance { lower: d, upper, ended: None, res: res(&searches), tested: total_tested(&searches) };
+        };
+        let w = &ways[k];
+        let (gap, p, q) = closer_pair(&w.grown, &w.covered, &ctx, p, q, max_extent(w.lo, w.hi).min(f64::MAX));
+        let pair = if w.swapped { (gap, q, p) } else { (gap, p, q) };
+        if upper.is_none_or(|u| gap < u.0) {
+            upper = Some(pair);
+        }
+        // d only shrinks: boxes settled at this d may not hold at more.
+        if gap - tol < d {
+            d = gap - tol;
+            if !(d > 0.0) {
+                return MinDistance { lower: 0.0, upper, ended: None, res: res(&searches), tested: total_tested(&searches) };
             }
-            Some(search::Outcome::Unknown(u)) => ended[k] = Some(u),
+            searches.iter_mut().for_each(|s| s.settle_from(d));
+            ended.fill(None);
         }
     }
-    // The way that proved more (a stop ends both).
-    let u = ended.into_iter().flatten().max_by(|x, y| x.stopped().cmp(&y.stopped()).then(x.bound.total_cmp(&y.bound)));
-    let lower = u.as_ref().map_or(0.0, |u| u.bound.clamp(0.0, d.max(0.0)));
-    MinDistance { lower, upper, ended: Some(u.map_or(Ended::Finest, |u| u.ended)), res: res(&searches), tested: tested(&searches) }
+    let u = best(&ended).map(|(_, u)| u);
+    let lower = u.as_ref().map_or(0.0, |u| u.bound.clamp(0.0, d));
+    MinDistance { lower, upper, ended: Some(u.map_or(Ended::Finest, |u| u.ended)), res: res(&searches), tested: total_tested(&searches) }
 }

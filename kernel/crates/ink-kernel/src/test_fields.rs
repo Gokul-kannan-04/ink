@@ -1,8 +1,4 @@
-//! Fields for the kernel's tests that pin results against the CLI. Each is
-//! written with core ops, as in the .ink file quoted with it, so the CLI and
-//! the test evaluate the same graph; a shape is clipped to a window, the
-//! cube from -50 to 50, as `Doc::clip` clips to its own (the CLI's proofs
-//! read the clipped field).
+//! Written with core ops as in the .ink file quoted with each, so the CLI and the test evaluate the same graph.
 
 use ink_core::V3;
 use ink_core::eval::Ctx;
@@ -35,7 +31,6 @@ impl B {
     pub fn bin(&mut self, op: BinOp, a: NodeId, b: NodeId) -> NodeId {
         self.0.bin(op, a, b)
     }
-    /// (- (abs (- a c)) h): a slab of half width h about c.
     pub fn slab(&mut self, a: NodeId, c: f64, h: f64) -> NodeId {
         let c = self.c(c);
         let d = self.bin(BinOp::Sub, a, c);
@@ -43,13 +38,10 @@ impl B {
         let h = self.c(h);
         self.bin(BinOp::Sub, d, h)
     }
-    /// (max (max a b) c)
     pub fn max3(&mut self, a: NodeId, b: NodeId, c: NodeId) -> NodeId {
         let ab = self.bin(BinOp::Max, a, b);
         self.bin(BinOp::Max, ab, c)
     }
-    /// `Doc::clip` to the window: max(f, box), the box's six planes
-    /// reduced as a balanced tree, as `Doc::box_field` does.
     pub fn clip(&mut self, f: NodeId) -> Arc<Tape> {
         let mut p = Vec::new();
         for v in [Var::X, Var::Y, Var::Z] {
@@ -69,14 +61,30 @@ impl B {
         Tape::new(&self.0, f)
     }
 
-    /// A box of half sizes `h` about `c`: (max (max (- (abs (- x cx)) hx) ...) ...).
     pub fn cuboid(&mut self, c: V3, h: V3) -> NodeId {
         let (x, y, z) = (self.v(Var::X), self.v(Var::Y), self.v(Var::Z));
         let (a, b, d) = (self.slab(x, c[0], h[0]), self.slab(y, c[1], h[1]), self.slab(z, c[2], h[2]));
         self.max3(a, b, d)
     }
-    /// std's (thread-iso d p) about the frame `at` (x', y', z'), as std
-    /// writes it: an ISO thread, right-hand about z', in its phase.
+    pub fn ball(&mut self, r: f64) -> NodeId {
+        let [x, y, z] = [Var::X, Var::Y, Var::Z].map(|v| self.v(v));
+        let [xx, yy, zz] = [x, y, z].map(|a| self.un(UnOp::Square, a));
+        let rr = self.bin(BinOp::Add, xx, yy);
+        let r2 = self.bin(BinOp::Add, rr, zz);
+        let len = self.un(UnOp::Sqrt, r2);
+        let rc = self.c(r);
+        self.bin(BinOp::Sub, len, rc)
+    }
+    pub fn cylinder_z(&mut self, r: f64, h: f64, z0: f64) -> NodeId {
+        let [x, y, z] = [Var::X, Var::Y, Var::Z].map(|v| self.v(v));
+        let (xx, yy) = (self.un(UnOp::Square, x), self.un(UnOp::Square, y));
+        let rr = self.bin(BinOp::Add, xx, yy);
+        let rho = self.un(UnOp::Sqrt, rr);
+        let rc = self.c(r);
+        let side = self.bin(BinOp::Sub, rho, rc);
+        let ends = self.slab(z, z0, 0.5 * h);
+        self.bin(BinOp::Max, side, ends)
+    }
     pub fn thread_iso(&mut self, at: [NodeId; 3], d: f64, p: f64) -> NodeId {
         let (xx, yy) = (self.un(UnOp::Square, at[0]), self.un(UnOp::Square, at[1]));
         let rr = self.bin(BinOp::Add, xx, yy);
@@ -115,13 +123,7 @@ impl B {
     }
 }
 
-/// This test binary run again for its test `name` alone, `flag` set (the
-/// test then does its work and nothing else), on 4 threads: whether it
-/// passed, and the CPU seconds its process spent (utime and stime, from
-/// /proc as it exits: USER_HZ is 100 a second on Linux). A cost measured so
-/// is the work done, not the time a machine busy with other work takes.
-/// Passed means it ran that one test and it passed: a `name` that no
-/// longer matches runs none, and is not passed.
+/// CPU seconds from /proc as the process exits (USER_HZ is 100 a second on Linux).
 #[cfg(target_os = "linux")]
 pub fn alone(name: &str, flag: &str) -> (bool, f64) {
     use std::process::{Command, Stdio};
@@ -155,7 +157,6 @@ pub fn alone(name: &str, flag: &str) -> (bool, f64) {
     (ok && read.join().unwrap().contains("test result: ok. 1 passed"), cpu)
 }
 
-/// Elsewhere than Linux: run alone, its CPU not measured.
 #[cfg(not(target_os = "linux"))]
 pub fn alone(name: &str, flag: &str) -> (bool, f64) {
     let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--test-threads", "1"]).env(flag, "1").output().unwrap();

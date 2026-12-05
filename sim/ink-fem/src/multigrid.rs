@@ -1,11 +1,5 @@
-//! Geometric multigrid on the cell grid, used as the CG preconditioner (so the
-//! solution is the same; only the iteration count changes). A coarse cell
-//! merges 2x2x2 fine cells and its matrix is the exact Galerkin product
-//! P^T K P of its children: trilinear coarse functions are exactly representable
-//! on the fine grid, so holes, lattices, material fields and clamps all carry
-//! down with no resampling. Chebyshev-Jacobi smoothing; dense Cholesky on the
-//! coarsest level.
-//! And the preconditioned conjugate gradients it serves.
+//! Geometric multigrid preconditioner for CG: coarse matrices are exact Galerkin products P^T K P, since
+//! trilinear coarse functions are exact on the fine grid. Chebyshev-Jacobi smoothing, dense Cholesky at the bottom.
 
 use crate::cells::{ALL, SimCell};
 use crate::numerics::dot;
@@ -17,19 +11,16 @@ use rayon::prelude::*;
 const CHEB_DEGREE: usize = 3;
 const COARSEST_DOFS: usize = 1000;
 
-/// CSR map from the nodes of one level to the nodes of the next coarser one.
 pub(crate) struct Transfer {
     pub(crate) rows: Vec<u32>,
     pub(crate) cols: Vec<u32>,
     pub(crate) w: Vec<f64>,
-    /// Transpose (coarse row -> fine entries), for restriction.
     t_rows: Vec<u32>,
     t_cols: Vec<u32>,
     t_w: Vec<f64>,
 }
 
 impl Transfer {
-    /// fine += P coarse
     fn prolong_add(&self, nd: usize, coarse: &[f64], fine: &mut [f64]) {
         fine.par_chunks_mut(nd).with_min_len(NODE_GRAIN).enumerate().for_each(|(n, out)| {
             for e in self.rows[n] as usize..self.rows[n + 1] as usize {
@@ -41,7 +32,6 @@ impl Transfer {
         });
     }
 
-    /// coarse = P^T fine
     fn restrict(&self, nd: usize, fine: &[f64], ncoarse: usize) -> Vec<f64> {
         let mut out = vec![0.0; ncoarse * nd];
         out.par_chunks_mut(nd).with_min_len(NODE_GRAIN).enumerate().for_each(|(c, o)| {
@@ -70,9 +60,7 @@ enum Coarsest {
 pub(crate) struct Multigrid {
     fine_inv: Vec<f64>,
     fine_lam: f64,
-    /// Levels 1.. (level 0 is the fine system, owned by the caller).
     pub(crate) levels: Vec<Level>,
-    /// transfers[l]: nodes of level l -> nodes of level l + 1.
     transfers: Vec<Transfer>,
     coarsest: Coarsest,
 }
@@ -81,31 +69,15 @@ fn inverse_diagonal(sys: &System) -> Vec<f64> {
     sys.diagonal().iter().map(|d| if *d > 0.0 { 1.0 / d } else { 0.0 }).collect()
 }
 
-/// Largest eigenvalue of D^-1 K (with a safety margin): the largest of the
-/// tridiagonal matrix `LANCZOS_STEPS` steps of Lanczos's iteration build
-/// for D^-1/2 K D^-1/2, which has the same. As many products by K as the
-/// power iteration this was took, and far nearer: a power iteration nears
-/// the largest by the ratio of the next to it each step, and where a few
-/// cells carry the largest (a hold's constant far over the rest, a
-/// lattice's thin cut cells) or many lie close under it (any fine grid)
-/// 15 steps stop well short. The smoother is then tuned low and amplifies
-/// what it should damp. A plain beam's finest grid read 3.33 for 3.69 or
-/// more; a bar held over a cylinder of radius 1.37 on 0.5 mm cells 3.32 for
-/// 3.74, and took 32 iterations for 12.
+/// Largest eigenvalue of D^-1 K, with a 10% margin, by Lanczos: 15 power-iteration steps undershoot it
+/// and the Chebyshev smoother then amplifies what it should damp.
 fn max_eigen(sys: &System, inv: &[f64]) -> f64 {
     let n = sys.ndofs;
     let half: Vec<f64> = inv.iter().map(|i| i.sqrt()).collect();
-    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
-    let mut v: Vec<f64> = (0..n)
-        .map(|_| {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5
-        })
-        .collect();
+    let mut v = crate::eigen::uniform(0x9E37_79B9_7F4A_7C15, n);
     let norm = dot(&v, &v).sqrt().max(1e-300);
     v.par_iter_mut().with_min_len(GRAIN).for_each(|x| *x /= norm);
     let (mut last, mut scaled, mut w) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
-    // The tridiagonal matrix: its diagonal, and what couples each row to the next.
     let (mut diagonal, mut beside): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
     let mut b = 0.0;
     for _ in 0..LANCZOS_STEPS {
@@ -116,7 +88,6 @@ fn max_eigen(sys: &System, inv: &[f64]) -> f64 {
         w.par_iter_mut().with_min_len(GRAIN).zip(&v).for_each(|(x, y)| *x -= a * y);
         diagonal.push(a);
         b = dot(&w, &w).sqrt();
-        // (the vectors so far span all the start reaches)
         if b <= 1e-12 * a.abs() {
             break;
         }
@@ -128,12 +99,9 @@ fn max_eigen(sys: &System, inv: &[f64]) -> f64 {
     1.1 * largest_of_tridiagonal(&diagonal, &beside)
 }
 
-/// The steps of Lanczos's iteration `max_eigen` takes.
 const LANCZOS_STEPS: usize = 15;
 
-/// The largest eigenvalue of the symmetric tridiagonal matrix of `diagonal`
-/// and `beside` it: by bisection on how many lie under a value (the signs
-/// of the pivots of the matrix less that value).
+/// Sturm-count bisection.
 fn largest_of_tridiagonal(diagonal: &[f64], beside: &[f64]) -> f64 {
     let around = |i: usize| if i > 0 { beside[i - 1].abs() } else { 0.0 } + beside.get(i).map_or(0.0, |b| b.abs());
     let (mut lo, mut hi) = (0..diagonal.len()).fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), i| (l.min(diagonal[i] - around(i)), h.max(diagonal[i] + around(i))));
@@ -155,7 +123,6 @@ fn largest_of_tridiagonal(diagonal: &[f64], beside: &[f64]) -> f64 {
     hi
 }
 
-/// Each of M vectors as `vecs` makes them: as slices, mutable or not.
 fn refs<const M: usize>(v: &[Vec<f64>; M]) -> [&[f64]; M] {
     v.each_ref().map(|v| &v[..])
 }
@@ -163,8 +130,6 @@ fn muts<const M: usize>(v: &mut [Vec<f64>; M]) -> [&mut [f64]; M] {
     v.each_mut().map(|v| &mut v[..])
 }
 
-/// Chebyshev-Jacobi smoothing of K x = b (x updated in place), for each of
-/// M pairs at once (`System::applies`).
 fn chebyshev<const M: usize>(sys: &System, inv: &[f64], lam: f64, degree: usize, x: &mut [Vec<f64>; M], b: [&[f64]; M], zero_start: bool) {
     let (lmax, lmin) = (lam, lam / 30.0);
     let (theta, delta) = ((lmax + lmin) / 2.0, (lmax - lmin) / 2.0);
@@ -195,9 +160,6 @@ fn chebyshev<const M: usize>(sys: &System, inv: &[f64], lam: f64, degree: usize,
     }
 }
 
-/// Cells in colours that share no nodes, for parallel assembly: by the
-/// parity of the cell's position, and a cell's pieces (which may share
-/// nodes) each in a colour of its own.
 pub(crate) fn color_cells(cells: &[SimCell]) -> (Vec<Vec<u32>>, Vec<Vec<(u32, u32)>>) {
     let mut colors: Vec<Vec<u32>> = vec![Vec::new(); 8];
     let mut runs: Vec<Vec<(u32, u32)>> = vec![Vec::new(); 8];
@@ -212,7 +174,7 @@ pub(crate) fn color_cells(cells: &[SimCell]) -> (Vec<Vec<u32>>, Vec<Vec<(u32, u3
             continue;
         }
         rank = if i > 0 && cells[i - 1].idx == c.idx { rank + 1 } else { 0 };
-        let k = ((c.idx[0] & 1) | ((c.idx[1] & 1) << 1) | ((c.idx[2] & 1) << 2)) as usize + 8 * rank;
+        let k = parity(c) + 8 * rank;
         if colors.len() <= k {
             colors.resize(k + 1, Vec::new());
         }
@@ -221,15 +183,10 @@ pub(crate) fn color_cells(cells: &[SimCell]) -> (Vec<Vec<u32>>, Vec<Vec<(u32, u3
     (colors, runs)
 }
 
-/// Coarsen one level: 2x2x2 cells merge, a grid cell's children (`MAX_DEPTH`)
-/// with it; matrices by exact Galerkin products, each fine cell's corners
-/// weighted by the coarse cell's trilinear functions where they lie.
 pub(crate) fn coarsen(fine: &System, node_idx: &[[i64; 3]]) -> (System, Vec<[i64; 3]>, Transfer) {
     use std::collections::HashMap;
     let (nd, ne) = (fine.ndof, fine.ne);
     let sc = fine.scale;
-    // A fine cell's nodes as it reaches them: its corners, or what a
-    // hanging corner hangs on.
     let reach = |c: &SimCell| -> Vec<u32> {
         let mut v: Vec<u32> = c
             .nodes
@@ -244,7 +201,6 @@ pub(crate) fn coarsen(fine: &System, node_idx: &[[i64; 3]]) -> (System, Vec<[i64
         v
     };
     let reached: Vec<Vec<u32>> = fine.cells.par_iter().map(reach).collect();
-    // Coarse cells and their children (fine cells).
     let mut cell_of: HashMap<[i64; 3], usize> = HashMap::new();
     let mut groups: Vec<Vec<u32>> = Vec::new();
     let mut gidx: Vec<[i64; 3]> = Vec::new();
@@ -257,9 +213,6 @@ pub(crate) fn coarsen(fine: &System, node_idx: &[[i64; 3]]) -> (System, Vec<[i64
         });
         groups[slot].push(i as u32);
     }
-    // A coarse cell's pieces: its children joined by the fine nodes they
-    // share (pieces of material apart on the fine grid stay apart, so the
-    // coarse correction can move them apart).
     let mut children: Vec<Vec<u32>> = Vec::new();
     let mut cidx: Vec<[i64; 3]> = Vec::new();
     let mut piece_of = vec![0u32; fine.cells.len()];
@@ -294,8 +247,6 @@ pub(crate) fn coarsen(fine: &System, node_idx: &[[i64; 3]]) -> (System, Vec<[i64
             piece_of[ci as usize] = piece as u32;
         }
     }
-    // Coarse nodes: a coarse piece's 8 corners, shared with another piece
-    // where a fine node of the one is a fine node of the other.
     let corner = |p: [i64; 3], j: usize| [p[0] + (j & 1) as i64, p[1] + ((j >> 1) & 1) as i64, p[2] + ((j >> 2) & 1) as i64];
     let mut parent: Vec<u32> = (0..8 * cidx.len() as u32).collect();
     let mut first_piece = vec![u32::MAX; fine.ndofs / nd];
@@ -352,8 +303,6 @@ pub(crate) fn coarsen(fine: &System, node_idx: &[[i64; 3]]) -> (System, Vec<[i64
             lam: None,
         });
     }
-    // The coarse cell's trilinear functions at a point of the lattice:
-    // per axis, (corner bit, weight) where the weight is not 0.
     let axis = |p: [i64; 3], g: [i64; 3], a: usize| -> Vec<(usize, f64)> {
         let t = (g[a] - 2 * p[a] * sc) as f64 / (2 * sc) as f64;
         [(0, 1.0 - t), (1, t)].into_iter().filter(|w| w.1 != 0.0).collect()
@@ -370,7 +319,6 @@ pub(crate) fn coarsen(fine: &System, node_idx: &[[i64; 3]]) -> (System, Vec<[i64
         }
         out
     };
-    // Galerkin element matrices.
     let k_cut: Vec<Vec<f64>> = children
         .par_iter()
         .zip(&cidx)
@@ -380,7 +328,6 @@ pub(crate) fn coarsen(fine: &System, node_idx: &[[i64; 3]]) -> (System, Vec<[i64
             for &ci in ch {
                 let c = &fine.cells[ci as usize];
                 let (a, scale) = fine.matrix(c);
-                // w[k][j]: coarse corner j's function at fine corner k.
                 let side = sc >> c.level;
                 let mut w = [[0.0; 8]; 8];
                 for (k, wk) in w.iter_mut().enumerate() {
@@ -389,7 +336,6 @@ pub(crate) fn coarsen(fine: &System, node_idx: &[[i64; 3]]) -> (System, Vec<[i64
                         wk[j] = v;
                     }
                 }
-                // b = A P
                 for r in 0..ne {
                     for j in 0..8 {
                         for d in 0..nd {
@@ -398,7 +344,6 @@ pub(crate) fn coarsen(fine: &System, node_idx: &[[i64; 3]]) -> (System, Vec<[i64
                         }
                     }
                 }
-                // kc += P^T b
                 for i in 0..8 {
                     for di in 0..nd {
                         for col in 0..ne {
@@ -413,9 +358,6 @@ pub(crate) fn coarsen(fine: &System, node_idx: &[[i64; 3]]) -> (System, Vec<[i64
         .collect();
     let ncoarse = cnode_idx.len();
     let mut sys = System::new(nd, cells, Vec::new(), k_cut, ncoarse, &[], 1);
-    // Prolongation: each fine node interpolates the corners of a coarse
-    // piece holding it (where several do, the corners it reaches are
-    // shared); a hanging node none (it is no unknown).
     let (mut rows, mut cols, mut w) = (vec![0u32], Vec::new(), Vec::new());
     for (n, &g) in node_idx.iter().enumerate() {
         let piece = first_piece[n];
@@ -428,7 +370,6 @@ pub(crate) fn coarsen(fine: &System, node_idx: &[[i64; 3]]) -> (System, Vec<[i64
         }
         rows.push(cols.len() as u32);
     }
-    // Transpose.
     let mut count = vec![0u32; ncoarse + 1];
     for &c in &cols {
         count[c as usize + 1] += 1;
@@ -449,11 +390,10 @@ pub(crate) fn coarsen(fine: &System, node_idx: &[[i64; 3]]) -> (System, Vec<[i64
         }
     }
     let t = Transfer { rows, cols, w, t_rows, t_cols, t_w };
-    // A diagonal shift coarsens to its lumped restriction.
     if !fine.shift.is_empty() {
         sys.shift = t.restrict(nd, &fine.shift, ncoarse);
     }
-    // Low-rank terms coarsen exactly: P^T (w g g^T) P = w (P^T g) (P^T g)^T.
+    // P^T (w g g^T) P = w (P^T g) (P^T g)^T: exact.
     sys.lowrank = fine.lowrank.iter().map(|(w, g)| (*w, t.restrict(nd, g, ncoarse))).collect();
     sys.across = fine.across.as_ref().map(|e| e.coarsen(&t, ncoarse, nd));
     (sys, cnode_idx, t)
@@ -475,7 +415,6 @@ fn dense_cholesky(sys: &System) -> Option<Coarsest> {
             }
         }
     }
-    // A hanging node's dofs are no unknowns: held at 0.
     for (m, &h) in sys.hang_of.iter().enumerate() {
         if h != u32::MAX {
             for d in 0..sys.ndof {
@@ -536,7 +475,7 @@ impl Multigrid {
             transfers.push(t);
             idx = cidx;
             if shrunk > 0.75 {
-                break; // coarsening has stalled (e.g. thin sheets); stop here
+                break;
             }
         }
         let bottom = levels.last().map(|l| &l.sys).unwrap_or(fine);
@@ -553,14 +492,11 @@ impl Multigrid {
         }
     }
 
-    /// One V-cycle for K x = b at level l (a symmetric preconditioner).
     pub(crate) fn vcycle(&self, l: usize, fine: &System, b: &[f64]) -> Vec<f64> {
         let [x] = self.vcycles(l, fine, [b]);
         x
     }
 
-    /// `vcycle` of each of `b` (the same bits), two at a time: a level's
-    /// cells are read once for both (`System::applies`).
     pub(crate) fn vcycle_each(&self, fine: &System, b: &[Vec<f64>]) -> Vec<Vec<f64>> {
         let mut out = Vec::with_capacity(b.len());
         for b in b.chunks(2) {
@@ -572,7 +508,6 @@ impl Multigrid {
         out
     }
 
-    /// One V-cycle for each of M right-hand sides at once, at level l.
     fn vcycles<const M: usize>(&self, l: usize, fine: &System, b: [&[f64]; M]) -> [Vec<f64>; M] {
         let (sys, inv, lam) = self.level(l, fine);
         let mut x = std::array::from_fn(|_| vec![0.0; sys.ndofs]);
@@ -586,7 +521,6 @@ impl Multigrid {
                             let s: f64 = (0..i).map(|k| l[i * n + k] * y[k]).sum();
                             y[i] = (y[i] - s) / l[i * n + i];
                         }
-                        // L^T y = z by rows of L (contiguous), not its columns.
                         for i in (0..n).rev() {
                             y[i] /= l[i * n + i];
                             let yi = y[i];
@@ -621,8 +555,6 @@ impl Multigrid {
     }
 }
 
-/// Preconditioned CG on (K + diag(shift)) x = b from the given start.
-/// Returns (iterations, relative residual).
 pub(crate) fn pcg(sys: &System, shift: &[f64], precond: &dyn Fn(&[f64]) -> Vec<f64>, b: &[f64], x: &mut [f64], tol: f64, max_iter: usize) -> (usize, f64) {
     let apply = |p: &[f64], out: &mut [f64]| {
         sys.apply(p, out);
@@ -643,8 +575,6 @@ pub(crate) fn pcg(sys: &System, shift: &[f64], precond: &dyn Fn(&[f64]) -> Vec<f
     let mut p = z.clone();
     let mut rz = dot(&r, &z);
     let mut iters = 0;
-    // Stagnation guard: stop (reporting non-convergence) rather than grind
-    // when the residual has not halved in the last 500 iterations.
     let (mut checkpoint, mut checkpoint_res) = (0usize, res);
     while iters < max_iter && res > tol {
         if iters - checkpoint >= 500 {
@@ -654,9 +584,6 @@ pub(crate) fn pcg(sys: &System, shift: &[f64], precond: &dyn Fn(&[f64]) -> Vec<f
             (checkpoint, checkpoint_res) = (iters, res);
         }
         apply(&p, &mut ap);
-        // Breakdown: a direction of no positive curvature (a stiffness not
-        // positive definite) gives no step: stop, reporting the residual
-        // reached; one not finite, a residual not finite.
         let pap = dot(&p, &ap);
         if !pap.is_finite() {
             res = f64::NAN;
@@ -681,10 +608,9 @@ pub(crate) fn pcg(sys: &System, shift: &[f64], precond: &dyn Fn(&[f64]) -> Vec<f
 
 #[cfg(test)]
 mod tests {
-
     #[test]
     fn a_tridiagonal_matrixs_largest_eigenvalue_is_found() {
-        // 2 on the diagonal and -1 beside it, n rows: 2 - 2 cos(n pi / (n + 1)).
+        // 2 on the diagonal, -1 beside it, n rows: 2 - 2 cos(n pi / (n + 1)).
         for n in [1usize, 2, 3, 15] {
             let (got, want) = (super::largest_of_tridiagonal(&vec![2.0; n], &vec![-1.0; n - 1]), 2.0 - 2.0 * (n as f64 * std::f64::consts::PI / (n as f64 + 1.0)).cos());
             assert!((got - want).abs() < 1e-12, "{n} rows: {got} for {want}");

@@ -6,9 +6,10 @@ inertia tensor per z), then the coupled bending deflection under the 50 N +y
 tip load with the root clamped at z = 2. Shear and torsion are ignored."""
 import math
 SPAN, CR, TR, CT, TT, TW, E, F = 150, 60, 0.18, 30, 0.10, 30, 69000.0, 50.0
+TTE = 0.01   # the trailing edge's thickness / chord, the .ink's t-te (0: the closed section)
 def naca(x, y, c, th):
     u = x / c + 0.25; uc = min(max(u, 0), 1)
-    yt = 5*th*c*(0.2969*math.sqrt(uc) - 0.1260*uc - 0.3516*uc**2 + 0.2843*uc**3 - 0.1036*uc**4)
+    yt = 5*th*c*(0.2969*math.sqrt(uc) - 0.1260*uc - 0.3516*uc**2 + 0.2843*uc**3 - 0.1036*uc**4) + 0.5*TTE*c*uc
     return max(abs(y) - yt, -c*u, c*(u - 1))
 def field(x, y, z):   # normalised morph, as blade-field in the .ink
     s = min(max(z / SPAN, 0), 1); a = math.radians(TW * s); c = CR + (CT - CR) * s

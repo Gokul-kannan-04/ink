@@ -1,12 +1,8 @@
-//! What the integration tests share.
-// A file whose tests all need a package this build lacks uses none of it.
+// Shared across integration test binaries; individual binaries use a subset.
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
 
-/// A directory of a test's own under the system's temporary directory
-/// (`ink-TAG-PID`), empty when made and removed with what is in it when
-/// dropped, a test that panics too: tests leave nothing behind.
 pub struct Scratch(PathBuf);
 
 impl Scratch {
@@ -37,9 +33,6 @@ impl Drop for Scratch {
     }
 }
 
-/// A part handed from a rest to a turning grip to a post by selects on t
-/// (`turns` turns in the grip), beside a wall it never reaches: each entry
-/// of its placement is a select, the grip's nested in the rest's.
 pub fn handed(turns: usize) -> String {
     let grip: String = (1..=turns).map(|k| format!(" (rot-{} (* {} (/ t 1s)))", if k % 2 == 1 { 'x' } else { 'z' }, 10 + k)).collect();
     format!(
@@ -54,8 +47,6 @@ pub fn handed(turns: usize) -> String {
     )
 }
 
-/// The model `src` viewed over its motion (its file's t-span), from a
-/// file in `dir`.
 pub fn over_motion(dir: &Path, src: &str) -> ink::view::ModelView {
     let f = dir.join("m.ink");
     std::fs::write(&f, src).unwrap();
@@ -65,13 +56,7 @@ pub fn over_motion(dir: &Path, src: &str) -> ink::view::ModelView {
     v
 }
 
-/// This test binary run again for its test `name` alone, `flag` set (the
-/// test then does its work and nothing else), on 4 threads: whether it
-/// passed, and the CPU seconds its process spent (utime and stime, from
-/// /proc as it exits: USER_HZ is 100 a second on Linux). A cost measured so
-/// is the work done, not the time a machine busy with other work takes.
-/// Passed means it ran that one test and it passed: a `name` that no
-/// longer matches runs none, and is not passed.
+// Reads Linux /proc/<pid>/stat utime+stime (USER_HZ = 100).
 #[cfg(target_os = "linux")]
 pub fn alone(name: &str, flag: &str) -> (bool, f64) {
     use std::process::{Command, Stdio};
@@ -105,7 +90,6 @@ pub fn alone(name: &str, flag: &str) -> (bool, f64) {
     (ok && read.join().unwrap().contains("test result: ok. 1 passed"), cpu)
 }
 
-/// Elsewhere than Linux: run alone, its CPU not measured.
 #[cfg(not(target_os = "linux"))]
 pub fn alone(name: &str, flag: &str) -> (bool, f64) {
     let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--include-ignored", "--test-threads", "1"]).env(flag, "1").output().unwrap();

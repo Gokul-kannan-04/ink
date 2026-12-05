@@ -1,7 +1,3 @@
-//! `ink`: command-line interface. Every command on a file prints JSON. A library, so
-//! a distribution with more packages builds its own `ink` on it
-//! ([`main`] with its registry): this crate's binary is the kernel's.
-
 use ink::eval::{eval_dual, eval_points_par};
 use ink::lang::command::{Args, Command, Opt, Records, Run, bounds, extend, inexact_fields, json_arg, json_v3, measured, n, parse_points, sources_json, to_compact, to_pretty, v3};
 use ink::lang::{Attrs, Item, Reach, Registry, Value, Xf};
@@ -22,10 +18,6 @@ mod mcp;
 use cli::*;
 pub use mcp::{REFUSED, STOPPED};
 
-/// Meshing for seeing and its GLB, for a package that writes a GLB of its
-/// own on them (a platform's, for its viewer): the plan of what to mesh
-/// (`plan_meshes`), which it may change before the meshes are made
-/// (`make_meshes`), and `ink mesh`'s answer.
 pub mod meshes {
     pub use crate::cli::queries::{
         Budget, MeshHow, Meshed, Plan, Quality, REPORTED, SEEN, drawn, glb_attrs, left_out_json, looks, make_meshes, mesh_answer, motion, paint_tapes, plan_meshes, reported,
@@ -34,12 +26,6 @@ pub mod meshes {
     pub use crate::cli::session::{CliView, Session, union_bounds};
 }
 
-/// Each core command: its name, what it answers (`ink help` and the MCP
-/// tool's description both print it), the options it reads besides
-/// those every command on a file reads (MODEL_OPTIONS, PROCESS_OPTIONS),
-/// and the file it writes (so the MCP tool it is served under).
-/// `ink help` and the tool's description are printed from this table and
-/// OPTION_HELP, so they cannot disagree.
 pub const COMMANDS: &[(&str, &str, &[Opt])] = &[
     (
         "check",
@@ -83,7 +69,23 @@ pub const COMMANDS: &[(&str, &str, &[Opt])] = &[
     (
         "render",
         "Labelled PNG from iso, top, front and right, or one view, with the res each target was meshed at.",
-        &[Opt::reads("target"), Opt::writes_or_own("out"), Opt::reads("view"), Opt::reads("cut"), Opt::reads("size"), Opt::reads("res")],
+        &[
+            Opt::reads("target"),
+            Opt::writes_or_own("out"),
+            Opt::reads("view"),
+            Opt::reads("cut"),
+            Opt::reads("hide"),
+            Opt::reads("clean"),
+            Opt::reads("highlight-overhangs"),
+            Opt::reads("max-overhang"),
+            Opt::reads("size"),
+            Opt::reads("res"),
+        ],
+    ),
+    (
+        "print-check",
+        "FDM advice from each target's print mesh as placed, +z up: bed contact, overhangs past max-overhang, floating islands and rings. Fast, not proof.",
+        &[Opt::reads("target"), Opt::reads("max-overhang"), Opt::reads("layer-height"), Opt::reads("bead-width"), Opt::reads("res")],
     ),
     ("spec", "The language reference: its headings, a section, or all of it.", &[Opt::reads("contents"), Opt::reads("section"), Opt::reads("all")]),
     ("std", "The standard library: sections and signatures, a section or named definitions, or all of it.", &[Opt::reads("contents"), Opt::reads("section"), Opt::reads("all")]),
@@ -91,8 +93,6 @@ pub const COMMANDS: &[(&str, &str, &[Opt])] = &[
     ("help", "This text.", &[]),
 ];
 
-/// Each option: its name, an example of its value as the MCP tool takes it
-/// (JSON), and what it does.
 pub const OPTION_HELP: &[(&str, &str, &str)] = &[
     (
         "param",
@@ -117,10 +117,10 @@ pub const OPTION_HELP: &[(&str, &str, &str)] = &[
         "0.02",
         "How far simplifying may move the outline or mesh from the samples, mm (default: slice res / 2, STL and 3MF res / 30, GLB res / 4; 0 keeps it uniform). interfere: how deep an overlap may pass unseen, mm (default: the model's accuracy, as a claim's).",
     ),
-    ("out", r#""part.stl""#, "The file written: mesh .stl/.3mf/.glb, slice .dxf (cut at the model's accuracy), render .png."),
+    ("out", r#""part.stl""#, "The file written (-o for short), its format its extension's: mesh .stl/.3mf/.glb, slice .dxf (cut at the model's accuracy), render .png."),
     ("max-res", "1", "mesh: caps the cell size ink picks for a target (not a given --res)."),
     ("t-span", r#""0:2""#, "A:B: check claims that read t at every moment in [A, B] (default: the file's t-span)."),
-    ("name", r#""fit""#, "require: only this requirement. check: only this def's value, whole (to see a value, def it)."),
+    ("name", r#""fit""#, "require: only this requirement. check: only this def's value, whole (to see a value, def it). Repeatable: those named, the file loaded once."),
     ("plain", "true", "require: the answer in words, not JSON."),
     ("rays", "[[[0, 0, 50], [0, 0, -1]]]", "Rays [[[ox,oy,oz],[dx,dy,dz]],...], or @file.json, or - (stdin)."),
     ("from", "[0, 0, 50]", "One ray's origin, with dir."),
@@ -129,14 +129,22 @@ pub const OPTION_HELP: &[(&str, &str, &str)] = &[
     ("b", r#""root/base""#, "The second target."),
     ("view", r#""back""#, "One view: iso top front right back left bottom, or [x,y,z] to look from."),
     ("cut", r#""z=25""#, "AXIS[=AT]: cut away the half toward the camera."),
+    (
+        "hide",
+        r#""lid""#,
+        "Leave out an instance and what is under it (repeatable). A whole path (root/top/lid) takes precedence over a path from the target drawn (top/lid). One name matches every instance so named or of that body.",
+    ),
+    ("clean", "true", "No magenta boxes round where a mesh may leave out features. Captions count the regions where space allows. left_out and warnings still list them."),
+    ("highlight-overhangs", "true", "render: faces leaning past --max-overhang, above the first layer, in red: what print-check counts."),
+    ("max-overhang", "45", "The steepest overhang printed unsupported, deg from vertical (default 45). render: highlights overhangs."),
+    ("layer-height", "0.2", "print-check: the layer height, mm (default 0.2)."),
+    ("bead-width", "0.4", "print-check: the bead width, mm (default 0.4)."),
     ("size", "1024", "The image's side, px, 64 to 4096."),
     ("contents", "true", "The headings (default)."),
     ("section", r#""Motion""#, "A section by title or path (spec Tour: a short tour), a form by name (polygon), else those containing these words."),
     ("all", "true", "All of it."),
 ];
 
-/// Examples of an option for one command, where OPTION_HELP's is not one
-/// it takes.
 const EXAMPLES: &[(&str, &str, &str)] = &[
     ("interfere", "target", r#""root""#),
     ("check", "name", r#""reach""#),
@@ -146,17 +154,36 @@ const EXAMPLES: &[(&str, &str, &str)] = &[
     ("slice", "keys", r#""kind,points""#),
     ("slice", "out", r#""part.dxf""#),
     ("render", "out", r#""part.png""#),
+    ("render", "target", r#""root""#),
+    ("render", "hide", r#""base""#),
     ("std", "section", r#""belts and chains""#),
 ];
 
-/// An option's example for a command, and its help (OPTION_HELP).
+const OPTION_W: usize = {
+    let (mut w, mut i) = (0, 0);
+    while i < OPTION_HELP.len() {
+        if OPTION_HELP[i].0.len() > w {
+            w = OPTION_HELP[i].0.len();
+        }
+        i += 1;
+    }
+    w
+};
+
 pub(crate) fn option(cmd: &str, k: &str) -> (&'static str, &'static str) {
     let (ex, help) = OPTION_HELP.iter().find(|o| o.0 == k).map_or(("", ""), |o| (o.1, o.2));
     (EXAMPLES.iter().find(|e| (e.0, e.1) == (cmd, k)).map_or(ex, |e| e.2), help)
 }
 
-/// `ink help COMMAND`: what it does, and what each option it reads does
-/// (those every command on a file reads too).
+const FORMATS: &[(&str, &str)] = &[("mesh", ".stl, .3mf or .glb"), ("slice", ".dxf"), ("render", ".png"), ("share", ".glb")];
+
+fn writes(cmd: &str) -> String {
+    match FORMATS.iter().find(|f| f.0 == cmd) {
+        Some((_, exts)) => format!("'{cmd}' writes {exts}, by --out's extension"),
+        None => format!("'{cmd}' writes the format --out's extension names"),
+    }
+}
+
 fn usage_of(cmd: &str) -> Result<String, InkError> {
     if let Some(c) = registry().commands().find(|c| c.name == cmd) {
         return Ok(format!("ink {cmd}: {}\n", c.help));
@@ -167,19 +194,17 @@ fn usage_of(cmd: &str) -> Result<String, InkError> {
     };
     let no_file = NO_FILE.contains(&cmd);
     let mut s = format!("usage: ink {cmd}{} [options]\n{help}\n", if no_file { "" } else { " <file.ink>" });
-    let shared = MODEL_OPTIONS.iter().filter(|_| !no_file).chain(PROCESS_OPTIONS.iter().filter(|_| !TEXT.contains(&cmd)));
+    let shared = MODEL_OPTIONS.iter().chain(PROCESS_OPTIONS).filter(|_| !no_file);
     let opts: Vec<&str> = own.iter().map(|o| o.name).chain(shared.copied()).collect();
     if !opts.is_empty() {
         s += "\noptions:\n";
     }
     for k in opts {
-        s += &format!("  --{k:<10} {}\n", option(cmd, k).1);
+        s += &format!("  --{k:<W$} {}\n", option(cmd, k).1, W = OPTION_W);
     }
     Ok(s)
 }
 
-/// `ink help`: the commands (the core's, then the packages'), each with its
-/// options, then what each option does.
 fn usage() -> String {
     let mut s = String::from(
         "ink - an implicit geometry kernel for AI agents\n\nusage: ink <command> <file.ink> [options]; ink help <command>: one command and its options; ink --version.\nAnswers are JSON; help, spec and std print text.\n\ncommands:\n",
@@ -197,55 +222,41 @@ fn usage() -> String {
     }
     s += "\noptions (every command on a file takes --param and --t, every JSON answer --compact and --timeout; others only where listed):\n";
     for (k, _, help) in OPTION_HELP {
-        s += &format!("  --{k:<10} {help}\n");
+        s += &format!("  --{k:<W$} {help}\n", W = OPTION_W);
     }
     s += "\nUnits in options and answers: mm, g, N, MPa, N mm, degC, s, deg (ink spec --section Units).\nAn option may give its own: --res 0.01in, --param wall=0.25in.\n\nNew to ink: read docs/GUIDE.md.\n";
     s
 }
 
-/// The core's commands that read no file, and of them those that print
-/// text (mcp serves the others) rather than a JSON answer.
 pub const NO_FILE: &[&str] = &["help", "std", "spec", "mcp"];
-const TEXT: &[&str] = &["help", "std", "spec", "mcp"];
-/// The options every command answering in JSON reads (the answer's layout:
-/// `publish`), and those every command on a file reads besides (the
-/// model's loading).
 const PROCESS_OPTIONS: &[&str] = &["compact", "timeout"];
 pub const MODEL_OPTIONS: &[&str] = &["param", "t", "nominal"];
-/// The options read as many times as given (each --param sets one, each
-/// --keys adds keys); any other reads one value, so giving it twice is
-/// refused rather than answered for the last alone.
 const REPEATED: &[&str] = &["param", "keys"];
+const REPEATED_BY: &[(&str, &str)] = &[("check", "name"), ("require", "name"), ("render", "hide")];
 
-/// A package's command that reads words, not a file (Run::Words).
+fn repeats(cmd: &str, k: &str) -> bool {
+    REPEATED.contains(&k) || REPEATED_BY.contains(&(cmd, k))
+}
+
 pub fn words(reg: &Registry, cmd: &str) -> Option<&'static ink::lang::command::Command> {
     reg.command(cmd).filter(|c| matches!(c.run, Run::Words { .. }))
 }
 
-/// Whether `cmd` reads no file: a core command's (NO_FILE) or a package's
-/// that reads words.
 pub fn no_file(reg: &Registry, cmd: &str) -> bool {
     NO_FILE.contains(&cmd) || words(reg, cmd).is_some()
 }
 
-/// The core's commands and those of the registry's packages, each with the
-/// options it reads (besides those every command on a file reads).
 pub fn commands(reg: &Registry) -> Vec<(&'static str, &'static [Opt])> {
     COMMANDS.iter().map(|c| (c.0, c.2)).chain(reg.commands().map(|c| (c.name, c.options))).collect()
 }
 
-/// Err: an option the command does not read (COMMANDS) or given more
-/// times than it reads (REPEATED), or an argument after the file.
 fn check(reg: &Registry, a: &Args) -> Result<(), InkError> {
     let all = commands(reg);
-    // An unknown command, before its file is read (a package's this build
-    // lacks).
     let Some((_, own)) = all.iter().find(|(c, _)| *c == a.cmd) else {
         if matches!(a.cmd.as_str(), "--help" | "-h") {
             return Ok(());
         }
         let names: Vec<&str> = all.iter().map(|(c, _)| *c).collect();
-        // A command of 0.1 that left: what to run now.
         let left = match a.cmd.as_str() {
             "assert" => Some("`ink assert` is now `ink require`: the same file, with (assert ...) written (require ...)"),
             "optimize" => Some("`ink optimize` left in 0.2 with (solve ...) and (optimize ...): the constraint solver and optimiser return as a package"),
@@ -255,10 +266,8 @@ fn check(reg: &Registry, a: &Args) -> Result<(), InkError> {
         return Err(InkError { hint: Some(hint), ..InkError::msg(format!("unknown command '{}'", a.cmd)) });
     };
     let no_file = no_file(reg, &a.cmd);
-    // A package's command may read words instead of a file.
     let x = match no_file {
         _ if words(reg, &a.cmd).is_some() => None,
-        // ink help COMMAND: that command's help.
         true if a.cmd == "help" => a.extra.first(),
         true => a.file.as_ref(),
         false => a.extra.first(),
@@ -274,7 +283,7 @@ fn check(reg: &Registry, a: &Args) -> Result<(), InkError> {
             ..InkError::msg(format!("unexpected argument '{x}': '{}' takes {}", a.cmd, if no_file { "no positional arguments" } else { "one file" }))
         });
     }
-    let shared = PROCESS_OPTIONS.iter().filter(|_| !TEXT.contains(&a.cmd.as_str())).chain(MODEL_OPTIONS.iter().filter(|_| !no_file));
+    let shared = PROCESS_OPTIONS.iter().filter(|_| !NO_FILE.contains(&a.cmd.as_str())).chain(MODEL_OPTIONS.iter().filter(|_| !no_file));
     let known: Vec<String> = shared.copied().chain(own.iter().map(|o| o.name)).map(|k| format!("--{k}")).collect();
     let mut keys: Vec<&String> = a.opts.keys().collect();
     keys.sort();
@@ -282,6 +291,7 @@ fn check(reg: &Registry, a: &Args) -> Result<(), InkError> {
         if !known.iter().any(|o| o[2..] == **k) {
             let elsewhere: Vec<&str> = all.iter().filter(|(_, o)| o.iter().any(|o| o.name == k)).map(|(c, _)| *c).collect();
             let hint = match elsewhere.is_empty() {
+                true if k == "format" && own.iter().any(|o| o.name == "out") => writes(&a.cmd),
                 false => format!("--{k} is an option of {}, not of '{}'", elsewhere.join(", "), a.cmd),
                 true if known.is_empty() => format!("'{}' takes no options", a.cmd),
                 true => ink::lang::closest(&format!("--{k}"), known.iter().map(String::as_str)).unwrap_or_else(|| format!("'{}' takes {}", a.cmd, known.join(" "))),
@@ -289,10 +299,17 @@ fn check(reg: &Registry, a: &Args) -> Result<(), InkError> {
             return Err(InkError { hint: Some(hint), ..InkError::msg(format!("unknown option --{k} for '{}'", a.cmd)) });
         }
         let given = &a.opts[k];
-        if given.len() > 1 && !REPEATED.contains(&k.as_str()) {
+        if k == "out" && given.iter().any(String::is_empty) {
+            return Err(InkError { hint: Some(format!("-o FILE: {}", writes(&a.cmd))), ..InkError::msg("--out (-o) takes a file, given none") });
+        }
+        if k == "hide" && given.iter().any(String::is_empty) {
+            return Err(InkError::msg("--hide takes a target, given none"));
+        }
+        if given.len() > 1 && !repeats(&a.cmd, k) {
             let values: Vec<String> = given.iter().map(|v| format!("'{v}'")).collect();
+            let theirs: Vec<String> = REPEATED_BY.iter().map(|(c, o)| format!("{c}'s --{o}")).collect();
             return Err(InkError {
-                hint: Some(format!("give it once: a call per value (only --{} repeat)", REPEATED.join(" and --"))),
+                hint: Some(format!("give it once: a call per value (only --{} repeat, and {})", REPEATED.join(" and --"), theirs.join(", "))),
                 ..InkError::msg(format!("--{k} takes one value, given {}: {}", given.len(), values.join(", ")))
             });
         }
@@ -300,24 +317,16 @@ fn check(reg: &Registry, a: &Args) -> Result<(), InkError> {
     Ok(())
 }
 
-/// The registry the command line runs with, its language reference
-/// (`ink spec`) and its name and version: the kernel's (`ink::registry()`,
-/// docs/IR.md), or a distribution's, given to [`main`].
 static DISTRIBUTION: std::sync::OnceLock<(&'static Registry, &'static str, &'static str, Option<Plug>)> = std::sync::OnceLock::new();
 
 pub use cli::require::{Coverage, Plug, Solvers};
 
-/// What makes the distribution's solver tools for `ink require` (`main`'s
-/// `solvers`). None: it has none, as the kernel's `ink`.
 pub(crate) fn solvers() -> Option<Plug> {
     DISTRIBUTION.get().and_then(|d| d.3)
 }
 
-/// The kernel's version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// What `ink --version` prints: the binary's name and version, and the
-/// kernel's where the binary is a distribution built on it.
 pub fn version() -> String {
     let kernel = format!("ink {VERSION}");
     match DISTRIBUTION.get().map(|d| d.2) {
@@ -326,29 +335,24 @@ pub fn version() -> String {
     }
 }
 
+/// The language's reference: here, not in `ink`, whose `code()` keys cached answers and would change with its text.
+pub const SPEC: &str = include_str!("../../../docs/IR.md");
+
 pub fn registry() -> &'static Registry {
     DISTRIBUTION.get().map_or_else(ink::registry, |d| d.0)
 }
 
 pub fn reference() -> &'static str {
-    DISTRIBUTION.get().map_or(ink::SPEC, |d| d.1)
+    DISTRIBUTION.get().map_or(SPEC, |d| d.1)
 }
 
-/// The `ink` command line, with the packages `reg` holds, `spec` its
-/// language reference and `version` its name and version (`ink --version`):
-/// the kernel's binary passes `ink::registry()`, `ink::SPEC` and its own,
-/// a distribution its own. `solvers` makes the tools `ink require` asks
-/// after the kernel's own (a distribution's solvers; the kernel has none).
 pub fn main(reg: &'static Registry, spec: &'static str, version: &'static str, solvers: Option<Plug>) {
     DISTRIBUTION.set((reg, spec, version, solvers)).ok();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // `ink mcp` runs on this thread: its calls compute in processes of their
-    // own, but a package's command it answers itself (Run::Words), on a
-    // thread of its own (mcp::call), and it
-    // blocks signals before any other thread starts (mcp::serve).
     if args.first().is_some_and(|c| c == "mcp") {
         std::process::exit(run(args));
     }
+    // `ink mcp` runs on this thread so it blocks signals before any other thread starts.
     let worker = std::thread::Builder::new().stack_size(256 << 20).spawn(move || run(args)).expect("spawn");
     std::process::exit(worker.join().unwrap_or(2));
 }
@@ -363,45 +367,22 @@ pub fn run(raw: Vec<String>) -> i32 {
     if let Err(e) = check(registry(), &a) {
         return fail(e, &a);
     }
-    match a.cmd.as_str() {
-        "help" | "--help" | "-h" => {
-            return match a.file.as_deref().map(usage_of) {
-                None => {
-                    print!("{}", usage());
-                    0
-                }
-                Some(Ok(text)) => {
-                    print!("{text}");
-                    0
-                }
-                Some(Err(e)) => fail(e, &a),
-            };
-        }
-        "std" => {
-            return match std_lib(&a) {
-                Ok(text) => {
-                    print!("{text}");
-                    0
-                }
-                Err(e) => fail(e, &a),
-            };
-        }
-        "spec" => {
-            return match spec(&a) {
-                Ok(text) => {
-                    print!("{text}");
-                    0
-                }
-                Err(e) => fail(e, &a),
-            };
-        }
+    let text = match a.cmd.as_str() {
+        "help" | "--help" | "-h" => Some(a.file.as_deref().map_or_else(|| Ok(usage()), usage_of)),
+        "std" => Some(std_lib(&a)),
+        "spec" => Some(spec(&a)),
         "mcp" => return mcp::serve(),
-        _ => {}
+        _ => None,
+    };
+    if let Some(res) = text {
+        return match res {
+            Ok(text) => {
+                print!("{text}");
+                0
+            }
+            Err(e) => fail(e, &a),
+        };
     }
-    // The call's time limit (`--timeout`, or INK_DEADLINE in Unix seconds from
-    // `ink mcp`): searches stop in time to answer whole, with what they decided
-    // (ink::stop), as a package's long solve may. Read here, in the call's own process,
-    // not in `answer`: ink mcp answers some commands in its own (`printed`).
     let timeout = match a.timeout() {
         Ok(t) => t,
         Err(e) => return fail(e, &a),
@@ -423,35 +404,38 @@ pub fn run(raw: Vec<String>) -> i32 {
     code
 }
 
-/// The exit status of an answer that succeeded: [`NOT_ALL_YES`] where
-/// `ink require` answered with a requirement that is not yes (no or
-/// unknown), else 0. An error exits 1.
 fn status(a: &Args, v: &J) -> i32 {
     if a.cmd == "require" && v["all_yes"] == json!(false) { NOT_ALL_YES } else { 0 }
 }
 
-/// `ink require`'s exit status when its answer has a requirement that is not
-/// yes: not 1 (an error, no answer), so a script tells them apart.
+/// `ink require` exit code when a requirement is not yes; 1 stays an error, 0 all yes.
 pub const NOT_ALL_YES: i32 = 3;
 
-/// What a command answering in JSON prints (`run`), and its exit status
-/// (`status`; 1 an error); a command reading words stopped once `stop`
-/// says so.
 fn answer(a: &Args, t0: Instant, stop: &(dyn Fn() -> bool + Sync)) -> (String, i32) {
-    let answer = match (a.cmd.as_str(), words(registry(), &a.cmd)) {
-        (_, Some(Command { run: Run::Words { run, .. }, .. })) => run(registry(), a, stop),
+    let answer = match words(registry(), &a.cmd) {
+        Some(Command { run: Run::Words { run, .. }, .. }) => run(registry(), a, stop),
         _ => dispatch(registry(), a),
     };
     match answer {
-        // `ink require --plain`: the answer in words.
         Ok(v) if v["plain"].is_string() => (v["plain"].as_str().unwrap_or_default().to_string(), status(a, &v)),
         Ok(v) => {
             let code = status(a, &v);
             (format!("{}\n", publish(v, a, t0.elapsed().as_secs_f64() * 1e3)), code)
         }
-        // In words where words were asked for: the error where it is written, on stderr.
+        Err(e) if e.open == Some(ink::lang::Open::Stopped) => {
+            let (v, code) = if a.cmd == "require" {
+                (json!({"stopped": true, "reason": e.message, "requirements": [], "all_yes": false}), NOT_ALL_YES)
+            } else if a.cmd == "interfere" {
+                (json!({"stopped": true, "reason": e.message, "pairs": [], "planning_incomplete": true}), 0)
+            } else {
+                (json!({"stopped": true, "reason": e.message}), 0)
+            };
+            if a.cmd == "require" && a.get("plain").is_some() {
+                return (format!("{}\n", e.message), code);
+            }
+            (format!("{}\n", publish(v, a, t0.elapsed().as_secs_f64() * 1e3)), code)
+        }
         Err(e) if a.cmd == "require" && a.get("plain").is_some() => {
-            // Inside std, what went wrong is what its caller gave it: said where the design calls it.
             let caller = e.called_from.iter().find(|(_, file, ..)| file != "std").filter(|_| e.file == "std");
             eprintln!(
                 "{}",
@@ -470,16 +454,11 @@ fn answer(a: &Args, t0: Instant, stop: &(dyn Fn() -> bool + Sync)) -> (String, i
     }
 }
 
-/// Whether ink mcp answers `ink ARGV` in its own process (`printed`): a
-/// package's command reading words, where it says so for these arguments
-/// (Run::Words `here`).
 pub fn answered_here(argv: &[String]) -> bool {
     let a = Args::parse(argv);
     matches!(words(registry(), &a.cmd), Some(Command { run: Run::Words { here, .. }, .. }) if here(&a))
 }
 
-/// What `ink ARGV` (`answered_here`) prints, and whether it succeeded,
-/// answered in this process; it stops once `stop` says so.
 pub fn printed(argv: &[String], stop: &(dyn Fn() -> bool + Sync)) -> (String, bool) {
     let t0 = Instant::now();
     let a = Args::parse(argv);
@@ -492,32 +471,29 @@ pub fn printed(argv: &[String], stop: &(dyn Fn() -> bool + Sync)) -> (String, bo
     }
 }
 
-/// Seconds before the call's time limit at which searches stop: what
-/// follows (the cells being searched finishing, the claims after it not
-/// begun, the answer written) took 0.7 to 0.95 s on a wrist's 4-param
+/// Searches stop this long before the limit: answering took 0.7–0.95 s on a 4-param
 /// clearance (6 threads, Ryzen AI MAX+ 395).
 const ANSWER_S: f64 = 3.0;
 
-/// An answer as printed: `ok` first, then its fields, marked `stopped`
-/// where the call's time limit stopped its searches, with its time; compact
-/// or not.
+fn format_json(v: &J, a: &Args) -> String {
+    match a.get("compact") {
+        Some(_) => to_compact(v),
+        None => to_pretty(v),
+    }
+}
+
 fn publish(mut v: J, a: &Args, ms: f64) -> String {
     if let J::Object(m) = &mut v {
         let mut out = serde_json::Map::new();
         out.insert("ok".into(), json!(true));
         out.append(m);
-        // Stopped by the call's time limit (ink::stop): what it had then, as
-        // ink mcp marks a call it stops.
         if ink::stop::reached() {
             out.insert("stopped".into(), json!(true));
         }
         out.insert("ms".into(), n(ms));
         v = J::Object(out);
     }
-    match a.get("compact") {
-        Some(_) => to_compact(&v),
-        None => to_pretty(&v),
-    }
+    format_json(&v, a)
 }
 
 fn fail(e: InkError, a: &Args) -> i32 {
@@ -525,34 +501,22 @@ fn fail(e: InkError, a: &Args) -> i32 {
     1
 }
 
-/// An error as printed.
 fn failed(e: InkError, a: &Args) -> String {
     let mut v = json!({"ok": false, "error": e.to_json()});
-    // Stopped by the call's time limit (a load it cut short), as `publish`
-    // marks an answer.
     if ink::stop::reached() {
         v["stopped"] = json!(true);
     }
-    match a.get("compact") {
-        Some(_) => format!("{}\n", to_compact(&v)),
-        None => format!("{}\n", to_pretty(&v)),
-    }
+    format!("{}\n", format_json(&v, a))
 }
 
-/// A command on a file, its model loaded with the packages of `reg`.
 fn dispatch(reg: &'static Registry, a: &Args) -> Result<J, InkError> {
     let mut s = session(reg, a)?;
     if a.cmd == "require" {
         return cmd_require(s, a);
     }
-    // A package's command is its own (ink::lang::command).
     if let Some(Command { run: Run::Model(run), .. }) = reg.command(&a.cmd) {
         return run(&mut s, a);
     }
-    // A published mass's density is measured only where a command reads
-    // it: the attributes it weighs or evaluates (attrs_read).
-    // eval measures one only where --keys names it: its default record
-    // shows an unmeasured density by name.
     if matches!(a.cmd.as_str(), "eval" | "mass") {
         let r = Records::new(a);
         let named = |attrs: &Attrs| -> Vec<u32> {
@@ -572,26 +536,11 @@ fn dispatch(reg: &'static Registry, a: &Args) -> Result<J, InkError> {
         s.want(&fields)?;
     }
     let mut out = run_command(&mut s, a)?;
-    // Queries reading inexact inputs (Doc::inexact: an imported mesh, a
-    // baked field, a solved value not certified) are measured: say which.
-    let names: Vec<String> = match a.cmd.as_str() {
-        // As Session::items: a whole root, else the bodies (one each).
-        "eval" | "bounds" | "slice" | "mesh" | "components" | "render" | "ray" | "mass" => {
-            vec![a.get("target").unwrap_or("root").to_string()]
-        }
-        "distance" => ["a", "b"].iter().filter_map(|k| a.get(k)).map(str::to_string).collect(),
+    let items: Vec<Item> = match a.cmd.as_str() {
+        "eval" | "bounds" | "slice" | "mesh" | "components" | "render" | "print-check" | "ray" | "mass" => s.items(a).unwrap_or_default(),
+        "distance" => ["a", "b"].iter().filter_map(|k| a.get(k)).filter_map(|t| s.doc.items(t).ok()).flatten().collect(),
         _ => vec![],
     };
-    let targets: Vec<Result<Vec<Item>, String>> = match a.cmd.as_str() {
-        "distance" => names.iter().map(|t| s.doc.items(t)).collect(),
-        _ if names.is_empty() => vec![],
-        _ => vec![s.items(a).map_err(|e| e.message)],
-    };
-    let items: Vec<Item> = targets.into_iter().flatten().flatten().collect();
-    // The fields the command reads: the items' where they are placed
-    // (Doc::placed_reads), the attributes it evaluates, integrates or
-    // weighs (placed: Doc::place). (A published density shown by name,
-    // unmeasured, is not read.)
     let mut roots = s.doc.placed_reads(&items);
     for it in &items {
         roots.extend(attrs_read(a, &it.attrs).into_iter().map(|f| s.doc.place(f, it)));
@@ -602,8 +551,6 @@ fn dispatch(reg: &'static Registry, a: &Args) -> Result<J, InkError> {
     Ok(out)
 }
 
-/// The fields of an item's attributes the command reads: eval's (when
-/// its records hold them), mass's density (unless a number is given).
 fn attrs_read(a: &Args, attrs: &Attrs) -> Vec<u32> {
     let names: Vec<&str> = match a.cmd.as_str() {
         "eval" if Records::new(a).wants("attrs") => attrs.iter().map(|(k, _)| k.as_str()).collect(),
@@ -635,6 +582,7 @@ fn run_command(s: &mut Session, a: &Args) -> Result<J, InkError> {
         "components" => cmd_components(s, a),
         "interfere" => cmd_interfere(s, a),
         "render" => cmd_render(s, a),
+        "print-check" => cmd_print_check(s, a),
         "ray" => cmd_ray(s, a),
         "mass" => cmd_mass(s, a),
         "distance" => cmd_distance(s, a),
@@ -651,14 +599,14 @@ mod tests {
     use ink::lang::{Form, Package, Reader};
     use ink::sexp::Sexp;
 
-    /// A third party's package: one command, `echo`, and no forms.
     struct Echo;
 
     fn echo(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
         Ok(json!({"word": a.get("word"), "has_b": s.doc.body("b").is_some(), "t": s.ctx.t}))
     }
 
-    static ECHO: [Command; 1] = [Command { name: "echo", options: &[Opt::reads("word")], help: "say --word", tool: r#"says the word. {"word": "hi"}"#, run: Run::Model(echo) }];
+    static ECHO: [Command; 1] =
+        [Command { name: "echo", options: &[Opt::reads("word"), Opt::reads("quiet")], help: "say --word", tool: r#"says the word. {"word": "hi"}"#, run: Run::Model(echo) }];
 
     impl Package for Echo {
         fn name(&self) -> &'static str {
@@ -673,6 +621,12 @@ mod tests {
         fn commands(&self) -> &'static [Command] {
             &ECHO
         }
+        fn check_command(&self, cmd: &str, a: &Args) -> Result<(), InkError> {
+            if cmd == "echo" && a.flag("quiet")? && a.get("word").is_some() {
+                return Err(InkError::msg("--quiet does not combine with --word"));
+            }
+            Ok(())
+        }
         fn check(&self, _: &mut ModelView) -> serde_json::Map<String, J> {
             serde_json::Map::from_iter([("echo_checked".to_string(), json!(true))])
         }
@@ -680,10 +634,6 @@ mod tests {
 
     static REGISTRY: Registry = Registry::new(&[&Echo]);
 
-    /// A package's command reaches the command line through the registry
-    /// its model is loaded with, as the standard packages' do: its options
-    /// are checked as its own, it runs on the loaded model at the moment
-    /// asked, and a registry without the package has no such command.
     #[test]
     fn a_package_command_is_dispatched_through_the_registry() {
         let dir = std::env::temp_dir().join(format!("ink-echo-{}", std::process::id()));
@@ -694,10 +644,12 @@ mod tests {
         let a = argv(&["--word", "hi", "--t", "0.5"]);
         check(&REGISTRY, &a).unwrap();
         assert_eq!(dispatch(&REGISTRY, &a).unwrap(), json!({"word": "hi", "has_b": true, "t": 0.5}));
-        assert!(commands(&REGISTRY).contains(&("echo", &[Opt::reads("word")][..])));
+        assert!(commands(&REGISTRY).contains(&("echo", &[Opt::reads("word"), Opt::reads("quiet")][..])));
         let typo = check(&REGISTRY, &argv(&["--wrod", "hi"])).unwrap_err();
         assert_eq!(typo.message, "unknown option --wrod for 'echo'");
-        // What the package adds to `ink check`'s answer (Package::check).
+        let bad = Args::parse(&["echo", &dir.join("missing.ink").to_string_lossy(), "--quiet", "--word", "hi"].map(String::from));
+        check(&REGISTRY, &bad).unwrap();
+        assert_eq!(dispatch(&REGISTRY, &bad).unwrap_err().message, "--quiet does not combine with --word");
         let checked = dispatch(&REGISTRY, &Args::parse(&["check".to_string(), file.to_string_lossy().to_string()])).unwrap();
         assert_eq!(checked["echo_checked"], json!(true), "{checked}");
         let absent = dispatch(registry(), &a).unwrap_err();

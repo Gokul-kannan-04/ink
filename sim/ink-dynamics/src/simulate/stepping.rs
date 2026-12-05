@@ -7,10 +7,6 @@ use super::{DEVIATION, MAX_STAGES, RESOLVE, TOLERANCE, out_of_time};
 use crate::model::Model;
 
 impl Simulation {
-    /// Why it stops at moment t, positions q and speeds v: `why`, unless it
-    /// is coming to rest (its speeds within 1% of the fastest so far) where
-    /// at rest no acceleration agrees with its couplings' losses: then
-    /// friction holds it.
     pub(super) fn stop(&self, p: &Progress, t: f64, q: &[f64], v: &[f64], why: String) -> String {
         let slow = v.iter().zip(&p.fastest).all(|(x, peak)| x.abs() <= 1e-2 * peak);
         let rest = vec![0.0; q.len()];
@@ -20,30 +16,19 @@ impl Simulation {
         }
     }
 
-    /// f's Jacobian at the last knot: along the stepped deviations the
-    /// springs' own through the inertia, 1e6 M^-1 (0, -K) (no spring reads
-    /// their speeds), along the simulated coordinates and their speeds by
-    /// differences. Err: a state the differences step to, why.
     pub(super) fn jacobian(&self, p: &mut Progress, t: f64) -> Result<Vec<Vec<f64>>, (f64, Vec<f64>, String)> {
         jacobian_at(&self.model, &self.lay, t, &p.y, &p.last, &mut p.traj.evaluations)
     }
 
-    /// Steps on from the last knot until the motion reaches `until`: by
-    /// Dormand and Prince's 5(4) pair until its stiffness test finds the
-    /// motion stiff, then by Radau IIA (Simulation::radau).
     pub(super) fn step(&self, p: &mut Progress, until: f64) {
         let (model, lay, (a, b)) = (&self.model, &self.lay, self.span);
         let (ns, n) = (lay.ns, lay.n());
         let finest = 1e-9 * (b - a);
         let mut t = *p.traj.t.last().expect("a knot");
-        // A moment it reached before the limit is read as it is.
         if t < until && std::mem::take(&mut p.limited) {
             p.traj.stopped = None;
         }
         while t < until && p.traj.stopped.is_none() {
-            // Past the call's time limit (ink_kernel::stop) it stops where
-            // it got to, in time to answer with that, and steps on from
-            // there if asked again with time left.
             if out_of_time(self.span, p.traj.evaluations) {
                 p.traj.stopped = Some((t, format!("the call's time limit passed at t = {t} (--timeout, or ink mcp's limit): a longer limit steps further")));
                 p.limited = true;
@@ -61,10 +46,6 @@ impl Simulation {
                 break;
             }
             let mut h = p.h.min(b - t);
-            // A switch in what drives the motion (a command, a limit, a
-            // load or a written motion jumping in t) is found by bisection
-            // on the switch test alone: a step to just before it, one
-            // across it at the finest, then on at the length before.
             let sim: Vec<[f64; 3]> = (0..ns).map(|i| [p.y[i], p.y[n + i], p.last.acc[i]]).collect();
             let mut across = false;
             if h > finest && model.switches((t, t + h), &sim) {
@@ -97,8 +78,6 @@ impl Simulation {
             let attempt = if p.stiff { self.radau(p, t, h, t1, across) } else { self.dopri(p, t, h, t1, across) };
             let (mut delta, mut ev, mut hnew, cont) = match attempt {
                 Attempt::Failed(at, ys, why) => {
-                    // A stage past where the mechanism goes on: a shorter
-                    // step, down to nothing, finds where.
                     p.traj.rejected += 1;
                     if h < finest || across {
                         let why = self.stop(p, at, &ys[..n], &ys[n..], why);
@@ -119,11 +98,6 @@ impl Simulation {
             };
             let mut y1: Vec<_> = p.y.iter().zip(&delta).map(|(y, dy)| y + dy).collect();
             delta.truncate(n);
-            // Where the written motion jumped across the step, each released
-            // joint keeps its place and speed: its deviation takes all the
-            // jump, what its command moved past its own rate over the step
-            // (whatever the command's origin: a motor's angle after
-            // thousands of turns steps alike).
             if across && !lay.w.is_empty() {
                 for (j, &w) in lay.w.iter().enumerate() {
                     let (d0, d1) = (p.last.drives[w], ev.drives[w]);
@@ -142,6 +116,7 @@ impl Simulation {
                     }
                 };
             }
+            let inside = across.then(|| self.inside(p, (t, t1), &y1, &ev));
             p.cont = cont;
             p.hold = h;
             p.f0 = deriv(&y1, &ev.acc);
@@ -150,7 +125,7 @@ impl Simulation {
             }
             p.traj.t.push(t1);
             p.traj.displacement.push(delta);
-            p.traj.across.push(across);
+            p.traj.across.push(inside);
             p.traj.x.push((0..n).map(|i| [y1[i], y1[n + i], ev.acc[i]]).collect());
             p.traj.tensions.push(ev.tensions.clone());
             p.scale = (ns..n).map(|i| lay.gyration[i] * y1[i].abs()).fold(p.scale, f64::max);
@@ -172,15 +147,8 @@ impl Simulation {
                 continue;
             }
             p.h = hnew;
-            // A rigid motion stiff no longer (a damper's moment past, a
-            // contact let go): its Jacobian found afresh every 15 of Radau's
-            // steps, and where its spectral radius has fallen to a tenth of
-            // what it was where Radau took over (ink's own hysteresis) and the
-            // step times it would keep Dormand-Prince stable by half (under
-            // 1.6), back to it (the step times the spectral radius against
-            // the explicit method's stability: LSODA's and AutoSwitch's
-            // test). A simulation of springs, whose undamped modes an
-            // explicit method amplifies, stays on Radau.
+            // Back to Dormand-Prince once the spectral radius falls to a tenth of Radau's entry and h rho < 1.6
+            // (LSODA's switch). Springs stay on Radau: DOPRI's |R(1.55i)| = 1.004 grows undamped ringing.
             if p.stiff && lay.nr == 0 {
                 p.calm += 1;
                 if p.calm >= 15 {
@@ -198,9 +166,6 @@ impl Simulation {
         }
     }
 
-    /// The masses' sensitivity carried over the step h long just accepted,
-    /// to its knot (the last), and its band over the step kept (none kept
-    /// once lost: infinite there, Trajectory::mass_band).
     fn carry(&self, p: &mut Progress, h: f64) {
         let t = *p.traj.t.last().expect("a knot");
         match p.sens.as_mut().map(|s| s.step(&self.model, &self.lay, t, h, &p.y, &p.last)) {
@@ -210,15 +175,37 @@ impl Simulation {
         }
     }
 
-    /// Each component's error scale at a step of length h: its relative
-    /// TOLERANCE, and its absolute one, a simulated coordinate's TOLERANCE,
-    /// a deviation's a share RESOLVE of the largest deviation the springs
-    /// have made so far at the parts they move (none smaller than
-    /// DEVIATION), over its radius of gyration (a long arm's angle held
-    /// finer than a pulley's); a speed's that times its own frequency, or,
-    /// once the motion is stiff, by what it moves over the step (its
-    /// position's over h, as RADAU5 scales a higher index's), so a fast mode
-    /// the motion barely moves, its speed no small thing, is stepped over.
+    fn inside(&self, p: &Progress, span: (f64, f64), y1: &[f64], ev: &Eval) -> Vec<[[f64; 2]; 3]> {
+        let (ns, n, h) = (self.lay.ns, self.lay.n(), span.1 - span.0);
+        let start: Vec<[f64; 3]> = (0..ns).map(|i| [p.y[i], p.y[n + i], p.last.acc[i]]).collect();
+        let end: Vec<[f64; 3]> = (0..ns).map(|i| [y1[i], y1[n + i], ev.acc[i]]).collect();
+        let reach = self.model.drive_reach(span, &start, &end);
+        let unbounded = [f64::NEG_INFINITY, f64::INFINITY];
+        let bounded = |lo: f64, hi: f64| if lo.is_finite() && hi.is_finite() && lo <= hi { [lo.next_down(), hi.next_up()] } else { unbounded };
+        (self.lay.w.iter().enumerate())
+            .map(|(j, &w)| {
+                let Some(drive) = reach.get(w) else { return [unbounded; 3] };
+                let (c0, c1) = (p.last.drives[w], ev.drives[w]);
+                let k = ns + j;
+                let (d0, d1) = ([p.y[k], p.y[n + k], p.last.acc[k]], [y1[k], y1[n + k], ev.acc[k]]);
+                // Relative to the drive's start: a motor's angle after thousands of turns loses precision.
+                let c = |o: usize| {
+                    let moved = c1[o] - c0[o];
+                    ((drive[o][0] - c0[o]).min(0.0).min(moved), (drive[o][1] - c0[o]).max(0.0).max(moved))
+                };
+                let own = |o: usize| (d0[o], d1[o] + c1[o] - c0[o]);
+                let (speed, acc) = ((d0[1] + c0[1]).abs().max((d1[1] + c1[1]).abs()), (d0[2] + c0[2]).abs().max((d1[2] + c1[2]).abs()));
+                let deviation = |o: usize, r: f64| {
+                    let ((x0, x1), (lo, hi)) = (own(o), c(o));
+                    bounded(x0.min(x1) - r - hi, x0.max(x1) + r - lo)
+                };
+                let x = deviation(0, h * (speed + h * acc));
+                let pull = self.lay.own[k] * self.lay.own[k] * (x[1] - x[0]);
+                [x, deviation(1, h * (acc + pull)), deviation(2, pull)]
+            })
+            .collect()
+    }
+
     pub(super) fn scales(&self, p: &Progress, h: f64) -> Vec<f64> {
         let (n, ns, lay) = (self.lay.n(), self.lay.ns, &self.lay);
         let reach = DEVIATION.max(RESOLVE * p.scale);
@@ -235,19 +222,12 @@ impl Simulation {
             .collect()
     }
 
-    /// The simulated coordinates' generalized inertia changing more than
-    /// twofold over a step from the last knot, as its stages read it: a step
-    /// half as long. What the motion rests on is followed, so a dead point,
-    /// where it grows without bound, is closed in on and found (FOLD), not
-    /// stepped across (the coordinate turning back there smoothly).
     pub(super) fn grown(&self, p: &Progress, stages: &[Eval], h: f64, across: bool) -> Option<Attempt> {
         let grows = stages.iter().any(|e| e.inertia.iter().zip(&p.last.inertia).any(|(v, last)| *v > 2.0 * last || *last > 2.0 * v));
         (grows && !across).then_some(Attempt::Reject(h * 0.5))
     }
 }
 
-/// f's Jacobian at state y, moment t, read there as `base` (Simulation::
-/// jacobian), each state its differences step to counted in `evaluations`.
 pub(super) fn jacobian_at(model: &Model, lay: &Layout, t: f64, y: &[f64], base: &Eval, evaluations: &mut usize) -> Result<Vec<Vec<f64>>, (f64, Vec<f64>, String)> {
     let n = lay.n();
     let nn = 2 * n;
@@ -266,7 +246,6 @@ pub(super) fn jacobian_at(model: &Model, lay: &Layout, t: f64, y: &[f64], base: 
         }
     }
     for c in (0..lay.ns).chain(n..n + lay.ns) {
-        // The accelerations' own rounding is some 1e-14 of them.
         let delta = 1e-7 * y[c].abs().max(1.0);
         let mut y = y.to_vec();
         y[c] += delta;
@@ -279,18 +258,12 @@ pub(super) fn jacobian_at(model: &Model, lay: &Layout, t: f64, y: &[f64], base: 
     Ok(jac)
 }
 
-/// What a step's attempt comes to: its end state, the knot's state read
-/// there, the next step's length and Radau's collocation polynomial (for
-/// the next's starting values); a shorter step; or a state past where the
-/// mechanism goes on (when, where, why).
 pub(super) enum Attempt {
     Accept { delta: Vec<f64>, knot: Eval, hnew: f64, cont: Option<[Vec<f64>; 3]> },
     Reject(f64),
     Failed(f64, Vec<f64>, String),
 }
 
-/// Why a stage at `at` is a dead point: the simulated coordinates'
-/// generalized inertia grown `fold`-fold since the start.
 pub(super) fn folded(at: f64, fold: f64) -> String {
     format!(
         "a dead point at t = {at}: the simulated coordinates' generalized inertia has grown {fold:.3e}-fold since the start (a loop folding there: \

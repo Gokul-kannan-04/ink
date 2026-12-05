@@ -1,5 +1,3 @@
-//! Tape opcodes, their operands, and the cost of evaluating them.
-
 use crate::graph::{BinOp, UnOp, Var};
 
 #[derive(Clone, Copy, Debug)]
@@ -10,33 +8,20 @@ pub enum Op {
     Bin(BinOp),
     /// a = condition, b = value where a < 0, c = value otherwise.
     Select,
-    /// Identity carrying a provenance name (see graph::Node::Tag).
     Tag(u32),
-    /// Component `mask` of sampled field `Tape::grids[i]` at coordinates
-    /// (a, b, c) (see graph::Node::Grid).
     Grid(u32, u8),
-    /// A sampled field read at the frame b (see graph::Node::Read): a. c is
-    /// not an argument: it indexes
-    /// `Tape::forms`, the tape of the read's form over x, y, z, whose
-    /// gradient at the frame's coordinates is the read's partials (the
-    /// reads one axis further), which the point derivatives chain (the
-    /// frame's coordinates stay live until the read for them).
+    /// At the frame b: a. c is no argument: it indexes `Tape::forms`, the read's form
+    /// over x, y, z, whose gradient the point derivatives chain.
     Read,
-    /// a, promised k-Lipschitz (k = b) in the frame c (see graph::Node::Lipschitz).
+    /// a, promised k-Lipschitz (k = b) in the frame c.
     Lipschitz,
-    /// The coordinates (a, b, c) of a Lipschitz promise. Value 0.
+    /// Value 0.
     Frame,
-    /// a, the derivative of b along an axis (see graph::Node::Deriv): its
-    /// range is also within b's gradient bounds along x, y or z (0, 1, 2);
-    /// along t (3), a mark only.
     Deriv(u8),
-    /// a, read as a real number (see graph::Node::Real): never fixed.
     Real,
-    /// A number known only within the constants a..b, c at a point, of
-    /// that identity (see graph::Node::Within): never fixed.
+    /// Known only within the constants a..b, c at a point: never fixed.
     Within(u64),
-    /// Exact ball-clearance corner test (`forms[fa]`, `forms[fb]`): `a` = radius `r`,
-    /// `b` = frame `at` (`Op::Frame`), `c` = `guard` (active where `< 0`, else 0).
+    /// a = radius, b = frame (`Op::Frame`), c = guard (active where < 0, else 0).
     CornerReach(u32, u32),
 }
 
@@ -49,23 +34,16 @@ pub struct Ins {
     pub c: u32,
 }
 
-/// How a tape is evaluated, for what that costs (`Op::work`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pass {
-    /// At points, in lanes (eval::eval_points).
     Point,
-    /// Its value and gradient at points (eval::eval_grads).
     Gradient,
-    /// Its range over a box (eval::eval_interval).
     Box,
 }
 
 impl Op {
-    /// The machine instructions evaluating it retires, by `Pass`: its own,
-    /// beyond its operands', counted on a core of a Zen 5 with AVX-512 (a
-    /// point's share of the lanes it runs in). Arithmetic costs about one
-    /// at a point, a transcendental 15 to 270 times that, a sampled
-    /// field's read about 800; over a box, 60 to 1,000.
+    /// Retired machine instructions beyond its operands', on a Zen 5 core with
+    /// AVX-512 (a point's share of its lanes).
     pub fn work(self, pass: Pass) -> usize {
         let [point, gradient, range] = match self {
             Op::Const(_) | Op::Var(_) => [1, 50, 60],
@@ -92,7 +70,7 @@ impl Op {
 }
 
 impl Ins {
-    /// Argument slots (or ssa indices) and how many there are.
+    #[inline(always)]
     pub fn args(&self) -> ([u32; 3], usize) {
         match self.op {
             Op::Const(_) | Op::Var(_) => ([0; 3], 0),
@@ -100,5 +78,20 @@ impl Ins {
             Op::Bin(_) | Op::Read | Op::Deriv(_) => ([self.a, self.b, 0], 2),
             Op::Select | Op::Grid(..) | Op::Lipschitz | Op::Frame | Op::Within(_) | Op::CornerReach(..) => ([self.a, self.b, self.c], 3),
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn remap_args(mut self, mut f: impl FnMut(u32) -> u32) -> Ins {
+        let (_, k) = self.args();
+        if k > 0 {
+            self.a = f(self.a);
+        }
+        if k > 1 {
+            self.b = f(self.b);
+        }
+        if k > 2 {
+            self.c = f(self.c);
+        }
+        self
     }
 }

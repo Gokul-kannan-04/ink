@@ -1,12 +1,9 @@
-//! Standard-library geometry checked against exact answers.
-
 use ink::eval::{Ctx, eval_point, eval_points};
 use ink::lang::{Doc, Value};
 use ink::tape::Tape;
 use std::f64::consts::PI;
 use std::path::Path;
 
-/// The repository: what the tests load (catalog parts, fixtures) is found from it.
 pub(crate) const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 pub(crate) fn field(src: &str, name: &str) -> (Doc, Tape) {
@@ -16,11 +13,14 @@ pub(crate) fn field(src: &str, name: &str) -> (Doc, Tape) {
     (d, t)
 }
 
-/// Every param a test reads is a polygon's allowance (Doc::allowed), at 0.
+fn view(src: &str) -> ink::view::ModelView {
+    let doc = ink::load_str(src, "test", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
+    let ctx = doc.ctx(&[], 0.0).unwrap();
+    ink::view::ModelView::new(doc, ctx)
+}
+
 static CTX: std::sync::LazyLock<Ctx> = std::sync::LazyLock::new(|| Ctx::new(0.0, vec![0.0; 256]));
 
-/// No point of b within d of a, covering b's box lo..hi with boxes down to
-/// `finest` (query::clearance, one way round): the verdict and a pair.
 fn clearance_of(
     a: &std::sync::Arc<Tape>,
     b: &std::sync::Arc<Tape>,
@@ -35,8 +35,6 @@ fn clearance_of(
     (v, pair)
 }
 
-/// An exact emptiness proof at cells of h (None: a 32nd of the material's
-/// box; query::prove_empty): its verdict and the cells it reached.
 fn empty_at(tape: &std::sync::Arc<Tape>, ctx: &Ctx, lo: [f64; 3], hi: [f64; 3], h: Option<f64>) -> (ink::query::Verdict, f64) {
     let s = ink::query::prove_empty(tape, ctx, lo, hi, h, h.unwrap_or(f64::INFINITY), 0.0);
     (s.verdict, s.res)
@@ -44,9 +42,6 @@ fn empty_at(tape: &std::sync::Arc<Tape>, ctx: &Ctx, lo: [f64; 3], hi: [f64; 3], 
 
 #[test]
 fn static_instance_bounds_cover_the_inverse_transpose_shape() {
-    // R is frozen independently of axis normalization: diag(0.75, 1, 1).
-    // The world half-extent is 5 / 0.75 = 6.66667, whereas the forward
-    // map gives 5 * 0.75 = 3.75.
     let mut d = ink::load_str(
         "(import \"std\") (body cube (shape (box 10 10 10)))
          (assembly root (instance c cube))",
@@ -58,8 +53,6 @@ fn static_instance_bounds_cover_the_inverse_transpose_shape() {
     let ctx = d.ctx(&[], 0.0).unwrap();
     let mut v = ink::view::ModelView::new(d, ctx);
     let it = v.doc.items("root/c").unwrap().remove(0);
-    // A scale is no rigid motion (its moments, widths and surface are not
-    // the body's moved): the instance is analysed in the world.
     assert!(v.rigid(&it, &[]).is_none() && v.local(&it).is_none());
     let (lo, hi, _) = v.item_bounds(&it).unwrap();
     let world = v.doc.placed_field(&it);
@@ -68,22 +61,15 @@ fn static_instance_bounds_cover_the_inverse_transpose_shape() {
         assert!(eval_point(&tape, &v.ctx, p) < 0.0);
         assert!((0..3).all(|k| lo[k] <= p[k] && p[k] <= hi[k]), "{p:?} outside {lo:?}..{hi:?}");
     }
-    // Where the Gram bound cannot establish invertibility, use the
-    // world field. Here R = 0: the cube's world field is negative everywhere.
     let mut singular = ink::lang::Item { label: it.label.clone(), shape: it.shape, attrs: it.attrs.clone(), instance: it.instance.clone(), links: it.links.clone() };
     singular.instance.as_mut().unwrap().1.r = [[v.doc.g.constant(0.0); 3]; 3];
     assert!(v.local(&singular).is_none());
     singular.instance.as_mut().unwrap().1.r[0][0] = v.doc.g.constant(f64::INFINITY);
     assert!(v.local(&singular).is_none());
-    // Identity placements keep the body's exact box.
     let mut identity = it;
     identity.instance.as_mut().unwrap().1.r = std::array::from_fn(|i| std::array::from_fn(|j| v.doc.g.constant(if i == j { 1.0 } else { 0.0 })));
     let local = v.doc.body("cube").unwrap().shape;
     assert_eq!(v.item_bounds(&identity), v.bounds(local));
-    // At a fixed moment t is still a real input. A sin/cos turn's Gram
-    // matrix is exactly I there, but its f64 point matrix need not be: the
-    // instance is analysed in its frame all the same, its box widened by
-    // how far the entries may be from their floats, and holds the cube.
     let d = ink::load_str(
         "(import \"std\") (body cube (shape (box 10 10 10)))
         (assembly root (instance c cube (at (rot-z (* 30 (/ t 1s))))) (instance translated cube (at (move (* 1mm/s t) 0 0))))",
@@ -105,10 +91,6 @@ fn static_instance_bounds_cover_the_inverse_transpose_shape() {
     assert!(v.local(&exact).is_some());
 }
 
-/// Instances turned through constant angles, composed in one `at` and
-/// through a nested assembly, are exactly rigid (det 1, r^T r = I): each
-/// composed coefficient keeps its sine and cosine form, even where its
-/// float folds exactly (sin 30 sin 30 = 0.25).
 #[test]
 fn composed_constant_turns_are_exactly_rigid() {
     let d = ink::load_str(
@@ -137,8 +119,6 @@ fn composed_constant_turns_are_exactly_rigid() {
 
 #[test]
 fn shape_of_except_leaves_out_the_parts_named() {
-    // An assembly but one of its parts (a tool's surroundings but the screw
-    // it turns): the union of the others, no surface left where it was.
     let src = "(body cube (shape (box 2 2 2)))
                (assembly pair (instance a cube) (instance b cube (at (move 3 0 0))))
                (assembly root (instance p pair) (instance c cube (at (move 0 3 0))))
@@ -151,7 +131,6 @@ fn shape_of_except_leaves_out_the_parts_named() {
     assert!((at(&t, [3.0, 0.0, 0.0]) - 2.0).abs() < 1e-9, "b's centre is 2 from a, not inside b");
     let (_, t) = field(src, "none-of-p");
     assert!(at(&t, [0.0, 0.0, 0.0]) > 0.0 && at(&t, [0.0, 3.0, 0.0]) < 0.0, "a path leaves out all under it");
-    // A path leaves out what is at or under it past a '/', not every label it begins: k-1 is not k-10.
     let (_, t) = field(
         "(body cube (shape (box 2 2 2)))
         (assembly root (for k (vec 1 10 11) (instance k-$k cube (at (move (* 3 k) 0 0)))))
@@ -159,22 +138,14 @@ fn shape_of_except_leaves_out_the_parts_named() {
         "rest",
     );
     assert!(at(&t, [3.0, 0.0, 0.0]) > 0.0 && at(&t, [30.0, 0.0, 0.0]) < 0.0 && at(&t, [33.0, 0.0, 0.0]) < 0.0, "k-1 out, k-10 and k-11 kept");
-    // A `for` among the paths repeats them for a list known at load time: a
-    // build order's parts from step k on (everything not yet placed), and a
-    // list that makes none.
     let order = "(body cube (shape (box 2 2 2)))
         (assembly root (for k (range 4) (instance p-$k cube (at (move (* 3 k) 0 0)))))
         (def order (vec \"p-0\" \"p-1\" \"p-2\" \"p-3\"))";
     let (_, t) = field(&format!("{order} (def placed (shape-of root (except (for q (slice order 2) root/$q) (for q (vec) root/$q))))"), "placed");
     assert!(at(&t, [0.0, 0.0, 0.0]) < 0.0 && at(&t, [3.0, 0.0, 0.0]) < 0.0, "p-0 and p-1 placed");
     assert!(at(&t, [6.0, 0.0, 0.0]) > 0.0 && at(&t, [9.0, 0.0, 0.0]) > 0.0, "p-2 and p-3 not yet");
-    // Its list is read where the shape-of is: a function's argument.
     let (_, t) = field(&format!("{order} (fn placed-before (k) (shape-of root (except (for q (slice order k) root/$q)))) (def placed (placed-before 3))"), "placed");
     assert!(at(&t, [6.0, 0.0, 0.0]) < 0.0 && at(&t, [9.0, 0.0, 0.0]) > 0.0, "p-2 placed before step 3, p-3 not");
-    // Imported under a namespace, the loop's variable stays the loop's though
-    // the file defines the same name, and a claim named after a part's path
-    // (`(require $p ...)` over "moving/b", a sub-assembly's part) is the
-    // file's, as any claim it names.
     let dir = crate::common::Scratch::new("except-for");
     std::fs::write(
         dir.join("m.ink"),
@@ -214,7 +185,6 @@ fn shape_of_except_leaves_out_the_parts_named() {
 
 #[test]
 fn attr_of_reads_the_placed_bodys_attribute() {
-    // (attr-of PATH NAME): what the body placed there says of itself, at load time.
     let src = "(import \"std\") (body nut (shape (box 1 1 1)) (attr spec (read-json \"tests/fixtures/cap-screw.json\")) (attr note \"m5\"))
                (body key (shape (box 1 1 1)))
                (assembly root (instance n nut) (instance k key (at (move 3 0 0))))
@@ -223,12 +193,9 @@ fn attr_of_reads_the_placed_bodys_attribute() {
     let Some(Value::Field(f, _)) = d.def("size").cloned() else { panic!("size is not a number") };
     assert_eq!(d.g.as_const(f), Some(2.5));
     assert!(matches!(d.def("note"), Some(Value::Str(s)) if s.as_str() == "m5"));
-    // An attribute keeps its name in a file imported under a namespace, though
-    // the file defines the same name (a catalog part's `(attr spec spec)`).
     let d = ink::load_str("(import \"tests/fixtures/cap-screw.ink\" as m3) (def k (get (get (attr-of m3.part spec) \"drive\") \"kind\"))", "test", Path::new(ROOT))
         .unwrap_or_else(|e| panic!("{e:?}"));
     assert!(matches!(d.def("k"), Some(Value::Str(s)) if s.as_str() == "hex-socket"));
-    // A field attribute is read where the part lies, as (attr NAME) reads it.
     let d = ink::load_str(
         "(import \"std\") (body k (shape (box 1 1 1)) (attr heat (- x 0)))
         (assembly root (instance k k (at (move 30 0 0)))) (def heat (attr-of root/k heat))",
@@ -252,9 +219,6 @@ fn attr_of_reads_the_placed_bodys_attribute() {
 
 #[test]
 fn met_by_names_the_frame_a_part_is_placed_by() {
-    // (met-by PATH) is the name of the frame the instance was placed by, as
-    // a tool's fit to a fastener reads it (the end it engages): a 10x14
-    // spanner placed on a nut by either end.
     for end in ["engage", "engage-large"] {
         let d = ink::load_str(
             &format!(
@@ -270,8 +234,6 @@ fn met_by_names_the_frame_a_part_is_placed_by() {
         .unwrap_or_else(|e| panic!("{end}: {e:?}"));
         assert!(matches!(d.def("end"), Some(Value::Str(s)) if s.as_str() == end), "{end}: {:?}", d.def("end"));
     }
-    // A record's numbers are numbers (24.0 is 24); a size written as text is
-    // no number, and arithmetic on it says so.
     let d = ink::load_str("(def nut24 (read-json \"tests/fixtures/drive-24.json\")) (def same (== (get (get nut24 \"drive\") \"size\") 24))", "met", Path::new(ROOT)).unwrap();
     let Some(Value::Field(f, _)) = d.def("same").cloned() else { panic!("same is not a number") };
     assert_eq!(d.g.as_const(f), Some(1.0));
@@ -283,9 +245,6 @@ fn met_by_names_the_frame_a_part_is_placed_by() {
 
 #[test]
 fn items_place_no_copy_of_a_body() {
-    // 64 copies of a pair of one body a thousand nodes big: resolving them
-    // and every one's bounds builds no copy of its field, only placements'
-    // numbers; a placed field is built where read, once.
     let balls: String = (0..150).map(|i| format!(" (move (sphere 0.4) {i} 0 0)")).collect();
     let copies: String = (0..64).map(|i| format!(" (instance u{i} pair (at (move 0 0 {})))", 10 * i)).collect();
     let src = format!(
@@ -293,9 +252,7 @@ fn items_place_no_copy_of_a_body() {
          (assembly pair (instance p b) (instance q b (at (rot-z 30) (move 0 50 0))))
          (assembly root{copies})"
     );
-    let d = ink::load_str(&src, "test", Path::new(ROOT)).unwrap();
-    let ctx = d.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(d, ctx);
+    let mut v = view(&src);
     let body = v.doc.g.reachable(&[v.doc.body("b").unwrap().shape]).len();
     let before = v.doc.g.nodes.len();
     let items = v.doc.items("root").unwrap();
@@ -336,10 +293,6 @@ fn polyline_distance_is_exact() {
 
 #[test]
 fn polygon_is_a_signed_distance_bound_and_polygon_distance_exact_outside() {
-    // L-shape: [0,10]x[0,4] union [0,4]x[0,10], listed counter-clockwise.
-    // polygon: the sign exact, the value never over the distance (a bound
-    // past corners: an offset mitres them). polygon-distance: the same
-    // sign, and the exact distance outside (an offset rounds them).
     let pts = "(vec (vec 0 0) (vec 10 0) (vec 10 4) (vec 4 4) (vec 4 10) (vec 0 10))";
     let (_d, t) = field(&format!("(def f (polygon {pts}))"), "f");
     let (_e, te) = field(&format!("(def f (polygon-distance {pts}))"), "f");
@@ -363,16 +316,10 @@ fn polygon_is_a_signed_distance_bound_and_polygon_distance_exact_outside() {
             assert!((exact - want).abs() < 1e-9, "outside at ({x}, {y}): {exact} vs {want}");
         }
     }
-    // Winding order does not matter.
     let (_d, t2) = field("(def f (polygon (vec (vec 0 10) (vec 4 10) (vec 4 4) (vec 10 4) (vec 10 0) (vec 0 0))))", "f");
     assert!((eval_point(&t2, &CTX, [2.0, 8.0, 0.0]) + 2.0).abs() < 1e-9);
 }
 
-/// std's slope promises hold for their constants as computed, not only in
-/// real numbers: no sampled gradient is over 1. A cone of 5e7 to 1 (its
-/// rim's wedge 2e-8 from flat) had slope 1.34 near its axis: its normals
-/// came through sqrt(1 - cs^2). Thin cones each way at 1e3 to 1e9, an
-/// ordinary cone and a frustum, the hexagon, a gyroid and a GT pulley.
 #[test]
 fn std_promised_slopes_hold_for_their_floats() {
     let mut fields: Vec<(String, f64)> = Vec::new();
@@ -398,11 +345,6 @@ fn std_promised_slopes_hold_for_their_floats() {
     }
 }
 
-/// A cone sized by a param keeps its promise: its constants are finite. A
-/// scan for infinities in its graph found norm2-up's guard, inf, in the
-/// branch its finite length never takes, and dropped it (11x slower
-/// clearance). Near the side, interval
-/// bounds alone give a slope over 1.
 #[test]
 fn a_param_sized_cone_keeps_its_promise() {
     use ink::interval::{I, lipschitz};
@@ -414,13 +356,8 @@ fn a_param_sized_cone_keeps_its_promise() {
     }
 }
 
-/// norm2-up never rounds below the real length: compared exactly, as whole
-/// multiples of the smallest float squared (u128), for subnormal and tiny
-/// normal lengths, where a widening factor moves nothing (one would give
-/// eta for (eta, eta), and inward results at 1e-320 and 1e-310).
 #[test]
 fn norm2_up_rounds_up_at_every_scale() {
-    // x as a whole multiple of 2^-1074 (x < 1e-305: its square fits).
     let units = |x: f64| -> u128 {
         let (bits, x) = (x.to_bits(), x.abs());
         assert!(x < 1e-305);
@@ -438,19 +375,12 @@ fn norm2_up_rounds_up_at_every_scale() {
         let n = eval_point(&t, &CTX, [0.0; 3]);
         let (ua, ub, un) = (units(a), units(b), units(n));
         assert!(un * un >= ua * ua + ub * ub, "norm2-up {a:e} {b:e} = {n:e}, below the real length");
-        // And tight: within 1e-14 of it, or a few of the smallest floats.
         assert!(n <= a.hypot(b) * (1.0 + 1e-14) + 4.0 * 5e-324, "norm2-up {a:e} {b:e} = {n:e}");
     }
 }
 
-/// HTD's teeth meet exactly at their lands: the sector fold mirrors the
-/// groove, which is one field read at |x| (the polygon of its mirrored
-/// points differed by 2^-52 between its halves: a jump at each land under
-/// a promise of 1).
 #[test]
 fn htd_teeth_meet_exactly_at_their_lands() {
-    // The land on +x, points 2e-20 apart across it: any slope moves the
-    // field by under 1e-19 there, not by the halves' jump of 2.2e-16.
     let (_d, t) = field("(def f (htd-pulley-teeth-at-tip-2d 30 5 23 0))", "f");
     let mut r = Lcg(13);
     let mut radii: Vec<f64> = (0..400).map(|_| r.f(20.0, 23.5)).collect();
@@ -461,10 +391,6 @@ fn htd_teeth_meet_exactly_at_their_lands() {
     }
 }
 
-/// A load-time reach of a section growing with t holds over the motion: a
-/// reach of 1.002 at t = 0 would clip radius 1 + 9 t at t = 1. With no
-/// motion stated such profiles are refused, in a sweep too; a section of
-/// fixed size loads.
 #[test]
 fn profile_reach_holds_over_the_motion_or_is_refused() {
     let load = |src: &str| ink::load_str(&format!("(import \"std\")\n{src}"), "test", Path::new(ROOT)).map(|_| ());
@@ -474,19 +400,12 @@ fn profile_reach_holds_over_the_motion_or_is_refused() {
         assert!(e.contains("profile-reach of a profile that reads t"), "{src}: {e}");
     }
     load("(def s (sweep (circle-2d 10) (vec (vec 0 0 0) (vec 0 0 20)) (vec 1 0 0)))").unwrap();
-    // Over a motion stated before it, its reach holds at every moment.
     let d = ink::load_str("(import \"std\")\n(t-span 0 1s)\n(def r (profile-reach (circle-2d (+ 1 (* 9 (/ t 1s))))))", "test", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
     let Some(ink::lang::Value::Field(r, _)) = d.def("r") else { panic!("no r") };
     let r = d.g.as_const(*r).unwrap();
     assert!((10.0..10.1).contains(&r), "{r}");
 }
 
-/// A load-time box of a field that reads t holds at every moment of the
-/// file's span, stated before it, and at t = 0, where load reads it: a
-/// sphere moving 10 t along x over [0, 1] reaches x = 11. With no span
-/// it is refused, and a view at a moment or over a span it does not cover
-/// is refused, naming it. A ranged param's box holds over its band, which
-/// a run may narrow (--nominal) but not widen.
 #[test]
 fn bounds_holds_over_the_span_and_the_bands_it_reads() {
     let load = |src: &str| ink::load_str(&format!("(import \"std\")\n{src}"), "test", Path::new(ROOT));
@@ -522,10 +441,6 @@ fn bounds_holds_over_the_span_and_the_bands_it_reads() {
     assert!(e.message.contains("'px'") && e.message.contains("test:3 (def b ...)"), "{e:?}");
 }
 
-/// A load-time reach holds at every value a run uses: a tolerance band
-/// that excludes the param's value (r 10, band 1..2) is reached at both,
-/// so the sweep holds (5, 0, 15) at r = 10, and a value beyond what it
-/// holds over is refused, naming the form.
 #[test]
 fn a_load_time_reach_covers_every_value_a_run_uses() {
     let d = ink::load_str("(import \"std\")\n(param r 10 (tol -9 -8))\n(def s (sweep (circle-2d r) (vec (vec 0 0 0) (vec 0 0 20)) (vec 1 0 0)))", "test", Path::new(ROOT))
@@ -537,9 +452,6 @@ fn a_load_time_reach_covers_every_value_a_run_uses() {
     assert!(e.contains("'r'") && e.contains("test:3 (def s ...)"), "{e}");
 }
 
-/// A load-time box of a field that reads t holds over the motion of the
-/// file whose form found it, imported or not: a child's (t-span 0 2) with
-/// no span in its parent, and not the parent's shorter one.
 #[test]
 fn a_load_time_reach_holds_over_its_own_files_motion() {
     let dir = crate::common::Scratch::new("reach-span");
@@ -551,11 +463,6 @@ fn a_load_time_reach_holds_over_its_own_files_motion() {
     }
 }
 
-/// polygon-distance's edges are straight: a rounded corner (polygon's
-/// fourth number) or a bulge would be the sharp corner outside and the
-/// round one inside, a jump its slope promise forbids (a 10 mm square of
-/// 2 mm rounds would hold a clearance of 0.2 to a point 0.14 from it).
-/// Refused; a corner of 0s is a corner.
 #[test]
 fn polygon_distance_refuses_curved_corners() {
     let load = |pts: &str| ink::load_str(&format!("(import \"std\")\n(def f (polygon-distance {pts}))"), "test", Path::new(ROOT)).map(|_| ());
@@ -575,14 +482,12 @@ fn polygon_distance_refuses_curved_corners() {
 fn polygon_sign_holds_on_vertex_rows() {
     use ink::query::Verdict;
     use std::sync::Arc;
-    // A T-slot whose vertices share rows y = 4, 7 and 8 with points inside it.
     let slot = "(polygon (vec (vec -3 11) (vec 3 11) (vec 3 8) (vec 6 8) (vec 6 7) (vec 3 4) (vec -3 4) (vec -6 7) (vec -6 8) (vec -3 8)))";
     let (_d, t) = field(&format!("(def f {slot})"), "f");
     for (p, want) in [([0.0, 7.0, 0.0], -3.0), ([0.0, 8.0, 0.0], -3.0), ([-4.0, 7.0, 0.0], -1.0), ([8.0, 7.0, 0.0], 2.0), ([0.0, 4.0, 0.0], 0.0)] {
         let got = eval_point(&t, &CTX, p);
         assert!((got - want).abs() < 1e-9, "at {p:?}: {got} vs {want}");
     }
-    // A box straddling the y = 7 row lies inside: proven, not unknown.
     let (_d, probe) = field(&format!("(def outside-part (max (box 1 0.5 1) (neg (move {slot} 0 -7 0))))"), "outside-part");
     assert!(matches!(empty_at(&Arc::new(probe), &CTX, [-0.6, -0.3, -0.6], [0.6, 0.3, 0.6], Some(0.02)).0, Verdict::Proven));
 }
@@ -591,15 +496,12 @@ fn polygon_sign_holds_on_vertex_rows() {
 fn polygon_prunes_to_nearby_edges() {
     use ink::eval::eval_interval;
     use ink::interval::I;
-    // A 40-gon: near one edge, interval arithmetic keeps only the nearby
-    // edges (a winding number sums all 40 and could not drop any).
     let (_d, t) = field("(def f (polygon (regular-polygon-points 40 10)))", "f");
     let b = [I::new(9.6, 10.1), I::new(-0.3, 0.3), I::new(-1.0, 1.0)];
     let mut ch = vec![ink::tape::BOTH; t.len()];
     eval_interval(&t, &CTX, b, Some(&mut ch));
     let near = t.simplify(&ch);
     assert!(near.len() * 5 < t.len(), "{} of {} instructions near one edge", near.len(), t.len());
-    // The pruned tape agrees with the full one there.
     let mut r = Lcg(3);
     for _ in 0..200 {
         let p = [r.f(9.6, 10.1), r.f(-0.3, 0.3), 0.0];
@@ -611,10 +513,6 @@ fn polygon_prunes_to_nearby_edges() {
 fn param_expressions_bound_as_points() {
     use ink::query::Verdict;
     use std::sync::Arc;
-    // An angle from a param through atan2 exactly on its branch cut (180
-    // degrees). Params are fixed for a query, so it is a point, as a def
-    // would be; widened by interval rounding it would be the whole circle,
-    // and the arm could not be proven away from +x.
     let src = "(param a 0.431)\n(def ang (* (/ 180 pi) (atan2 (- a 0.431) -1)))\n\
                (def f (max (rotate-z (move (box 1 0.4 1) 3 0 0) ang) (move (box 2 2 2) 3 0 0)))";
     let (d, t) = field(src, "f");
@@ -622,14 +520,6 @@ fn param_expressions_bound_as_points() {
     assert!(matches!(empty_at(&Arc::new(t), &ctx, [1.5, -1.5, -1.5], [4.5, 1.5, 1.5], Some(0.02)).0, Verdict::Proven));
 }
 
-/// Claims atan2's range must not prove: at p = 1, atan2(t, p) = atan t <
-/// t - t^3/3 + t^5/5, below each strict lower bound, so neither claim
-/// holds over the band, though over p in [-1, 1] a range that took the
-/// rule cancelling near the +x axis would prove both. The first
-/// fails for p above 0.99999996, and is disproven; the second only within
-/// about 1e-14 of p = 1, finer than the search's pieces, so unknown. The
-/// true claims beside them stay proven (the bounds are tight to about
-/// 1e-15).
 #[test]
 fn atan2_near_its_axis_proves_no_false_bound() {
     use ink::claims::{ClaimOptions, Status::*, run_asserts};
@@ -638,9 +528,7 @@ fn atan2_near_its_axis_proves_no_false_bound() {
                (require false-milliscale (value (atan2 0.002 p) > 0.00199999733333975))
                (require positive (value (atan2 1e-10 p) > 0))
                (require milliscale (value (atan2 0.002 p) > 0.0019999973))";
-    let doc = ink::load_str(src, "claims", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-    let ctx = doc.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(doc, ctx);
+    let mut v = view(src);
     let spans = v.declared_spans().unwrap();
     v.set_param_spans(&spans).unwrap();
     let got = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap().asserts;
@@ -648,20 +536,10 @@ fn atan2_near_its_axis_proves_no_false_bound() {
     assert_eq!(got, vec![("false-near-axis", Fails), ("false-milliscale", Unknown), ("positive", Holds), ("milliscale", Holds)]);
 }
 
-/// A (ranged lo hi) is ranged wherever a claim is decided, by the library
-/// as by ink require: a view made with no spans (a pointwise one), or one
-/// whose caller narrows it, ranges it too, never answering `holds`,
-/// guaranteed, at its lo alone.
 #[test]
 fn a_ranged_variable_is_ranged_by_every_claim_entry_point() {
     use ink::claims::{ClaimOptions, Status::*, check, run_asserts};
-    let view = |src: &str| {
-        let doc = ink::load_str(src, "api", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-        let ctx = doc.ctx(&[], 0.0).unwrap();
-        ink::view::ModelView::new(doc, ctx)
-    };
     let safe = "(def u (ranged 0 1)) (require safe (value u < 0.5))";
-    // check: on a view with no spans, and on one narrowed to [0, 0.25].
     for narrowed in [false, true] {
         let mut v = view(safe);
         if narrowed {
@@ -671,8 +549,6 @@ fn a_ranged_variable_is_ranged_by_every_claim_entry_point() {
         let c = check(&mut v, claim, None, ClaimOptions::default()).unwrap();
         assert!(c.status == Fails && c.ranged == vec![(0, (0.0, 1.0))], "{c:?}");
     }
-    // run_asserts: its own reading before check (a bound over the range,
-    // here 2u from 2 to 6, which the sphere's 4.19 exceeds at u = 1).
     let mut v = view(safe);
     let a = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap().asserts.remove(0);
     assert!(a.check.status == Fails && a.check.ranged == vec![(0, (0.0, 1.0))], "{:?}", a.check);
@@ -681,14 +557,6 @@ fn a_ranged_variable_is_ranged_by_every_claim_entry_point() {
     assert!(e.as_ref().is_err_and(|e| e.message.contains("its bound reads ranged param(s) u")), "{e:?}");
 }
 
-/// A turn at a moment by an angle on atan2's cut (y exactly 0 left of the
-/// origin: +pi, as the one zero reads it) is bounded as tightly as any
-/// other, not as [-pi, pi], which would analyse the instance as turned
-/// any way: a GT2 path's idler entered from -x (a belt down its left side)
-/// would have a box 132 mm across for its 18, and its pairs with the belt
-/// and its bracket be unknown after their searches' cell limits. Here a
-/// cube turned so, touching a neighbour, which [-pi, pi] would leave
-/// unknown after 462 462 undecided cells (1.1 s).
 #[test]
 fn a_turn_on_atan2s_cut_is_bounded_at_a_moment() {
     use ink::claims::{ClaimOptions, Status::*, run_asserts};
@@ -697,9 +565,7 @@ fn a_turn_on_atan2s_cut_is_bounded_at_a_moment() {
                (assembly root (instance c cube (at (rot-z (* (/ 180 pi) (atan2 (/ 0 y0) -1)))))
                               (instance n cube (at (move 2 0 0))))
                (require apart (disjoint (shape-of root/c) (shape-of root/n)))";
-    let doc = ink::load_str(src, "cut", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-    let ctx = doc.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(doc, ctx);
+    let mut v = view(src);
     let it = v.doc.items("root/c").unwrap().remove(0);
     let (lo, hi, _) = v.item_bounds(&it).unwrap();
     assert!((0..3).all(|k| lo[k] > -1.2 && hi[k] < 1.2), "{lo:?}..{hi:?}");
@@ -735,11 +601,10 @@ fn volume(src: &str, res: f64) -> f64 {
 #[test]
 #[ignore = "slow: owed for a change to sweeps or volume integrals"]
 fn pipe_has_the_right_volume() {
-    // Straight pipe: annulus area times length, ends cut flat.
     let v = volume("(body b (shape (pipe (vec (vec 0 0 0) (vec 0 0 50)) 10 2)))", 0.25);
     let exact = PI * (100.0 - 64.0) * 50.0;
     assert!((v - exact).abs() / exact < 5e-3, "{v} vs {exact}");
-    // Bent pipe along a sampled quarter circle (radius 40): Pappus.
+    // Pappus's theorem: annulus area * quarter-circle arc length (r = 40).
     let v = volume(
         "(def arc (map (lambda (a) (vec (* 40 (cos a)) (* 40 (sin a)) 0)) (linspace 0 (/ pi 2) 21)))
          (body b (shape (pipe arc 10 2)))",
@@ -749,28 +614,15 @@ fn pipe_has_the_right_volume() {
     assert!((v - exact).abs() / exact < 1e-2, "{v} vs {exact}");
 }
 
-/// A square swept round a right angle is the mitred bar, its outer corner
-/// rounded about the joint at the section's reach: outside the joint,
-/// where both segments' nearest point is the joint, each side of the mitre
-/// takes its own segment's piece, so neither fills past the mitre.
 #[test]
 fn sweep_is_mitred_outside_a_joint() {
     let (_d, t) = field("(def s (sweep (rect-2d 2 2) (vec (vec 0 0 0) (vec 10 0 0) (vec 10 10 0)) (vec 0 0 1)))", "s");
-    // Past the mitre on the first segment's side, 0.2 from its face, not
-    // inside; on the mitre's other side, the same point mirrored.
     for p in [[10.5, -1.2, 0.0], [11.2, -0.5, 0.0]] {
         assert!((eval_point(&t, &CTX, p) - 0.2).abs() < 1e-6, "{p:?}: {}", eval_point(&t, &CTX, p));
     }
-    // Inside the outer corner, within the reach (1.416) of the joint.
     assert!((eval_point(&t, &CTX, [10.95, -0.95, 0.0]) + 0.05).abs() < 1e-6);
 }
 
-/// A loop (a path whose ends coincide) is swept with its closing joint
-/// mitred like the others: round a square, the corner where it closes, at
-/// the origin, is the corner at (20, 0) mirrored, for a round section, a
-/// flat one (in a plane, so the frames close) and a pipe, not cut flat
-/// there: the circle's -0.59 at (-1, -1), outside the corner, not +1.0.
-/// The last loop closes only at the param's value, so a select chooses.
 #[test]
 fn a_loop_is_mitred_where_it_closes() {
     let sq = "(param s 20) (def sq (closed (vec (vec 0 0 0) (vec 20 0 0) (vec 20 20 0) (vec 0 20 0))))
@@ -783,20 +635,12 @@ fn a_loop_is_mitred_where_it_closes() {
             assert!((seam - corner).abs() < 1e-9, "{body} at {p:?}: {seam} where it closes, {corner} at the next corner");
         }
         if body.starts_with("(sweep (circle") {
-            // The distance to the joint less the reach (2, proven to 1/1000
-            // of the section's size, so up to 2.004).
             let v = eval_point(&t, &ctx, [-1.0, -1.0, 0.0]);
             assert!((v - (2f64.sqrt() - 2.0)).abs() < 5e-3, "{body}: {v}");
         }
     }
 }
 
-/// Round a loop that is not planar, rotation-minimising frames come back
-/// turned about the tangent (here 2.8 degrees); path-rmf spreads the turn
-/// along the loop and the sweep turns its sections with it from mitre to
-/// mitre, so they meet at every joint, the closing one too: the field is
-/// continuous, no steeper than 1.1 between points 2e-4 apart near each
-/// joint. Unspread, it jumped by 0.097 across the closing seam.
 #[test]
 fn a_nonplanar_loop_s_sweep_is_continuous() {
     let corners = [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [20.0, 20.0, 10.0], [0.0, 20.0, 20.0], [-5.0, 10.0, 5.0]];
@@ -823,8 +667,6 @@ fn a_nonplanar_loop_s_sweep_is_continuous() {
 
 #[test]
 fn sweep_of_a_circle_matches_a_tube() {
-    // A circle swept along a gently bent path encloses the same solid as a tube,
-    // except near the flat versus round ends; compare mid-path values.
     let src = "(def path (map (lambda (a) (vec (* 60 (cos a)) (* 60 (sin a)) (* 5 a))) (linspace 0 1.2 41)))
                (def swept (sweep (circle-2d 6) path (vec 0 0 1)))
                (def rod (tube path 6))";
@@ -844,12 +686,6 @@ fn sweep_of_a_circle_matches_a_tube() {
     assert!(worst < 0.1, "sweep deviates from tube by {worst}");
 }
 
-/// A swept body overlaps itself where its path is thinner than its section
-/// reaches: std's sweeps state it (`check`, path-thickness) and `ink check`
-/// warns, with where, at the params it is checked at. A path through itself
-/// fails; so does a turn whose mitres cross inside the section. A jog's
-/// opposite turns cancel, coils that touch pass, and a loop (first point
-/// last) has no ends.
 #[test]
 fn swept_paths_that_overlap_themselves_are_reported() {
     let failures = |src: &str, params: &[(String, ink::lang::Given)]| {
@@ -859,48 +695,28 @@ fn swept_paths_that_overlap_themselves_are_reported() {
         v.doc.check_failures(&v.ctx, v.accuracy(), &[])
     };
     let none = Vec::<String>::new();
-    // An L whose last leg comes back across the first at (5, 0), 2 mm
-    // above it at k = 2: clear for a 0.9 mm rod, not for k = 1.
     let l = "(param k 2) (body hose (shape (tube (vec (vec 0 0 0) (vec 10 0 0) (vec 10 10 k) (vec 5 10 k) (vec 5 -5 k)) 0.9)))";
     assert_eq!(failures(l, &[]), none);
     let w = failures(l, &[("k".into(), 1.0.into())]);
     assert!(w.len() == 1 && w[0].contains("runs through itself") && w[0].contains("(5, 0, 0) and (5, 0, 1)") && w[0].contains("k = 1"), "{w:?}");
-    // A hairpin: the 2 mm middle segment cannot hold two right-angle
-    // mitres of a 1.5 mm section (it needs 3).
     let w = failures("(body pin (shape (sweep (circle-2d 1.5) (vec (vec 0 0 0) (vec 20 0 0) (vec 20 2 0) (vec 0 2 0)) (vec 0 0 1))))", &[]);
     assert!(w.iter().any(|w| w.contains("turns too sharply")), "{w:?}");
-    // A 2 mm jog of a 3 mm rod: its turns go opposite ways, and the
-    // mitres at its ends are parallel.
     assert_eq!(failures("(body jog (shape (tube (vec (vec 0 0 0) (vec 10 0 0) (vec 10 2 0) (vec 20 2 0)) 3)))", &[]), none);
-    // A closed-end spring: coils one wire diameter apart touch, and pass
-    // (its 1.3 mm segments, two apart, are near but do not face each other);
-    // a pitch 5% tighter overlaps. Swept as a circle, it is judged by the
-    // circle's radius, as the tube is.
     let spring = |how: &str, pitch: f64| format!("(body s (shape {}))", how.replace("PTS", &format!("(helix-points 10 {pitch} 4 192)")));
     assert_eq!(failures(&spring("(tube PTS 1)", 2.0), &[]), none);
     assert!(failures(&spring("(tube PTS 1)", 1.9), &[])[0].contains("runs through itself"));
     assert_eq!(failures(&spring("(sweep (circle-2d 1) PTS (vec 0 0 1))", 2.05), &[]), none);
-    // A loop: the square ring closes without ends; a 1 mm wide loop of a
-    // 1 mm rod runs through itself.
     let ring = |w: f64| format!("(body ring (shape (tube (closed (vec (vec 0 0 0) (vec 20 0 0) (vec 20 {w} 0) (vec 0 {w} 0))) 1)))");
     assert_eq!(failures(&ring(20.0), &[]), none);
     assert!(failures(&ring(1.0), &[]).iter().any(|w| w.contains("runs through itself")));
-    // A hose's cover and bore on one path too tight for both: reported for
-    // the cover, the larger, which fails wherever the bore does.
     let w = failures("(def u (vec (vec 0 0 0) (vec 10 0 0) (vec 10 1.5 0) (vec 0 1.5 0))) (body hose (shape (subtract (tube u 1) (tube u 0.9))))", &[]);
     assert!(w.len() == 2 && w.iter().all(|w| w.contains("reaches 1 mm")), "{w:?}");
 }
 
-/// A path is a loop by one rule: std's path-closes, which the sweeps build
-/// their ends by, and the thickness check (check::LOOP_GAP) agree: a
-/// 20 mm square whose ends are 1e-10 apart is a loop to both (a check by
-/// 1e-12 of the path's largest coordinate would find it open).
 #[test]
 fn a_loop_is_a_loop_to_the_sweep_and_its_check() {
     use ink::lang::check::{LOOP_GAP, path_thickness};
     let square = |gap: f64| vec![[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [20.0, 20.0, 0.0], [0.0, 20.0, 0.0], [0.0, 0.0, gap]];
-    // Every segment of the loop holds two mitres (bend radius 10); open,
-    // the first holds one, so the tightest is found elsewhere.
     let bend_at = |gap: f64| path_thickness(&square(gap), 15.0).0.unwrap().at[0];
     for gap in [0.5 * LOOP_GAP, 2.0 * LOOP_GAP] {
         let src = format!("(import \"std\") (def c (path-closes (vec (vec 0 0 0) (vec 20 0 0) (vec 20 20 0) (vec 0 20 0) (vec 0 0 {gap}))))");
@@ -916,9 +732,6 @@ fn a_loop_is_a_loop_to_the_sweep_and_its_check() {
     }
 }
 
-/// profile-reach is the farthest point of a section from its origin,
-/// proven, to a thousandth of its size; a section that reads z is taken
-/// over z in [-1, 1].
 #[test]
 fn profile_reach_is_the_farthest_point() {
     for (profile, reach) in [("(circle-2d 1)", 1.0), ("(rect-2d 4 0.5)", 2.0f64.hypot(0.25)), ("(move (circle-2d 1) 3 0 0)", 4.0), ("(circle-2d (+ 1.5 (* 0.5 z)))", 2.0)] {
@@ -933,7 +746,6 @@ fn profile_reach_is_the_farthest_point() {
     }
 }
 
-/// Signed distance in the plane to a convex polygon (corners in order).
 fn convex_dist(p: [f64; 2], c: &[[f64; 2]]) -> f64 {
     let n = c.len();
     let d = (0..n).map(|i| seg_dist([p[0], p[1], 0.0], [c[i][0], c[i][1], 0.0], [c[(i + 1) % n][0], c[(i + 1) % n][1], 0.0])).fold(f64::INFINITY, f64::min);
@@ -944,10 +756,6 @@ fn convex_dist(p: [f64; 2], c: &[[f64; 2]]) -> f64 {
     if (0..n).all(|i| side(i) >= 0.0) { -d } else { d }
 }
 
-/// The shapes the catalog wrote by hand, each against its exact distance:
-/// a ring and a hexagon in the plane, a cone and frustums (narrowing and
-/// widening, a point at either end) about z, a box by its corners, an
-/// extrusion along x, and a row of copies against pattern-linear's.
 #[test]
 fn std_primitives_are_exact_distances() {
     let mut r = Lcg(7);
@@ -982,7 +790,6 @@ fn std_primitives_are_exact_distances() {
         near(eval_point(&corners, &CTX, p), box_dist([(p[0] - 1.0).abs() - 2.0, (p[1] - 3.5).abs() - 1.5, (p[2] + 2.0).abs() - 2.0]), &p);
         near(eval_point(&along_x, &CTX, p), box_dist([(p[0] - 3.5).abs() - 2.5, p[1].abs() - 2.0, p[2].abs() - 1.0]), &p);
     }
-    // A row of symmetric copies is pattern-linear's field, past its ends too.
     let (_d, row) = field("(def f (repeat-linear (cylinder-z 1 2) 5 3 1 0))", "f");
     let (_d, copies) = field("(def f (pattern-linear (cylinder-z 1 2) 5 3 1 0))", "f");
     for _ in 0..2000 {
@@ -1001,8 +808,7 @@ fn patterns_make_copies() {
 #[test]
 #[ignore = "slow: owed for a change to sweeps or volume integrals"]
 fn swept_rectangle_has_area_times_length() {
-    // A 6 x 3 rectangle along a helix (radius 30, pitch 20, one turn): volume = A L
-    // when the profile centroid follows the path and curvature is gentle.
+    // Helix (r = 30, pitch = 20, 1 turn): section centroid on path & curvature below self-intersection => V = A * L.
     let v = volume(
         "(def path (helix-points 30 20 1 45))
          (body b (shape (sweep (rect-2d 6 3) path (vec 0 0 1))))",
@@ -1033,22 +839,15 @@ fn provenance_names_the_construction_under_a_point() {
 
 #[test]
 fn fillet_union_rounds_the_inside_edge() {
-    // Solids z > 0 and x > 0 (fields -z and -x) joined with r = 2: the empty
-    // quadrant's corner gets a quarter-circle fillet centred at (-2, 0, -2).
     let (_d, t) = field("(def f (fillet-union (- z) (- x) 2 90))", "f");
     for a in [0.2f64, 0.7, 1.2] {
         let p = [-2.0 + 2.0 * a.cos(), 0.0, -2.0 + 2.0 * a.sin()];
         assert!(eval_point(&t, &CTX, p).abs() < 1e-9, "not on the fillet at {p:?}");
     }
-    // Away from the edge the field is unchanged: distance 3 to the nearer face.
     assert!((eval_point(&t, &CTX, [-5.0, 0.0, -3.0]) - 3.0).abs() < 1e-9);
     assert!(eval_point(&t, &CTX, [5.0, 0.0, 1.0]) < 0.0);
 }
 
-/// A fillet warped to a point is a number: its corner test reads its
-/// operands at that point, not at x y z, so a value claim takes it (the
-/// catalog's 2401K121 and 3136N922 failed to load on this), exactly as the
-/// field reads there, and a point that still moves with x does not.
 #[test]
 fn a_fillet_warped_to_a_point_is_a_value() {
     use ink::claims::{ClaimOptions, Status::*, run_asserts};
@@ -1058,9 +857,7 @@ fn a_fillet_warped_to_a_point_is_a_value() {
     let v = eval_point(&t, &CTX, at);
     assert!((v - (2.0 - 2f64.sqrt())).abs() < 1e-9, "{v}");
     let claims = |src: &str| {
-        let doc = ink::load_str(&format!("(import \"std\")\n{f}\n{src}"), "claims", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-        let ctx = doc.ctx(&[], 0.0).unwrap();
-        let mut view = ink::view::ModelView::new(doc, ctx);
+        let mut view = view(&format!("(import \"std\")\n{f}\n{src}"));
         let got = run_asserts(&mut view, None, false, ClaimOptions::default()).unwrap().asserts;
         got.iter().map(|a| (a.name.clone(), a.check.status)).collect::<Vec<_>>()
     };
@@ -1081,9 +878,6 @@ fn a_fillet_warped_to_a_point_is_a_value() {
     }
 }
 
-/// Signed distance from (s, t) to the convex wedge {n_a . q >= k, n_b . q >= k}
-/// (unit normals; k > 0 for a closing's ball centres, the wedge's own apex
-/// solved), by its faces and apex: the geometry, not std's formula.
 fn wedge_distance(p: [f64; 2], na: [f64; 2], nb: [f64; 2], k: f64) -> f64 {
     let dot = |a: [f64; 2], b: [f64; 2]| a[0] * b[0] + a[1] * b[1];
     let (ga, gb) = (dot(na, p) - k, dot(nb, p) - k);
@@ -1104,18 +898,11 @@ fn wedge_distance(p: [f64; 2], na: [f64; 2], nb: [f64; 2], k: f64) -> f64 {
 
 #[test]
 fn fillets_roll_a_ball_at_the_stated_angle() {
-    // Two half-spaces through the y axis, a = z and b leaning so the air
-    // between them (fillet-union) or the material (fillet-intersect) opens
-    // `angle` degrees. The union's closing by a ball of radius r is the set
-    // within r of no ball centre {a >= r, b >= r}: field r - (distance to
-    // that wedge); the intersection's opening is within r of the centres
-    // {a <= -r, b <= -r}: (distance to that wedge) - r. Checked inside and
-    // out, near the edge and away from it.
     let r = 1.5;
     let mut rng = Lcg(5);
     for angle in [20.0f64, 45.0, 60.0, 90.0, 120.0, 150.0, 170.0] {
         let phi = (180.0 - angle).to_radians();
-        let (na, nb) = ([0.0, 1.0], [phi.sin(), phi.cos()]); // (x, z)
+        let (na, nb) = ([0.0, 1.0], [phi.sin(), phi.cos()]);
         let src = format!(
             "(def b (+ (* {} x) (* {} z)))
              (def u (fillet-union z b {r} {angle}))
@@ -1133,10 +920,6 @@ fn fillets_roll_a_ball_at_the_stated_angle() {
             assert!((got_u - want_u).abs() < 1e-9, "union at {angle}: {got_u} vs {want_u} at {p:?}");
             assert!((got_i - want_i).abs() < 1e-9, "intersect at {angle}: {got_i} vs {want_i} at {p:?}");
         }
-        // Interval bounds prove a box 0.004 across, 0.02 off the rolled
-        // surface on either side: the ball's centre is on the air's
-        // bisector, r / sin(angle / 2) from the edge, and a point r + d from
-        // it toward the edge reads -d.
         let bis = [na[0] + nb[0], na[1] + nb[1]];
         let len = (bis[0] * bis[0] + bis[1] * bis[1]).sqrt();
         let c = r / (angle.to_radians() * 0.5).sin();
@@ -1146,7 +929,6 @@ fn fillets_roll_a_ball_at_the_stated_angle() {
             let bx = [at[0], 0.0, at[1]].map(|v| ink::interval::I::new(v - 0.002, v + 0.002));
             let bound = ink::eval::eval_interval(&tu, &CTX, bx, None);
             assert!(if d < 0.0 { bound.lo > 0.0 } else { bound.hi < 0.0 }, "{angle}: {bound:?} at {at:?}");
-            // ... and enclose every value in their box.
             for _ in 0..20 {
                 let p = bx.map(|i| rng.f(i.lo, i.hi));
                 let v = eval_point(&tu, &CTX, p);
@@ -1154,9 +936,6 @@ fn fillets_roll_a_ball_at_the_stated_angle() {
             }
         }
     }
-    // A boss standing on a floor (the round a torus about its axis) and a
-    // cone leaning 20 degrees in (110 degrees in the air): each section
-    // through the axis is the planar corner at radius 5.
     for (boss, angle) in [("(move (cylinder-z 5 60) 0 0 10)", 90.0f64), ("(* (cos (deg->rad 20)) (- (len2 x y) (- 5 (* z (tan (deg->rad 20))))))", 110.0)] {
         let (_d, t) = field(&format!("(def f (fillet-union z {boss} 2 {angle}))"), "f");
         let phi = (180.0 - angle).to_radians();
@@ -1168,9 +947,6 @@ fn fillets_roll_a_ball_at_the_stated_angle() {
             assert!((got - want).abs() < 1e-9, "{boss}: {got} vs {want} at rho {rho} z {z}");
         }
     }
-    // At 90 degrees, std's square fillet's formula, value for value, except
-    // where a ball holds the point (that formula's beads: under the
-    // coplanar bottoms of a and the boss, say), which is min(a, b) (max).
     let src = "(def a (move (box 20 20 4) 0 0 2))
                (def b (min (move (cylinder-z 3 20) 4 0 10) (move (box 2 15 12) -5 0 8)))
                (def c (max (circle-2d 8) (- (abs z) 5)))
@@ -1180,8 +956,6 @@ fn fillets_roll_a_ball_at_the_stated_angle() {
                (def new-i (fillet-intersect c (- z 3) 1.2 90))
                (def old-i (select (neg (min (+ 1.2 c) (+ 1.2 (- z 3))))
                  (+ (min -1.2 (max c (- z 3))) (len2 (max (+ 1.2 c) 0) (max (+ 1.2 (- z 3)) 0))) (max c (- z 3))))";
-    // Interval bounds: no looser than the hull of that formula's and
-    // min(a, b)'s, where it cannot tell whether a ball holds the box.
     let src = format!("{src} (def sharp-u (min a b)) (def sharp-i (max c (- z 3)))");
     let mut beads = 0;
     for (new, old, sharp) in [("new-u", "old-u", "sharp-u"), ("new-i", "old-i", "sharp-i")] {
@@ -1203,13 +977,6 @@ fn fillets_roll_a_ball_at_the_stated_angle() {
 
 #[test]
 fn fillets_and_chamfers_add_nothing_where_the_faces_are_not_a_corner() {
-    // A lug buried 4 into a 5 mm base: under the base, the lug's buried
-    // faces and the base's bottom are both within reach, and a formula
-    // reading only their values would take them for a square corner: a
-    // bead 1.35 deep under the base, outside both. A ball
-    // touching the base's bottom straight above it is clear of the lug, so
-    // nothing is filled. Where the lug meets the base's top, the fillet is
-    // the 90 degree closing of the two planes, value for value.
     let src = "(def base (move (box 90 20 5) 0 0 2.5))
                (def lug (move (box 24 6 29) 0 0 15.5))
                (def f (fillet-union lug base 5 90))
@@ -1219,7 +986,6 @@ fn fillets_and_chamfers_add_nothing_where_the_faces_are_not_a_corner() {
     let [tf, tc, tfi, tci] = ["f", "ch", "fi", "ci"].map(|n| field(src, n).1);
     let mut rng = Lcg(11);
     for _ in 0..20000 {
-        // half of them close under the lug's buried edges and corners
         let p = if rng.f(0.0, 1.0) < 0.5 { [rng.f(-30.0, 30.0), rng.f(-12.0, 12.0), rng.f(-4.0, -0.0001)] } else { [rng.f(-17.0, 17.0), rng.f(-8.0, 8.0), rng.f(-0.1, -0.0001)] };
         for (t, what) in [(&tf, "fillet"), (&tc, "chamfer")] {
             assert!(eval_point(t, &CTX, p) > 0.0, "{what} adds material under the base at {p:?}");
@@ -1235,18 +1001,12 @@ fn fillets_and_chamfers_add_nothing_where_the_faces_are_not_a_corner() {
         let got = eval_point(&tf, &CTX, [x, y, z]);
         assert!((got - want).abs() < 1e-9, "fillet {got} vs {want} at {:?}", [x, y, z]);
     }
-    // The chamfer at the square corner: the 45 degree plane 5 along each face.
     let got = eval_point(&tc, &CTX, [0.0, 5.5, 7.5]);
     assert!(got.abs() < 1e-9, "chamfer {got} on its plane");
 }
 
 #[test]
 fn fillets_add_nothing_off_a_coplanar_seam() {
-    // An L of two boxes whose outer faces are coplanar along seams (x = 0
-    // below the top, z = 0 above the wall). Off a seam both read the same
-    // distance, so the ball behind the point reaches exactly 0: rounding
-    // took it for a corner past the ends (y beyond 30), filling a sliver
-    // up to 1.9 mm deep there that a study's cells split 8 times over.
     let src = "(def a (move (box 80 60 12) 40 0 -6))
                (def b (move (box 12 60 70) 6 0 -35))
                (def f (fillet-union a b 5 90))
@@ -1260,8 +1020,6 @@ fn fillets_add_nothing_off_a_coplanar_seam() {
             assert!(eval_point(t, &CTX, p) > 0.0, "{what} adds material off a seam at {p:?}");
         }
     }
-    // Outer flat faces of a flush L-bracket (past the wall's edge above the plate,
-    // and past the plate's edge behind the wall): no phantom bulge.
     for p in [[13.0, 0.0, 0.01], [13.0, 0.0, 0.5], [14.0, 0.0, 0.5], [15.0, 0.0, 0.1], [-0.5, 0.0, -14.0], [-0.01, 0.0, -13.0]] {
         for (t, what) in [(&tf, "fillet"), (&tc, "chamfer")] {
             assert!(eval_point(t, &CTX, p) > 0.0, "{what} adds bulge on L-bracket outer face at {p:?}");
@@ -1271,8 +1029,6 @@ fn fillets_add_nothing_off_a_coplanar_seam() {
 
 #[test]
 fn nested_fillets_do_not_multiply_tape_instructions() {
-    // Nested fillets keep a linear tape size instead of copying operands and
-    // gradients at every nesting level.
     let base = "(def b0 (box 20 20 20))
                 (def b1 (move (box 20 20 20) 15 0 0))
                 (def b2 (move (box 20 20 20) 0 15 0))
@@ -1288,15 +1044,11 @@ fn nested_fillets_do_not_multiply_tape_instructions() {
     );
     let (_d0, tp) = field(&plain, "f");
     let (_d1, tn) = field(&nested, "f");
-    // Four nested fillets add only a few dozen instructions over the plain union
-    // (copying operands would exceed 16x).
     assert!(tn.len() < tp.len() + 250, "nested fillet tape bloated: {} vs plain {}", tn.len(), tp.len());
 }
 
 #[test]
 fn warped_and_scaled_fillets_keep_exact_corner_test() {
-    // Moving, rotating, scaling (including negative reflection), and twisting a
-    // fillet-union preserves exact corner-reach semantics without phantom beads.
     let src = "(def base (move (box 90 20 5) 0 0 2.5))
                (def lug (move (box 24 6 29) 0 0 15.5))
                (def f0 (fillet-union lug base 5 90))
@@ -1310,7 +1062,6 @@ fn warped_and_scaled_fillets_keep_exact_corner_test() {
     for _ in 0..500 {
         let p = [rng.f(-18.0, 18.0), rng.f(-9.0, 9.0), rng.f(-3.0, 10.0)];
         let v0 = eval_point(&t0, &CTX, p);
-        // Move by (10, -5, 3), then rotate-z by +37 deg.
         let pm = [p[0] + 10.0, p[1] - 5.0, p[2] + 3.0];
         let pr = [c * pm[0] - s * pm[1], s * pm[0] + c * pm[1], pm[2]];
         assert!((eval_point(&trot, &CTX, pr) - v0).abs() < 1e-9, "rot-move mismatch at {p:?}");
@@ -1321,8 +1072,6 @@ fn warped_and_scaled_fillets_keep_exact_corner_test() {
 
 #[test]
 fn polar_repeated_and_ranged_fillets_bound_over_seams() {
-    // Op::CornerReach inside a polar repeat (Grad::seam) and inside a ranged-t
-    // scope (Scope with !every) must index its frame from the active code table.
     let src = "(def lug (move (box 8 4 10) 12 0 5))
                (def hub (cylinder-z 10 10))
                (def f (repeat-polar (fillet-union hub lug 2 90) 6))
@@ -1345,8 +1094,6 @@ fn polar_repeated_and_ranged_fillets_bound_over_seams() {
 
 #[test]
 fn shapes_placed_on_a_path_frame() {
-    // A small cube placed at the second segment's frame of a straight path
-    // along +y sits at its start, with its local z along the path.
     let src = "(def path (vec (vec 0 0 0) (vec 0 10 0) (vec 0 20 0)))
                (def f (place (box 2 2 4) (nth (path-frames path (vec 0 0 1)) 1)))";
     let (_d, t) = field(src, "f");
@@ -1356,9 +1103,6 @@ fn shapes_placed_on_a_path_frame() {
 
 #[test]
 fn packages_bring_their_own_metrics() {
-    // A package registers forms and the metrics they give; claims compare a
-    // metric of a form with a bound, read by one reader. Here a gauge reads
-    // an expression of params.
     use ink::lang::{Claim, Form, Measured, Outcome, Package, Reader, Registry, RunOpts};
     use ink::sexp::Sexp;
     use std::sync::Arc;
@@ -1423,11 +1167,12 @@ fn packages_bring_their_own_metrics() {
     let mut d = Doc::load_str_in(&GAUGES, src, "test", Path::new(ROOT), &[]).unwrap_or_else(|e| panic!("{e:?}"));
     let Claim::Metric { metric, value, .. } = &d.asserts[0].claim else { panic!("not a metric claim") };
     assert_eq!((metric.package, metric.form.as_str(), metric.metric, *value), ("gauge", "g", "reading", 10.0));
-    // Running the form measures its metric.
     let (f, ctx) = (d.ext_form(Some("gauge"), "g").unwrap().form.clone(), d.ctx(&[], 0.0).unwrap());
     assert_eq!(f.run(&mut d, &ctx, &RunOpts::default()).unwrap().metric("reading").map(|m| m.value), Some(Ok(6.0)));
-    // A run that failed gives no metric: a claim on it is unknown, with the
-    // reason, whatever the package (the one measure path).
+    let e = Doc::load_str_in(&GAUGES, "(param p 3)\n(gauge g (* 2 p))\n(require low (reading g < 10 (of needle)))", "test", Path::new(ROOT), &[]).err().unwrap();
+    assert!(e.message.contains("'reading' of gauge 'g' is of the whole gauge, and takes no (of ...)") && e.line == 3, "{e:?}");
+    let out = f.run(&mut d, &ctx, &RunOpts::default()).unwrap();
+    assert!(out.metric_of("reading", Some("needle")).is_none() && out.metric_of("reading", None).is_some_and(|m| m.value == Ok(6.0)));
     let broken = Doc::load_str_in(&GAUGES, "(param p -1)\n(gauge g (* 2 p))\n(require low (reading g < 10))", "test", Path::new(ROOT), &[]).unwrap();
     let ctx = broken.ctx(&[], 0.0).unwrap();
     let mut v = ink::view::ModelView::new(broken, ctx);
@@ -1437,26 +1182,201 @@ fn packages_bring_their_own_metrics() {
             && matches!(&c.evidence, ink::claims::Evidence::Metric { measured, .. } if measured.value.as_ref().is_err_and(|w| w.contains("below its range"))),
         "{c:?}"
     );
-    // The registry holds through imports, namespaced ones included.
     let dir = crate::common::Scratch::new("gauge");
     std::fs::write(dir.join("gauges.ink"), "(param p 3)\n(gauge g (* 2 p))\n").unwrap();
     let main = "(import \"gauges.ink\" as m)\n(require low (reading m.g < 10))";
     let d2 = Doc::load_str_in(&GAUGES, main, "test", &dir, &[]).unwrap_or_else(|e| panic!("{e:?}"));
     assert!(matches!(&d2.asserts[0].claim, Claim::Metric { metric, .. } if metric.form == "m.g"));
-    // The standard distribution has no gauge package.
     let e = ink::load_str(src, "test", Path::new(ROOT)).err().unwrap();
     assert!(e.message.contains("unknown top-level form 'gauge'"), "{e:?}");
 }
 
 #[test]
+fn a_package_metric_may_be_asked_of_one_part() {
+    use ink::claims::{ClaimOptions, Evidence, Status, run_asserts};
+    use ink::lang::{Claim, Excluded, Form, Measured, Outcome, Package, Reader, Registry, RunOpts};
+    use ink::sexp::Sexp;
+    use std::sync::Arc;
+    struct Tunnel;
+    struct TunnelForm(String, u32);
+    struct Drags(f64);
+    impl Package for Tunnel {
+        fn name(&self) -> &'static str {
+            "tunnel"
+        }
+        fn forms(&self) -> &'static [&'static str] {
+            &["tunnel"]
+        }
+        fn metrics(&self) -> &'static [(&'static str, &'static str)] {
+            &[("drag", "the drag on what the tunnel holds"), ("lift", "the lift on what the tunnel holds"), ("flow-in", "the flow into a port")]
+        }
+        fn exclusions(&self) -> &'static [(&'static str, &'static str)] {
+            &[("walls", "the drag on the tunnel's walls")]
+        }
+        fn read(&self, r: &mut Reader, form: &Sexp, _head: &str, args: &[Sexp]) -> Result<Arc<dyn Form>, ink::InkError> {
+            let [name, e] = args else { return Err(r.err(form, "usage: (tunnel name expr)")) };
+            Ok(Arc::new(TunnelForm(r.name(name)?, r.field(e)?)))
+        }
+    }
+    impl Form for TunnelForm {
+        fn name(&self) -> &str {
+            &self.0
+        }
+        fn metrics(&self) -> Vec<&'static str> {
+            vec!["drag", "lift", "flow-in"]
+        }
+        fn metric_parts(&self, metric: &str) -> Vec<String> {
+            match metric {
+                "drag" => vec!["car".into(), "wing".into()],
+                "flow-in" => vec!["inlet".into(), "outlet".into()],
+                _ => Vec::new(),
+            }
+        }
+        fn metric_whole(&self, metric: &str) -> bool {
+            metric != "flow-in"
+        }
+        fn run(&self, doc: &mut Doc, ctx: &Ctx, _opts: &RunOpts) -> Result<Box<dyn Outcome>, ink::InkError> {
+            Ok(Box::new(Drags(doc.scalar(self.1, ctx))))
+        }
+        fn worst_reads(&self) -> Vec<(String, Vec<u32>)> {
+            vec![("speed".into(), vec![self.1])]
+        }
+        fn linear_in_worst(&self, metric: &str) -> Option<bool> {
+            (metric == "drag").then_some(false)
+        }
+        fn of_sums(&self, outcomes: &[&dyn Outcome], weights: &[Vec<f64>], metric: &str) -> Option<Vec<Measured>> {
+            let p: Vec<f64> = outcomes.iter().map(|o| o.as_any()?.downcast_ref::<Drags>().map(|d| d.0)).collect::<Option<_>>()?;
+            weights.iter().map(|w| Drags(w.iter().zip(&p).map(|(w, p)| w * p).sum()).metric(metric)).collect()
+        }
+    }
+    impl Outcome for Drags {
+        fn as_any(&self) -> Option<&dyn std::any::Any> {
+            Some(self)
+        }
+        fn metric(&self, m: &str) -> Option<Measured> {
+            self.metric_of(m, None)
+        }
+        fn metric_of(&self, m: &str, of: Option<&str>) -> Option<Measured> {
+            let x = match (m, of) {
+                ("drag", None) => 3.0 * self.0,
+                ("drag", Some("car")) => self.0,
+                ("drag", Some("wing")) => 2.0 * self.0,
+                ("lift", None) => 0.5,
+                ("flow-in", Some("inlet")) => 4.0,
+                _ => return None,
+            };
+            let walls = Excluded {
+                possible: false,
+                key: "walls",
+                value: x + 1.0,
+                at: None,
+                what: "the drag on the tunnel's walls".into(),
+                decide: "count the walls".into(),
+                singular: false,
+            };
+            Some(Measured {
+                value: Ok(x),
+                at: None,
+                res: None,
+                finest: None,
+                warnings: Vec::new(),
+                excluded: if m == "drag" { vec![walls] } else { Vec::new() },
+                unseen: None,
+                unseen_finer: true,
+                resolves: 0.0,
+                unbounded: None,
+                extent: None,
+                read_error: None,
+                proven: false,
+                held: None,
+                band: None,
+            })
+        }
+    }
+    static TUNNELS: Registry = Registry::new(&[&Tunnel]);
+    let load = |claims: &str| Doc::load_str_in(&TUNNELS, &format!("(param p 3)\n(tunnel t p)\n{claims}"), "test", Path::new(ROOT), &[]);
+    let d = load(
+        "(require car (drag t < 3.5 (of car) (excluding walls)))
+         (require car-first (drag t < 3.5 (excluding walls) (of car)))
+         (require wing (drag t < 3.5 (of wing) (excluding walls)))
+         (require car-walls (drag t < 3.5 (of car)))
+         (require whole (drag t < 9.5 (excluding walls)))
+         (require lift (lift t < 1))",
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    let of = |k: usize| match &d.asserts[k].claim {
+        Claim::Metric { metric, excluding, .. } => (metric.of.clone(), excluding.clone()),
+        _ => panic!("claim {k} is not a metric claim"),
+    };
+    let car = (Some("car".to_string()), vec!["walls"]);
+    assert_eq!((of(0), of(1), of(2).0, of(3), of(4), of(5)), (car.clone(), car, Some("wing".into()), (Some("car".into()), vec![]), (None, vec!["walls"]), (None, vec![])));
+    let ctx = d.ctx(&[], 0.0).unwrap();
+    let mut v = ink::view::ModelView::new(d, ctx);
+    let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
+    let got = |name: &str| r.asserts.iter().find(|a| a.name == name).unwrap_or_else(|| panic!("no {name}"));
+    let value = |name: &str| match &got(name).check.evidence {
+        Evidence::Metric { measured, of, .. } => (measured.value.clone().unwrap(), of.clone()),
+        e => panic!("{name}: {e:?}"),
+    };
+    assert_eq!(value("car"), (3.0, Some("car".into())));
+    assert_eq!(value("wing"), (6.0, Some("wing".into())));
+    assert_eq!(value("whole"), (9.0, None));
+    let status = |name: &str| got(name).check.status;
+    assert_eq!(
+        ["car", "car-first", "wing", "car-walls", "whole", "lift"].map(status),
+        [Status::Holds, Status::Holds, Status::Fails, Status::Unknown, Status::Holds, Status::Holds]
+    );
+    let Evidence::Metric { undecided: Some((_, how)), .. } = &got("car-walls").check.evidence else { panic!("{:?}", got("car-walls")) };
+    assert!(how.contains("(drag t ... (of car) (excluding walls))"), "{how}");
+    assert_eq!(got("wing").claim, "(drag t < 3.5 (of wing) (excluding walls))");
+    let row = |name: &str| ink::lang::answer::check_json(&got(name).check, &[]);
+    let (car, wing, whole) = (row("car"), row("wing"), row("whole"));
+    assert_eq!((car["of"].as_str(), wing["of"].as_str(), whole.get("of"), car["tunnel"].as_str()), (Some("car"), Some("wing"), None, Some("t")));
+    let error = |claim: &str| load(claim).err().unwrap_or_else(|| panic!("{claim} loaded"));
+    let refused = [
+        ("(require x (drag t < 5 (of door)))", "tunnel 't' has no 'drag' of 'door'"),
+        ("(require x (drag t < 5 (of car) (of wing)))", "a claim has more than one (of ...)"),
+        ("(require x (lift t < 5 (of car)))", "'lift' of tunnel 't' is of the whole tunnel, and takes no (of ...)"),
+        ("(require x (drag t < 5 (of \"car\")))", "expected a name in (of NAME)"),
+        ("(require x (drag t < 5 (of car wing)))", "expected (of NAME), one name"),
+        ("(require x (drag t < 5 (of)))", "expected (of NAME), one name"),
+        ("(require x (drag t < 5 (at car)))", "expected (of NAME) or (excluding KEY ...)"),
+        ("(require x (drag t < 5 (of car) (excluding floor)))", "'drag' leaves out nothing called floor"),
+    ];
+    for (claim, said) in refused {
+        let e = error(claim);
+        assert!(e.message.contains(said) && e.line == 3, "{claim}: {e:?}");
+    }
+    let e = error("(require x (drag t < 5 (of door)))");
+    assert!(e.hint.as_deref().is_some_and(|h| h.contains("its 'drag' is of: car, wing")), "{e:?}");
+    let e = error("(require x (flow-in t > 1))");
+    assert!(e.message.contains("'flow-in' of tunnel 't' must name a part with (of NAME)") && e.line == 3, "{e:?}");
+    assert!(e.hint.as_deref().is_some_and(|h| h.contains("ask it with (of NAME): inlet, outlet")), "{e:?}");
+    let d_port = load("(require port (flow-in t > 1 (of inlet)))").unwrap();
+    let mut v_port = ink::view::ModelView::new(d_port, Ctx::new(0.0, vec![]));
+    let r_port = run_asserts(&mut v_port, None, false, ClaimOptions::default()).unwrap();
+    assert_eq!(r_port.asserts[0].check.status, Status::Holds);
+    let e = ink::load_str("(import \"std\")\n(def b (box 2 2 2))\n(require x (min-thickness b > 0.1 (of car)))", "test", Path::new(ROOT)).err().unwrap();
+    assert!(e.message.contains("'min-thickness' is a metric of a shape, and takes no (of ...)") && e.line == 3, "{e:?}");
+    let src = "(t-span 0s 1s)\n(param p 3)\n(tunnel t (+ 1 (* 2 (/ t 1s))))
+               (require whole (drag t < 9.5 (excluding walls)))
+               (require car (drag t < 3.5 (of car) (excluding walls)))";
+    let d = Doc::load_str_in(&TUNNELS, src, "test", Path::new(ROOT), &[]).unwrap_or_else(|e| panic!("{e:?}"));
+    let ctx = d.ctx(&[], 0.0).unwrap();
+    let mut v = ink::view::ModelView::new(d, ctx);
+    let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
+    let measured = |k: usize| match &r.asserts[k].check.evidence {
+        Evidence::Metric { measured, .. } => measured.clone(),
+        e => panic!("{e:?}"),
+    };
+    let (whole, car) = (measured(0), measured(1));
+    assert_eq!((whole.value.clone(), r.asserts[0].check.status), (Ok(9.0), Status::Holds), "{whole:?}");
+    assert_eq!((car.value.clone(), r.asserts[1].check.status), (Ok(3.0), Status::Unknown), "{car:?}");
+    assert!(car.unseen.as_deref().is_some_and(|u| u.contains("'drag' of 'car' is asked of one part")), "{car:?}");
+}
+
+#[test]
 fn a_banded_metric_holds_only_where_its_whole_band_does() {
-    // A gauge reads 2p on cells of 1, measured to lie within 1 of it (its
-    // band, "placement"), and 2p + (h - 1) / 2 on cells of h: its ladder
-    // (6, 6.5, 7.5 on cells of 1, 2, 4) gives a grid error of 0.625, so the
-    // claim's band is 4.375 to 7.625. A claim holds where both ends hold,
-    // fails where both fail, and is otherwise unknown, naming what dominates,
-    // whatever its value alone says: the grid's error makes both a claim
-    // that would hold and one that would fail on the band alone unknown.
     use ink::lang::{Band, Form, Measured, Outcome, Package, Reader, Registry, RunOpts};
     use ink::sexp::Sexp;
     use std::sync::Arc;
@@ -1533,9 +1453,6 @@ fn a_banded_metric_holds_only_where_its_whole_band_does() {
 #[test]
 #[ignore = "slow: owed for a change to redistance or offsets"]
 fn redistance_makes_offsets_exact() {
-    // A box whose field is scaled differently per axis: offsetting it
-    // directly moves each face by a different amount; after redistance the
-    // offset is a true rounded box.
     let skewed = "(def skewed (max (* 3 (- (abs x) 10)) (* 0.5 (- (abs y) 10)) (- (abs z) 10)))";
     let v = volume(&format!("{skewed}\n(body b (shape (- (redistance skewed (res 0.25)) 1)))"), 0.2);
     let want = 8000.0 + 2400.0 + 3.0 * PI * 20.0 + 4.0 / 3.0 * PI;
@@ -1545,8 +1462,7 @@ fn redistance_makes_offsets_exact() {
 #[test]
 #[ignore = "slow: owed for a change to std's threads or volume integrals"]
 fn iso_thread_has_the_profile_volume() {
-    // M6 x 1 over 10 mm: 10 * mean over one pitch of pi R(u)^2, where R is the
-    // ISO profile (crest flat p/8, root flat p/4, 60 degree flanks).
+    // ISO 68-1 M6x1 profile: crest flat p/8, root flat p/4, 60 deg flanks.
     let v = volume("(body b (shape (max (thread-iso 6 1) (slab-z 0 10))))", 0.04);
     let (p, depth): (f64, f64) = (1.0, 0.5412659);
     let n = 20000;
@@ -1565,16 +1481,12 @@ fn iso_thread_has_the_profile_volume() {
 
 #[test]
 fn char_codes_are_code_points() {
-    // char-codes: code points, one per character (not per byte).
     let (_d, t) = field("(def f (+ (len (char-codes \"h°llo\")) (nth (char-codes \"A°\") 1)))", "f");
     assert_eq!(eval_point(&t, &CTX, [0.0; 3]), 5.0 + 176.0);
 }
 
 #[test]
 fn involute_gear_has_the_right_teeth() {
-    // z = 20, module 2: pitch radius 20. On the pitch circle the tooth
-    // (without backlash) spans half the circumference; outside the addendum
-    // (22) and inside the root (17.5) the gear is empty and solid.
     let (_, t) = field("(def g (involute-gear-2d 20 2 20 0))", "g");
     let n = 3600;
     let pts: Vec<[f64; 3]> = (0..n)
@@ -1590,9 +1502,6 @@ fn involute_gear_has_the_right_teeth() {
     let mut w = vec![0.0; 2];
     eval_points(&t, &CTX, &[[22.1, 0.0, 0.0], [0.0, 17.4, 0.0]], &mut w);
     assert!(w[0] > 0.0 && w[1] < 0.0, "{w:?}");
-    // The flank is one expression of r: a series giving way to
-    // tn - atan(tn) at tn = 0.9 would put a step of 0.11 there, 0.057
-    // outside and inside 2e-6 mm apart (a 6-tooth gear's flank).
     let (_, t) = field("(def g (involute-gear-2d 6 10 20 0))", "g");
     eval_points(&t, &CTX, &[[37.70576057, 4.08885592, 0.0], [37.705762, 4.0888561, 0.0]], &mut w);
     assert!((w[0] - w[1]).abs() < 1e-5, "{w:?}");
@@ -1600,8 +1509,6 @@ fn involute_gear_has_the_right_teeth() {
 
 #[test]
 fn grad_lists_the_derivatives_along_x_y_z() {
-    // diff agrees with the evaluators' derivatives for every op (conformance);
-    // grad is its three spatial derivatives, in order.
     let d = ink::load_str("(import \"std\") (def g (grad (+ (* 2 x) (* 3 y) (* 5 z) (* x y))))", "test", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
     let Value::Vec(g) = d.def("g").unwrap().clone() else { panic!("grad is not a vec") };
     let got: Vec<f64> = g
@@ -1616,10 +1523,6 @@ fn grad_lists_the_derivatives_along_x_y_z() {
 
 #[test]
 fn thickness_is_exact_on_exact_walls() {
-    // A ray ends where the material does, to the precision of floats: a
-    // hollow sphere's wall is 2 from either side, a 3 mm plate 3 (its
-    // edges take their faces' thickness, or the diagonal, or none), and a
-    // 0.8 fin on the plate is its thinnest wall.
     use std::sync::Arc;
     let thinnest = |src: &str, lo: f64, hi: f64| {
         let (_d, t) = field(&format!("(def part {src})"), "part");
@@ -1638,26 +1541,19 @@ fn a_ray_finds_the_first_crossing_and_ends_when_it_lies_in_a_face() {
     use ink::query::{Side, ray_to};
     use std::sync::Arc;
     let ctx = Ctx::new(0.0, Vec::new());
-    // Two slabs with a 0.001 gap: leaving the first, the ray finds the gap
-    // (longer than eps), however far it would step through clear material.
     let (_d, t) = field("(def two (min (box 10 10 1) (move (box 10 10 1) 0 0 1.001)))", "two");
     let t = Arc::new(t);
     let local = ink::octree::Local::new(&t, &ctx, [-6.0; 3], 0.5);
     let sure = |h: Option<ink::query::RayHit>| h.filter(|h| h.rounding.is_none()).unwrap().t;
     let out = sure(ray_to(&local, [0.3, 0.2, -0.499], [0.0, 0.0, 1.0], (0.0, 10.0), Side::Outside, 1e-4));
     assert!((out - 0.999).abs() < 1e-12, "left at {out}");
-    // And back in: the second slab's face, then its far face.
     let back = sure(ray_to(&local, [0.3, 0.2, -0.499], [0.0, 0.0, 1.0], (out, 10.0), Side::Inside, 1e-4));
     assert!((back - 1.0).abs() < 1e-12, "entered at {back}");
     let out = sure(ray_to(&local, [0.3, 0.2, -0.499], [0.0, 0.0, 1.0], (back, 10.0), Side::Outside, 1e-4));
     assert!((out - 2.0).abs() < 1e-12, "left at {out}");
-    // A ray in a turned box's face, where only rounding decides the sign:
-    // the search ends (its cost is the length over eps), with nothing or a
-    // point on the face.
     let (_d, t) = field("(def b (rotate-z (box 40 30 3) 30))", "b");
     let t = Arc::new(t);
     let local = ink::octree::Local::new(&t, &ctx, [-30.0; 3], 1.0);
-    // Up the face at x = 20 in the box's frame, from its corner.
     let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
     let (o, dir) = ([20.0 * c + 15.0 * s, 20.0 * s - 15.0 * c, 0.0], [-s, c, 0.0]);
     for side in [Side::Inside, Side::Outside] {
@@ -1666,12 +1562,6 @@ fn a_ray_finds_the_first_crossing_and_ends_when_it_lies_in_a_face() {
             assert!(eval_point(&t, &CTX, p).abs() < 1e-9, "{side:?} at {at}");
         }
     }
-    // A ray along a plate's bottom face, from inside a bore: the field is
-    // exactly 0 on the face, and its interval bound over any stretch of
-    // the face is >= 0 (no rounding range around an exact 0), so the
-    // whole face is ruled out at once, at a precision of 1e-9 of the ray,
-    // not each stretch halved down to that eps (a ray on a 1/4 in plate,
-    // minutes).
     let (_d, t) = field("(def p (extrude-z (subtract (rect-2d 114.3 50.8) (circle-2d 14.2875)) -3.175 3.175))", "p");
     let t = Arc::new(t);
     let (o, dir) = ([-6.5, -4.35, -3.175], [0.944681, -0.327991, 0.0]);
@@ -1688,10 +1578,6 @@ fn a_ray_finds_the_first_crossing_and_ends_when_it_lies_in_a_face() {
 
 #[test]
 fn a_ray_grazing_a_face_into_material_is_a_sure_hit() {
-    // At 5e-9 to a cube's face, the ray's stretch where it crosses is flat
-    // to rounding, but bounds show a point eps (`ink ray`'s, 1e-9 of the
-    // ray) after it inside: a sure hit where it crosses, not one said only
-    // to rounding.
     use ink::query::{Side, ray_to};
     let ctx = Ctx::new(0.0, Vec::new());
     let (_d, t) = field("(def b (box 20 20 20))", "b");
@@ -1703,9 +1589,6 @@ fn a_ray_grazing_a_face_into_material_is_a_sure_hit() {
 
 #[test]
 fn a_ray_ending_just_before_material_finds_none_past_its_end() {
-    // A box with a tilted cut: along the ray the field stays above 0 to
-    // t = 16, its end, and material starts just after. A hit's certainty
-    // probe past t1 found it and called a hit inside the ray sure.
     use ink::query::{Side, ray_to};
     let ctx = Ctx::new(0.0, Vec::new());
     let (_d, t) = field("(def b (max (- (abs x) 10) (- (abs y) 20) (- (abs z) 20) (- (- (* 0.8660254037844387 z) (* 0.49999999999999994 y)) 1.5)))", "b");
@@ -1717,10 +1600,6 @@ fn a_ray_ending_just_before_material_finds_none_past_its_end() {
 
 #[test]
 fn rays_along_a_tilted_face_distinguish_a_miss_from_a_rounding_hit() {
-    // At this y the bottom face of the 30° box is at
-    // z = (y / 2 - 1.5) / cos(30°). The nearest floats on its two sides
-    // can be difficult to separate. Refining a grazing ray used to take
-    // minutes. A ray known to miss may never be reported as a sure hit.
     use ink::query::{RayHit, Side, ray_to};
     let ray = |o: [f64; 3]| {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1731,8 +1610,6 @@ fn rays_along_a_tilted_face_distinguish_a_miss_from_a_rounding_hit() {
             let local = ink::octree::Local::new(&t, &ctx, [-30.0; 3], 60.0 / 256.0);
             tx.send(ray_to(&local, o, [1.0, 0.0, 0.0], (0.0, 60.0), Side::Inside, 6e-8))
         });
-        // A minute: the fixed ray answers in milliseconds, the old one took
-        // minutes; 5 s timed out once in a loaded gate.
         rx.recv_timeout(std::time::Duration::from_secs(60)).expect("still refining after 60 s")
     };
     let near_entry = |h: RayHit| (h.t - 5.0).abs() < 1e-6 && h.rounding.is_none_or(|w| w < 1e-12);
@@ -1746,17 +1623,12 @@ fn rays_along_a_tilted_face_distinguish_a_miss_from_a_rounding_hit() {
 
 #[test]
 fn sampling_an_unbounded_field_is_refused_up_front() {
-    // A bare gyroid fills the whole domain: redistance would mesh all of it
-    // (meshing all of it would exhaust memory). It must fail fast with a hint.
     let e = ink::load_str("(import \"std\")\n(def g (redistance (gyroid 12) (res 0.3)))", "test", Path::new(ROOT)).err().unwrap();
     assert!(e.message.contains("unbounded") && e.hint.is_some(), "{e:?}");
 }
 
 #[test]
 fn gradient_bounds_are_sound_and_tight_on_exact_shapes() {
-    // Lipschitz bounds over boxes must cover every sampled gradient; exact
-    // primitives (emax, lipschitz promises, rigid or uniformly scaled) stay
-    // near 1, and a stretching warp rescales the promise instead of breaking it.
     let src = "(def rbox (rotate-z (rotate-x (box 4 3 2) 30) 20))
 (def hexnut (extrude-z (max (- (abs x) 4) (- (abs (+ (* 0.5 x) (* 0.8660254 y))) 4) (- (abs (- (* 0.5 x) (* 0.8660254 y))) 4)) 0 3))
 (def cyl (move (cylinder-z 2 5) 0.5 0 0))
@@ -1783,31 +1655,6 @@ fn gradient_bounds_are_sound_and_tight_on_exact_shapes() {
     }
 }
 
-/// A derivative's range also holds it within its field's
-/// gradient bounds (graph::Node::Deriv), which keep what interval
-/// arithmetic on the formula loses. d/dx of the distance to a point is
-/// x / sqrt(x^2 + y^2), a quotient of two ranges through 0 near the point,
-/// and at most sqrt(sum (du_i/dx)^2) = 1 by Cauchy-Schwarz: proven over
-/// the whole box at once. std's norm is sqrt (dot a a), a sum of products
-/// a a, which the gradient bounds take as squares; across atan2's cut,
-/// a slope along z stays 0 in the angle (its operands do not move along
-/// z). The rule bounds the derivative's real value at every point, so it
-/// takes no promise (a promise bounds the field's slope where it has
-/// one, and these are false or say nothing at x = 0: 3 cos x promised 0.5,
-/// and x written as a select whose other branch, 1000 x, is taken only at
-/// x = 0, where diff follows it; no witness lies off that plane). About a
-/// sampled field's source, its slope is unknown: the gradient bounds'
-/// partials are the samples'. A warp rewrites a derivative into something
-/// else (y, the slope of x y along x, read at (x/2, y), is not the slope
-/// of x y / 2): the mark goes. A tie's mean is da/2 + db/2 (as
-/// (da + db)/2, the mean of 1e308 and 1e308 would be +inf, outside the
-/// bound it is proven within; derivative_bounds_hold_every_value_the_rules_give
-/// checks the values), and the gradient bounds' hull makes room for its
-/// halvings in floats: with slopes p = q = 5e-324 (params, so f64 values)
-/// the mean is 0 at every tie, here everywhere, so 1e300 times it has
-/// slope 0, which the bare hull of p and q would exclude, proving it
-/// within [4e-24, 6e-24] (1e300 p is 4.94e-24). Those two models are
-/// outside ink's range: their claims are unknown, not checked.
 #[test]
 fn derivative_ranges_keep_what_the_formula_loses() {
     use ink::claims::Status::*;
@@ -1821,8 +1668,6 @@ fn derivative_ranges_keep_what_the_formula_loses() {
          (def baked (grid-bake (sphere 3) (res 0.25)))
          (require baked-slope (range (diff baked x) -1.5 1.5 (move (box 1 1 1) 0 0 2)))",
     );
-    // Each status, and whether it is an estimate (no accuracy): the one
-    // that reads samples.
     let got: Vec<(&str, ink::claims::Status, bool)> = got.iter().map(|(n, c)| (n.as_str(), c.status, c.asked.is_none())).collect();
     assert_eq!(
         got,
@@ -1849,17 +1694,6 @@ fn derivative_ranges_keep_what_the_formula_loses() {
     assert!(!marked("(def f (warp (diff (* x y) x) (* 0.5 x) y z))"));
 }
 
-/// The bound of a derivative over a box holds its value in real numbers at
-/// every point of it, as every range does: at ties (a
-/// min of equal sides, abs at 0, both its average), where a quotient's
-/// divisor is 0 (sqrt at 0: 0), on a select's switch, across atan2's cut,
-/// at a clamp's ends. The points drawn are at moderate scale, where no
-/// intermediate underflows or overflows and f64 evaluation gives the real
-/// value to within 1e-9 of it; an infinite value would have to lie in the
-/// bound itself. At extreme scales floats are not the real value (at
-/// (2.7e-162, 0) the squares in d/dx len2 underflow and floats give 1.21):
-/// those points carry their real values, worked by hand, and where floats
-/// do agree (a tie's mean, halved first) that is checked too.
 #[test]
 fn derivative_bounds_hold_every_value_the_rules_give() {
     let fields = [
@@ -1882,20 +1716,14 @@ fn derivative_bounds_hold_every_value_the_rules_give() {
         "(pow (abs x) 1.5)",
         "(len2 (- (atan2 y x) pi) z)",
     ];
-    // (field, point, its slope along x there in real numbers, whether f64
-    // evaluation gives it).
     let extreme: [(&str, [f64; 3], f64, bool); 8] = [
-        // A tie of equal slopes is that slope; of 1e308 and 1.5e308, their
-        // mean, though their sum overflows. Off the tie, a side's slope.
         ("(min (* 1e308 x) (+ (* 1e308 x) y))", [0.0, 0.0, 0.0], 1e308, true),
         ("(min (* 1e308 x) (+ (* 1.5e308 x) y))", [0.0, 0.0, 0.0], 0.5 * 1e308 + 0.5 * 1.5e308, true),
         ("(min (* 1e308 x) (+ (* 1.5e308 x) y))", [0.0, -1.0, 0.0], 1.5e308, true),
         ("(max (* -1e308 x) (- (* -1.5e308 x) y))", [0.0, 0.0, 0.0], 0.5 * -1e308 + 0.5 * -1.5e308, true),
-        // Squares that underflow in floats: the slope is +-1.
         ("(len2 x y)", [2.7e-162, 0.0, 0.0], 1.0, false),
         ("(len2 x y)", [-2.7e-162, 0.0, 0.0], -1.0, false),
         ("(sqrt (square x))", [2.7e-162, 0.0, 0.0], 1.0, false),
-        // And that overflow: sqrt((1e200 x)^2) = 1e200 |x|.
         ("(sqrt (square (* 1e200 x)))", [1.0, 0.0, 0.0], 1e200, false),
     ];
     let src = fields.iter().enumerate().map(|(i, f)| format!("(def f{i} {f}) (def g{i} (grad f{i}))\n")).collect::<String>()
@@ -1917,8 +1745,6 @@ fn derivative_bounds_hold_every_value_the_rules_give() {
             let Value::Field(gk, _) = gk else { panic!() };
             let t = Tape::new(&d.g, *gk);
             for trial in 0..200 {
-                // Boxes about the origin's planes, so points on them (ties)
-                // are drawn, and boxes anywhere.
                 let (c, w) = if trial % 2 == 0 { ([0.0; 3].map(|_| r.f(-0.3, 0.3)), r.f(0.3, 1.5)) } else { ([r.f(-3.0, 3.0), r.f(-3.0, 3.0), r.f(-3.0, 3.0)], r.f(0.01, 1.0)) };
                 let bx = c.map(|v| ink::interval::I::new(v - w, v + w));
                 let bound = ink::eval::eval_interval(&t, &CTX, bx, None);
@@ -1954,17 +1780,6 @@ fn derivative_bounds_hold_every_value_the_rules_give() {
     }
 }
 
-/// A proven clearance d guarantees a gap of d, whatever the accuracy: the
-/// accuracy only says how fine the search goes, so a gap within about it
-/// of d is unknown, never proven (asking for no point within d less the
-/// accuracy, a gap of 0.06 would prove (clearance a b 0.09) at 0.05).
-/// Boxes 0.04 and 0.06 apart are disproven by a pair closer than 0.09, one
-/// 0.095 apart is proven or unknown, one 0.2 apart proven. A clearance no
-/// larger than the accuracy is asked the same way, no note, its search
-/// refining to a sixteenth of its distance where that is finer than half
-/// the accuracy (it sets its own scale): two prisms from polygons (no
-/// slope bound at their surfaces, so the direct search decides) 0.01 apart
-/// are 0.005 clear, to an accuracy below the gap and to the model's 0.05.
 #[test]
 fn a_proven_clearance_guarantees_its_distance() {
     use ink::claims::Status;
@@ -1984,15 +1799,6 @@ fn a_proven_clearance_guarantees_its_distance() {
     assert!(got[5] == Status::Holds && c[5].1.accuracy == Some(0.05) && c[5].1.note.is_none(), "{c:?}");
 }
 
-/// Drafted faces close together clear by their planes: a drafted polygon's
-/// line wall is its plane, signed and linear, so where both faces cross a
-/// cell the pair's slopes cancel and a gap is proven over cells far coarser
-/// than it. A 2 degree boss in a pocket 0.05 apart is 0.04 clear to 0.002;
-/// one face alone (a block leaning with the boss's +x wall, 0.05 off it
-/// away from its corners) at cells of 0.512. Read as an unsigned distance
-/// signed by another field (a wall's |plane| either side), each face's
-/// slopes would span both signs in a cell it crossed: the pocket unknown at
-/// the cell budget, the one face proven only at 0.008.
 #[test]
 fn drafted_faces_close_together_clear_by_their_planes() {
     use ink::claims::{ClaimOptions, Evidence, Status, run_asserts};
@@ -2006,9 +1812,7 @@ fn drafted_faces_close_together_clear_by_their_planes() {
         (body d (shape block))
         (require pocket (clearance boss cup 0.04) (accuracy 0.002))
         (require face (clearance boss block 0.04) (accuracy 0.002))";
-    let doc = ink::load_str(src, "gap", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-    let ctx = doc.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(doc, ctx);
+    let mut v = view(src);
     let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
     let res = |a: &ink::claims::AssertResult| match &a.check.evidence {
         Evidence::ClearanceSearch { res, .. } => *res,
@@ -2018,11 +1822,6 @@ fn drafted_faces_close_together_clear_by_their_planes() {
     assert!(res(&r.asserts[1]) >= 0.1, "the one face at cells of {}", res(&r.asserts[1]));
 }
 
-/// An overlap is disproven only where the shapes do not meet at all: an
-/// intersection shown no deeper than the accuracy may still be one (a
-/// press fit 0.04 deep at 0.05), so it is unknown. Two boxes face to face
-/// share no point inside both (the bounds split at the face), so they do
-/// not overlap. One 0.2 deep is proven, boxes 0.2 apart disproven.
 #[test]
 fn an_overlap_within_the_accuracy_is_not_disproven() {
     use ink::claims::Status;
@@ -2037,10 +1836,6 @@ fn an_overlap_within_the_accuracy_is_not_disproven() {
     assert_eq!(got, [Status::Unknown, Status::Fails, Status::Holds, Status::Fails], "{c:?}");
 }
 
-/// A clearance of 0 is disjointness: boxes resting face to face are proven
-/// to overlap no deeper than the accuracy (a gap of 0 searched for
-/// directly is never resolved where they touch), and boxes that overlap
-/// deeper are disproven.
 #[test]
 fn a_clearance_of_nothing_is_disjointness() {
     use ink::claims::{ClaimOptions, Status, run_asserts};
@@ -2048,24 +1843,13 @@ fn a_clearance_of_nothing_is_disjointness() {
 (def a (box 20 20 4))
 (require touching (clearance a (move (box 20 20 4) 0 0 4) 0))
 (require overlapping (clearance a (move (box 20 20 4) 0 0 3.7) 0))";
-    let doc = ink::load_str(src, "claims", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-    let ctx = doc.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(doc, ctx);
+    let mut v = view(src);
     let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
     assert_eq!(r.asserts[0].check.status, Status::Holds, "{r:?}");
     assert_eq!(r.asserts[0].check.accuracy, Some(0.05), "{r:?}");
     assert_eq!(r.asserts[1].check.status, Status::Fails, "{r:?}");
 }
 
-/// A lid's skirt, cut level by a half-space just under the box's rim, 0.3
-/// clear of the box's walls, cleared by 0.28. Covering the box, the cells
-/// under the lid's ceiling stay undecided at any size (the skirt's field
-/// there reads the cut plane: 0.1 at points 0.36 from the skirt), so their
-/// volume does not shrink and their count grows 5 to 7 times per halving;
-/// covering the skirt decides it at cells of 0.016. Refining both ways in
-/// step, the search spends this budget covering the box and ends unknown
-/// (with a 0.01 margin, 62 of its 63 s; on a 64 mm box, 104 of 110 s).
-/// Refining the more promising way, it is proven within it.
 #[test]
 fn a_clearance_refines_the_way_round_that_decides() {
     use ink::query::{Verdict, Way, clearance};
@@ -2080,9 +1864,6 @@ fn a_clearance_refines_the_way_round_that_decides() {
         Arc::new(Tape::new(&d.g, f))
     };
     let (bx, sk) = (tape("box"), tape("skirt"));
-    // Each shape's box within the other's grown by the clearance; the claim
-    // either way round (box first, then skirt first), so the deciding way
-    // is first, then second: an order the search followed would fail one.
     let covers_skirt = |swapped| Way { grown: bx.clone(), covered: sk.clone(), lo: [-8.3, -6.3, 6.0], hi: [8.3, 6.3, 9.8], swapped };
     let covers_box = |swapped| Way { grown: sk.clone(), covered: bx.clone(), lo: [-8.0, -6.0, 5.6], hi: [8.0, 6.0, 10.0], swapped };
     for ways in [[covers_skirt(false), covers_box(true)], [covers_box(false), covers_skirt(true)]] {
@@ -2097,9 +1878,6 @@ fn a_clearance_refines_the_way_round_that_decides() {
 fn micron_gaps_prove_with_coarse_cells() {
     use ink::query::Verdict;
     use std::sync::Arc;
-    // A bore of radius 10 and a shaft 5 um smaller: disjoint, proven with
-    // 0.1 mm cells (first-order bounds of the facing surfaces; plain bounds
-    // need cells under 5 um); with the shaft 1 um too big, a witness.
     let tape = |shaft: f64| {
         let src = format!("(def pair (max (subtract (cylinder-z 15 20) (cylinder-z 10 30)) (cylinder-z {shaft} 10)))");
         let (_d, t) = field(&src, "pair");
@@ -2113,27 +1891,19 @@ fn micron_gaps_prove_with_coarse_cells() {
 #[test]
 #[ignore = "slow: owed for a change to sweeps"]
 fn varying_sweeps() {
-    // A circle shrinking from r 4 to 2 along a straight 40 mm path is a
-    // frustum; a twisting 10 x 2 bar keeps its area.
     let path = "(def straight (vec (vec 0 0 0) (vec 0 0 10) (vec 0 0 20) (vec 0 0 40)))";
     let frustum = PI * 40.0 * (16.0 + 8.0 + 4.0) / 3.0;
     let v = volume(&format!("{path}\n(body b (shape (sweep-varying (lambda (s) (circle-2d (mix 4 2 s))) straight (vec 1 0 0))))"), 0.1);
     assert!((v - frustum).abs() < 0.002 * frustum, "frustum {v} vs {frustum}");
-    // A twisting section in a containing circle: the sweep's pieces are
-    // bounded by the sections' proven reach.
     let twisted = |s: &str| format!("{path}\n(body b (shape (sweep-varying (lambda (s) {s}) straight (vec 1 0 0))))");
     let v = volume(&twisted("(max (circle-2d 6) (rotate-z (rect-2d 10 2) (* 90 s)))"), 0.1);
     assert!((v - 800.0).abs() < 0.002 * 800.0, "twisted bar {v}");
-    // Alone it was refused as not proven bounded, until far sectors bounded a value by its growth with the
-    // distance: the twist is proven bounded now, and is the same bar.
     let v = volume(&twisted("(rotate-z (rect-2d 10 2) (* 90 s))"), 0.1);
     assert!((v - 800.0).abs() < 0.002 * 800.0, "twisted bar alone {v}");
 }
 
 #[test]
 fn drafted_rims_are_not_thin() {
-    // A 2 mm wall with 2 degree draft: rays from the rim near its edge exit
-    // through the drafted face; those measure the corner, not the wall.
     let (_d, t) = field(
         "(def ta (tan (deg->rad 2)))
          (def outer (* (cos (deg->rad 2)) (max (- (abs x) 40 (* ta (- z 30))) (- (abs y) 30 (* ta (- z 30))))))
@@ -2150,21 +1920,15 @@ fn promises_never_outlive_the_field_they_were_made_for() {
     use ink::query::Verdict;
     use ink::tape::Op;
     use std::sync::Arc;
-    // Promises in a field (std's primitives make their own too).
     let promises = |src: &str, name: &str| {
         let (_d, t) = field(src, name);
         t.code.iter().filter(|i| matches!(i.op, Op::Lipschitz)).count()
     };
     let kept = |with: &str, without: &str| promises(with, "f") > promises(without, "f");
-    // A rigid warp keeps a promise (its frame moves with the field) ...
     assert!(kept("(def f (move (lipschitz 1 (- x 1)) 3 0 0))", "(def f (move (- x 1) 3 0 0))"));
-    // ... a warp of t to an expression of x, y, z: the spatial
-    // slope gains d/dt dt/dx, which no promise covers. With the promise,
-    // this clearance of 1.9 would be proven against a true gap of 1.6.
     let src = "(def slab (max (warp (lipschitz 1 (- (abs (- x (* 5 (/ t 1s)))) 1)) x y z (* -0.2 x)) (box 100 20 20)))
 (def ball (move (sphere 0.1) 2.2 0 0))";
     assert!(!kept(&src.replace("(def slab", "(def f"), &src.replace("(def slab", "(def f").replace("(lipschitz 1 ", "(+ 0 ")));
-    // A warp of t to t alone keeps it.
     assert!(kept("(def f (warp (lipschitz 1 (- (abs (- x (* 5 (/ t 1s)))) 1)) x y z (* 2 (/ t 1s))))", "(def f (warp (- (abs (- x (* 5 (/ t 1s)))) 1) x y z (* 2 (/ t 1s))))"));
     let (d, _) = field(src, "slab");
     let tape = |n: &str| {
@@ -2177,13 +1941,9 @@ fn promises_never_outlive_the_field_they_were_made_for() {
 
 #[test]
 fn bounds_never_claim_a_box_the_domain_cut() {
-    // A 2 m bar reaches past the window (+-500 mm): its load-time bounds
-    // are all of it, not the box the window cut (which would disprove
-    // (value bx > 900) "exactly"). A shape that is not bounded has none.
     let d = ink::load_str("(import \"std\")\n(def b (bounds (box 2000 10 10)))\n(def bx (nth (nth b 1) 0))\n", "t", Path::new(ROOT)).unwrap();
     let Some(ink::lang::Value::Field(bx, _)) = d.def("bx") else { panic!("no bx") };
     let bx = d.g.as_const(*bx).unwrap();
-    // All of it, tight to within the last pass's cell (1/256 of the box).
     assert!((1000.0..1000.0 + 2.0 * 2000.0 / 256.0).contains(&bx), "{bx}");
     let e = ink::load_str("(import \"std\")\n(def b (bounds (max x (sphere 1e5))))\n(def c (bounds x))\n", "t", Path::new(ROOT)).err().expect("bounds of a half-space");
     assert!(format!("{e:?}").contains("not proven bounded") && format!("{e:?}").contains("line: 3"), "{e:?}");
@@ -2193,13 +1953,6 @@ fn bounds_never_claim_a_box_the_domain_cut() {
 fn promised_threads_prove_clearance_across_their_cut() {
     use ink::query::Verdict;
     use std::sync::Arc;
-    // A tapped hole 0.04 bigger than its screw, both from one promised
-    // thread field T: T >= 0.04 in the nut, T < 0 in the screw. Cells
-    // crossing the thread's atan2 cut have no slope bound from its formula;
-    // the promise bounds T whole, so the 0.02 half-gap proves with 0.02
-    // cells (looking through the promise would leave it unknown).
-    // Turned so no cell centre lies on the cut itself, where even the
-    // centre's value has wide bounds.
     let src = "(def th (rotate-z (thread-iso 3 0.5) 7))
 (def pair (max th (neg (- th 0.04)) (slab-z -0.25 0.25)))";
     let (_d, t) = field(src, "pair");
@@ -2210,10 +1963,6 @@ fn promised_threads_prove_clearance_across_their_cut() {
 
 #[test]
 fn coarse_threads_make_no_promise() {
-    // M1 with pitch 1: the root radius is negative, the flank reaches the
-    // axis and the field jumps there, so no slope bound holds and std
-    // promises none. A promise would certify this cell empty: its centre
-    // sees the root cylinder (+0.04) while a point by the axis is -0.29.
     use ink::interval::I;
     let promised = |t: &Tape| t.ssa.iter().any(|i| matches!(i.op, ink::tape::Op::Lipschitz));
     let (_d, t) = field("(def f (rotate-z (thread-iso 1 1) 40))", "f");
@@ -2224,14 +1973,9 @@ fn coarse_threads_make_no_promise() {
     let lo = ink::centred::centred_lower_max(&[(&t, 0.0)], &CTX, b).unwrap();
     assert!(lo <= q, "lower bound {lo} above f = {q}");
     assert!(!promised(&t));
-    // A fine pitch for its size keeps the promise (the catalog's threads).
     assert!(promised(&field("(def f (thread-iso 3 0.5))", "f").1));
 }
 
-/// A promise made in a function holds for its inputs held fixed, so a
-/// size that reads x, y or z makes none: every promise site in std, with
-/// such a size and with a fixed one. Each would otherwise make a false
-/// promise (|grad| 7.6 and 42 where 1 is promised), trusted by proofs.
 #[test]
 fn std_promises_hold_for_fixed_sizes_only() {
     let promised = |src: &str| field(src, "f").1.ssa.iter().any(|i| matches!(i.op, ink::tape::Op::Lipschitz));
@@ -2251,21 +1995,12 @@ fn std_promises_hold_for_fixed_sizes_only() {
         assert!(promised(&format!("(def f {})", site.replace('R', "2"))), "{site} fixed");
         assert!(!promised(&format!("(def f {})", site.replace('R', w))), "{site} spatial");
     }
-    // A section's size at s (z within the section, warped to s along the path).
     assert!(!promised("(def f (sweep-varying (lambda (s) (circle-2d (mix 1 11 s))) (vec (vec 0 0 0) (vec 0 0 1)) (vec 1 0 0)))"));
-    // t and params are not space: a promise holds for each of their values.
     assert!(promised("(param r 2) (def f (sphere (+ r (/ t 1s))))"));
-    // A value a lambda captured is its input too.
     assert!(!promised(&format!("(fn g (r) ((lambda () (lipschitz 1 (- (len3 x y z) r))))) (def f (g {w}))")));
-    // half-space promises nothing: its slope is exact without one.
     assert!(!promised("(def f (half-space 1 2 3 4))"));
 }
 
-/// The gyroid is divided by its greatest gradient, sqrt(3) k (std.ink
-/// derives it), so its promise of 1 is true and a shell of one is at
-/// least as thick as asked (divided by 1.5 k: slopes up to 1.15, so walls
-/// up to 13% thinner). Gradients sampled over a cell stay within 1,
-/// and reach it where std.ink says (the last point).
 #[test]
 fn lattices_are_divided_by_their_greatest_gradient() {
     let p = 7.0;
@@ -2285,11 +2020,6 @@ fn lattices_are_divided_by_their_greatest_gradient() {
     }
 }
 
-/// std's graded-lattice helpers give a sheet the relative density asked,
-/// measured over two periods each way (whole cells) at res 0.1: within
-/// 0.0003 here (the gyroid at 0.05 and 0.9 too), against the fit's 0.0011
-/// at worst (a gyroid at 0.95). Taking the level for the density, a gyroid
-/// asked 0.3 would be 0.194.
 #[test]
 #[ignore = "slow: owed for a change to std's lattices or to integrals"]
 fn graded_lattices_take_the_density_asked() {
@@ -2300,13 +2030,6 @@ fn graded_lattices_take_the_density_asked() {
     }
 }
 
-/// The false proofs those promises would give, and true controls. A
-/// sphere whose radius reads x (in [1, 19]) and a section tapering 1 to 11
-/// over 1 mm (slope 10) each come 0.2 and 0.11 from a probe, and would be
-/// proven clear by 0.3 and 0.2 with L = 1. A half-space with normal
-/// 2.7e-162 promising |n| from f64 squares, which underflow to 2.2e-162,
-/// would be proven 1.1 clear of a probe 0.99 away. (The probes are
-/// spheres: their promises are the "std" the half-space control lists.)
 #[test]
 fn false_promises_no_longer_prove_clearances() {
     use ink::claims::Status::*;
@@ -2322,18 +2045,10 @@ fn false_promises_no_longer_prove_clearances() {
     );
     let got: Vec<(&str, ink::claims::Status)> = got.iter().map(|(n, c)| (n.as_str(), c.status)).collect();
     assert_eq!(got, vec![("spatial-radius", Fails), ("fixed-radius", Holds), ("taper", Fails), ("straight", Holds), ("half-space", Holds),]);
-    // 2.7e-162 is outside ink's range: unknown, not checked.
     let got = assert_statuses("(import \"std\") (require underflow (clearance (half-space 2.7e-162 0 0 0) (move (sphere 0.01) 1 0 0) 1.1))", Some(0.01));
     assert!(got.len() == 1 && matches!(got[0].1.evidence, ink::claims::Evidence::Outside(_)), "{got:?}");
 }
 
-/// std's primitives over their whole argument domains. sweep-varying
-/// bounds its pieces by the sections' reach, proven over every s (a guess
-/// from 17 samples x 1.25 would cut a section bulging to radius 11 between
-/// samples, radius 1 at each, to 1.9 without a word). A negative scale
-/// keeps the solid's sign (it scales by abs(s)); a capsule with h < 0 spans
-/// h to 0, not collapsing to its far end; a straight pipe's flat ends are not distances to
-/// spheres cut by max (0.55 where the rim is 0.71 away).
 #[test]
 fn std_primitives_hold_over_their_domains() {
     let at = |src: &str, ps: &[[f64; 3]]| {
@@ -2347,7 +2062,6 @@ fn std_primitives_hold_over_their_domains() {
     assert!(reference[1] < 0.0 && reference[2] > 0.0, "{reference:?}");
     assert_eq!(at("(def f (scale (sphere 1) -2))", &[[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [0.0, -1.5, 0.0]]), [-2.0, 1.0, -0.5]);
     assert_eq!(at("(def f (capsule-z -2 1))", &[[0.0, 0.0, 0.0], [0.0, 0.0, -2.0], [0.0, 0.0, 1.0], [0.0, 0.0, -3.5], [2.0, 0.0, -1.0]]), [-1.0, -1.0, 0.0, 0.5, 1.0]);
-    // A straight pipe is an annulus extruded between flat ends, exactly.
     let (_d, pipe) = field("(def f (pipe (vec (vec 1 2 3) (vec 7 -1 5)) 2 1))", "f");
     let (_d, exact) = field("(def f (place (extrude-z (shell (circle-2d 1.5) 1) 0 7) (nth (path-frames (vec (vec 1 2 3) (vec 7 -1 5)) (vec 0 0 1)) 0)))", "f");
     let mut r = Lcg(7);
@@ -2360,10 +2074,6 @@ fn std_primitives_hold_over_their_domains() {
 
 #[test]
 fn coincident_faces_both_form_surface() {
-    // A tagged datum plane on the rectangle's own bottom face: at a point
-    // where rounding makes the rectangle's field exactly 0 and the plane's
-    // -2e-16, the deciding branch is the rectangle. Over a cell of the face
-    // neither branch is ruled out, so both form it.
     let src = "(def rail (max (tag bottom (neg z)) (tag section (warp (extrude-z (move (rect-2d 12 8) 0 4 0) 0 300) y z x))))";
     let (d, t) = field(src, "rail");
     let names = |ids: &[u32]| -> Vec<String> {
@@ -2379,10 +2089,6 @@ fn coincident_faces_both_form_surface() {
     assert_eq!(names(&formed), vec!["bottom", "rail", "section"]);
 }
 
-/// `check` warns only about a name proven to form no surface: a face
-/// thinner than a cell is found (one sample per cell, its centre projected
-/// onto the top or bottom face, never named the 0.5 mm sides of a 350 mm
-/// sheet), and a construction proven covered is not.
 #[test]
 fn thin_faces_form_surface() {
     let src = "(import \"std\")\n\
@@ -2399,12 +2105,6 @@ fn thin_faces_form_surface() {
     assert_eq!(hidden("capped", [-20.0, -20.0, -2.0], [20.0, 20.0, 2.0]), vec!["buried"]);
 }
 
-/// A name that reaches the surface only where it ties with what covers it
-/// (an edge) or weighted out of a blend is not seen forming it, though
-/// intervals keep it on the field's path there: `check` reports it as
-/// undecided. A face it shares with another is seen (coincident_faces).
-/// Scaling either side, or the whole field, by any positive factor changes
-/// none of it: each side's tie is read by its own slope.
 #[test]
 #[ignore = "slow: owed for a change to surface_names (check's unseen-name warning) or to tie slopes"]
 fn edge_only_and_weighted_out_names_are_unseen() {
@@ -2430,10 +2130,6 @@ fn edge_only_and_weighted_out_names_are_unseen() {
     }
 }
 
-/// An unseen name is sought finer in up to 64 of the cells it is on a path
-/// in, spread over them, and says how many: an edge 2 mm long is on a path
-/// in over 64 cells (212 here), and sought finer in 64 of them (a stride of
-/// 4 picked 53).
 #[test]
 fn an_unseen_name_says_in_how_many_cells_it_was_sought() {
     let src = "(import \"std\")\n(body edged (shape (max (tag block (box 10 2 10)) (tag cut (- (+ x z) 10)))))\n";
@@ -2445,9 +2141,6 @@ fn an_unseen_name_says_in_how_many_cells_it_was_sought() {
     assert!(on > 64 && finer == 64, "on a path in {on} cells, sought finer in {finer}");
 }
 
-/// A name's cells searched finer are all those picked on its paths, for it
-/// or for another name: a tag wrapping two unseen edge planes is searched
-/// finer in its parts' cells too, more than the 64 picked for it alone.
 #[test]
 fn an_unseen_names_count_includes_cells_picked_for_others() {
     let src = "(import \"std\")\n(body solid (shape (max (tag block (box 10 10 10)) (tag group (max (tag a (- (+ x z) 10)) (tag b (- (+ x y) 10)))))))\n";
@@ -2461,10 +2154,6 @@ fn an_unseen_names_count_includes_cells_picked_for_others() {
     assert!(finer > 64 && finer >= parts, "group sought finer in {finer}, its parts in up to {parts}");
 }
 
-/// `check`'s hidden-construction warning does not look inside other
-/// bodies: another body used in this one is one construction, under its
-/// own name. A cutter that cuts nothing is still reported, the cutter's
-/// own features are not.
 #[test]
 fn hidden_constructions_stop_at_other_bodies() {
     let src = "(import \"std\")\n\
@@ -2482,30 +2171,15 @@ fn hidden_constructions_stop_at_other_bodies() {
         v.sort();
         v
     };
-    // The cutter forms the pocket; its lug lies outside the block, which
-    // is the cutter's business, not the fitted part's. The gauge and the
-    // inline hole cut nothing.
     assert_eq!(hidden("fitted"), vec!["gauge", "hole"]);
-    // On the cutter itself both of its features form surface.
     assert!(hidden("cutter").is_empty());
 }
 
-/// A claim where surfaces truly touch never resolves; refinement stops at
-/// a floor set by the model's accuracy (half of it; the accuracy is
-/// ACCURACY of the window), landing on it, and the claim is proven to that
-/// accuracy, no finer: finer cells would cost more and say no more. Asked
-/// exactly, the search ends at the first box undecided at the floor (fail
-/// fast: its cells reach the floor, no finer). A given resolution still goes
-/// finer, and a tiny probe's cells follow its region, below the floor.
-/// (Faces that touch where both pieces read one coordinate are split there
-/// and proven exactly; here one reads x as (x + y) - y, sharing nothing.)
 #[test]
 fn touching_surfaces_are_proven_to_the_models_accuracy() {
     use ink::query::{Verdict, prove_empty};
     use ink::ranged::{ProofOptions, prove};
     use std::sync::Arc;
-    // A 1 mm cube seated on a face of a 2 mm one.
-    // Searched in a 100 mm window, to that size's accuracy (5 um).
     let (_, t) = field("(def f (max (box 2 2 2) (warp (move (box 1 1 1) 1.5 0 0) (- (+ x y) y) y z)))", "f");
     let accuracy = 100.0 * ink::lang::ACCURACY;
     let finest = accuracy / 2.0;
@@ -2513,30 +2187,19 @@ fn touching_surfaces_are_proven_to_the_models_accuracy() {
     let (_, shared) = field("(def f (max (box 2 2 2) (move (box 1 1 1) 1.5 0 0)))", "f");
     assert!(matches!(prove_empty(&Arc::new(shared), &CTX, lo, hi, None, finest, 0.0).verdict, Verdict::Proven));
     let tape = Arc::new(t);
-    // The cells it reached and the undecided cell's least side across the
-    // face (y and z, where no clip narrows it), in floors: a cell is not
-    // halved along an axis its question reads not there (one along an
-    // edge of the face), so one of the two may be wider.
     let floors = |p: &ink::ranged::Proof| match p.verdict {
         Verdict::Unknown { cell: Some([a, b]), .. } => [p.res, (b[1] - a[1]).min(b[2] - a[2])].map(|w| (w / finest * 1e6).round() / 1e6),
         _ => panic!("touching faces stay undecided asked exactly: {p:?}"),
     };
     let s = prove_empty(&tape, &CTX, lo, hi, None, finest, 0.0);
     assert!(floors(&s) == [1.0; 2], "lands on the floor: {s:?}");
-    // Asked to the accuracy, they are proven at once, at cells no finer
-    // than half of it, not exactly.
     let opts = ProofOptions { res: None, finest, depth: 0, tol: accuracy, boxes: ink::query::BOXES };
     let p = prove(&tape, &CTX, lo, hi, &opts);
     assert!(p.verdict == Verdict::Proven && !p.exact && p.res >= finest && p.tol == accuracy, "{p:?}");
-    // The default window's floor (0.025 mm) stops the exact search coarser.
     let h0 = prove_empty(&tape, &CTX, lo, hi, None, 1000.0 * ink::lang::ACCURACY / 2.0, 0.0);
     assert_eq!(floors(&h0), [10.0; 2]);
-    // A given resolution (--res) is used as given, below the floor.
     let (v, hr) = empty_at(&tape, &CTX, lo, hi, Some(0.75 * finest));
     assert!(matches!(v, Verdict::Unknown { .. }) && hr == 0.75 * finest, "{v:?} at {hr}");
-    // The cells follow the claim's region, below the floor if the region
-    // is: a 0.03 mm probe seated on the part is searched to cells near 1e-3
-    // mm, no finer.
     let (_, probe) = field("(def f (max (box 2 2 2) (warp (move (box 0.03 0.03 0.03) 1.015 0 0) (- (+ x y) y) y z)))", "f");
     let probe = Arc::new(probe);
     let s = prove_empty(&probe, &CTX, lo, hi, None, finest, 0.0);
@@ -2544,21 +2207,10 @@ fn touching_surfaces_are_proven_to_the_models_accuracy() {
     assert!(matches!(s.verdict, Verdict::Unknown { .. }) && s.res == start && s.res < finest, "{s:?}, start {start}");
 }
 
-/// A narrow gap around material that fills its window (a part modelled in
-/// a snug domain) is halved down to the floor, however many halvings that
-/// takes, and decided. Halving at most six times from 1/32 of the material
-/// would stop at 32 floors, and the accuracy there, 64 floors, is too loose
-/// to give (ranged::within_limit): such claims would be unknown on any
-/// machine (a bench's working-height envelope). Upright, its walls read no
-/// z inside the envelope's span, and the gap is decided as in the plane, at
-/// coarser cells; tilted, they read every axis.
-/// The answer is the same at any thread count.
 #[test]
 fn a_narrow_gap_around_a_whole_part_is_refined_to_the_floor() {
     use ink::ranged::{ProofOptions, prove};
     use std::sync::Arc;
-    // A 14 mm square turned 30 degrees, its corners 0.005 mm inside the
-    // sides of its envelope, in a 24 mm window, to that size's floor.
     let part = "(max (rotate-z (box 14 14 20) 30) (neg (box 19.1344 19.1344 22)))";
     let (lo, hi) = ([-12.0; 3], [12.0; 3]);
     let finest = ink::lang::ACCURACY / 2.0 * 24.0;
@@ -2575,12 +2227,6 @@ fn a_narrow_gap_around_a_whole_part_is_refined_to_the_floor() {
 
 #[test]
 fn face_on_a_grid_plane_keeps_its_area() {
-    // The block's bottom face (z = 0) lies 1e-14 below a plane of the
-    // sampler's grid, as rounding put it under the quadcopter's prop hub.
-    // The cell above owns the face; if the plane missed the cell by
-    // rounding, its area would come out 0 there and every sample would
-    // weigh nothing. The face's area must not depend on where the grid's
-    // planes fall.
     let (_d, t) = field("(def blk (max (- (abs x) 2) (- (abs y) 2) (- (abs (- z 1)) 1)))", "blk");
     let t = std::sync::Arc::new(t);
     let bottom = |z0: f64| -> (f64, usize) {
@@ -2593,11 +2239,6 @@ fn face_on_a_grid_plane_keeps_its_area() {
     let (off, n_off) = bottom(-3.2);
     assert_eq!(n_on, n_off);
     assert!(off > 12.0 && (on - off).abs() < 1e-9, "{on} on a grid plane, {off} off it");
-    // The cell areas the samples weigh are exact: an axis plane through the
-    // centre, h^2; a diagonal one, normal (1,1,0)/sqrt2, a rectangle h x h
-    // sqrt2; x + y + z = 2.5 cuts the corner (1,1,1), a triangle of legs
-    // 0.5, sqrt3/8. An axis plane on a face, or outside it by rounding:
-    // the face's area; clearly outside, none.
     use ink::feature::plane_area_in_cell as area;
     use ink::v3::{scale, unit};
     let (c, z) = ([0.0; 3], [0.0, 0.0, 1.0]);
@@ -2613,9 +2254,6 @@ fn face_on_a_grid_plane_keeps_its_area() {
 fn clearance_bounds_round_outward_at_any_scale() {
     use ink::query::Verdict;
     use std::sync::Arc;
-    // A cube of side r = 2^-600 and the half-space x < r/4 cutting into it:
-    // they overlap. The squared half-widths of the cell underflow to 0, so
-    // a mean value test that read the cell as a point would prove clearance.
     let r = 2f64.powi(-600);
     let src = format!(
         "(def a (- x {q}))
@@ -2639,14 +2277,6 @@ fn clearance_over_ranged_params_grows_its_boxes_outward() {
     use ink::eval::ParamSpans;
     use ink::query::Verdict;
     use std::sync::Arc;
-    // B, the slab between x = H - p and H - 1/32 (H = 2^54, p in [1/8,
-    // 1/4]); A, x > H + 1/16. At p = 3/16, B's point at H - 1/16 and A's
-    // at H + 1/8 are 3/16 apart, under the 1/4 claimed. Over the param's
-    // span, the cell's bound of A taken over the cell grown by 1/4
-    // rounded to nearest, where H + 1/4 rounds to H, would leave A's points
-    // outside it, and the bound prove the clearance. The second, at unit
-    // scale: A from x = 1.2 - 2^-56 (above fl(1.2)), B up to 1 - 2^-60,
-    // under 0.2 apart.
     let cases = [
         (
             "(def a (select (- (- x 18014398509481984) 0.0625) 1 -1)) (def b (max (+ (- x 18014398509481984) 0.03125) (- (- 18014398509481984 x) p) (neg y) (- y 2) (neg z) (- z 2)))",
@@ -2684,9 +2314,6 @@ fn clearance_over_ranged_params_grows_its_boxes_outward() {
 fn witnesses_are_confirmed_with_outward_bounds() {
     use ink::query::Verdict;
     use std::sync::Arc;
-    // (x - c)^2 expanded, with c = 0.3 and fl(c c) above c^2: positive
-    // everywhere in real numbers (by 3.3e-18), but within 1.4e-9 of c its f64
-    // value is often negative. Sample points there are no witnesses.
     let (_d, t) = field("(def f (+ (- (* x x) (* 0.6 x)) 0.09))", "f");
     let (lo, hi) = ([0.3 - 1e-8, 0.0, 0.0], [0.3 + 1e-8, 1e-10, 1e-10]);
     let tape = Arc::new(t);
@@ -2699,17 +2326,11 @@ fn witnesses_are_confirmed_with_outward_bounds() {
     assert!(!matches!(v, Verdict::Disproven { .. }), "{v:?}");
 }
 
-/// A distance's upper bound needs a pair of points confirmed inside the two
-/// solids, whatever the fields' scale. b's field is 1e-12 times a distance,
-/// below 1e-10 near a, which projection alone would take for b's surface:
-/// distance 0 across an 8 mm gap. A target with no inside has no pair.
 #[test]
 fn distance_upper_bounds_hold_at_any_field_scale() {
     let view = |b: &str| {
         let src = format!("(import \"std\")\n(body a (shape (sphere 1)))\n(body b (shape {b}))\n");
-        let doc = ink::load_str(&src, "distance", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-        let ctx = doc.ctx(&[], 0.0).unwrap();
-        let v = ink::view::ModelView::new(doc, ctx);
+        let v = view(&src);
         let (fa, fb) = (v.doc.body("a").unwrap().shape, v.doc.body("b").unwrap().shape);
         (v, fa, fb)
     };
@@ -2722,26 +2343,16 @@ fn distance_upper_bounds_hold_at_any_field_scale() {
         let t = Tape::new(&v.doc.g, f);
         assert!(ink::eval::eval_interval(&t, &CTX, x.map(ink::interval::I::point), None).hi < 0.0, "{x:?}");
     }
-    // b's field touches 0 on the plane x = 5 and is positive elsewhere: no
-    // point of it is inside, and the distance to it is no number.
     let (mut v, fa, fb) = view("(max (abs (- x 5)) (move (box 2 2 2) 5 0 0))");
     let Err(e) = ink::claims::distance(&mut v, fa, fb, ink::claims::ClaimOptions::default()) else { panic!("a distance to no material") };
     assert!(e.message.contains("empty"), "{e:?}");
 }
 
-/// A distance between two bodies has an answer whatever their fields read
-/// away from them. b is a ball in a union with the constant 1 (the
-/// catalog's servos write a missing piece so): 1, with no slope, beyond
-/// 1 mm of it, where no walk from a toward it has a slope to follow. Both
-/// so, the search finds no pair: again from a pair proven inside them
-/// (query::inside_pair).
 #[test]
 fn distance_answers_where_a_field_is_flat_away_from_its_solid() {
     for a in ["(sphere 1)", "(min (sphere 1) 1)"] {
         let src = format!("(import \"std\")\n(body a (shape {a}))\n(body b (shape (min (move (sphere 1) 10 0 0) 1)))\n");
-        let doc = ink::load_str(&src, "flat", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-        let ctx = doc.ctx(&[], 0.0).unwrap();
-        let mut v = ink::view::ModelView::new(doc, ctx);
+        let mut v = view(&src);
         let (fa, fb) = (v.doc.body("a").unwrap().shape, v.doc.body("b").unwrap().shape);
         let tol = v.accuracy();
         let d = ink::claims::distance(&mut v, fa, fb, ink::claims::ClaimOptions::default()).unwrap_or_else(|e| panic!("{a}: {e:?}"));
@@ -2750,25 +2361,17 @@ fn distance_answers_where_a_field_is_flat_away_from_its_solid() {
     }
 }
 
-/// A distance bracket holds where a field is not a distance.
-/// b is a cap over the block a, 0.3 clear of its sides, cut by z < 4.8: on
-/// a's top, where the cap's plate rested, b's field reads the cut plane
-/// (0.2) at points 0.36 from b, and projection onto b there never settles.
-/// That pair is not taken for b's surface (a 0.3 gap reported as 0).
 #[test]
 fn distance_brackets_the_gap_beside_a_cut_plane() {
     let src = "(import \"std\")\n(body a (shape (box 10 10 10)))\n\
                (def cap (subtract (move (box 12.6 12.6 10) 0 0 2) (move (box 10.6 10.6 9) 0 0 0.5)))\n\
                (body b (shape (max cap (- z 4.8))))\n";
-    let doc = ink::load_str(src, "cap", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-    let ctx = doc.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(doc, ctx);
+    let mut v = view(src);
     let (fa, fb) = (v.doc.body("a").unwrap().shape, v.doc.body("b").unwrap().shape);
     let tol = v.accuracy();
     let d = ink::claims::distance(&mut v, fa, fb, ink::claims::ClaimOptions::default()).unwrap();
     let (upper, p, q) = d.upper.expect("a confirmed pair");
     assert!(d.lower <= 0.3 && 0.3 <= upper && upper - d.lower <= tol, "[{}, {upper}] accuracy {tol}", d.lower);
-    // The witnesses are inside their solids, at their surfaces.
     for (f, x) in [(fa, p), (fb, q)] {
         let r = ink::eval::eval_interval(&Tape::new(&v.doc.g, f), &CTX, x.map(ink::interval::I::point), None);
         assert!(r.hi < 0.0 && r.lo > -1e-6, "{x:?}: {r:?}");
@@ -2779,10 +2382,6 @@ fn distance_brackets_the_gap_beside_a_cut_plane() {
 fn simplified_branches_keep_real_arithmetic() {
     use ink::query::Verdict;
     use std::sync::Arc;
-    // s = c = 1 + 2^-27 where x < 0: s^2 - (2 s - 1) - 2^-55 = 2^-54 - 2^-55
-    // > 0 in reals (and 1 - 2^-55 where s = 2). Once a cell picked the
-    // branch, its arithmetic read as constants in floats, rounding e^2 away:
-    // -2^-55, a whole-cell witness.
     let (_d, t) = field("(def s (select x 1.0000000074505806 2))\n(def f (- (- (square s) (- (* 2 s) 1)) 2.7755575615628914e-17))", "f");
     let (v, _) = empty_at(&Arc::new(t), &CTX, [-1.0; 3], [1.0; 3], Some(0.25));
     assert!(!matches!(v, Verdict::Disproven { .. }), "{v:?}");
@@ -2792,7 +2391,6 @@ fn simplified_branches_keep_real_arithmetic() {
 fn proofs_over_regions_no_root_covers_fail_closed() {
     use ink::query::Verdict;
     use std::sync::Arc;
-    // A root whose far corner overflows: no witness at [inf; 3].
     let (_d, all) = field("(def f (- 0 1))", "f");
     match empty_at(&Arc::new(all), &CTX, [1e308; 3], [1.1e308; 3], Some(5e307)).0 {
         Verdict::Disproven { witness, .. } => assert!(witness.iter().all(|x| x.is_finite()), "{witness:?}"),
@@ -2801,35 +2399,24 @@ fn proofs_over_regions_no_root_covers_fail_closed() {
     }
 }
 
-/// The claim runner is a library over a model view: typed answers, the
-/// window rule for shapes not proven bounded, and time spans (the CLI only
-/// prints these).
 #[test]
 fn claims_run_on_a_model_view() {
     use ink::claims::{ClaimOptions, Evidence, Status, run_asserts};
-    // a: a 10 mm cube; b: one sliding along x at 40 mm per unit t; c: a
-    // ball 7.9 mm off a's edge (its box within 6 of a's: a clearance of 6
-    // is not settled by the boxes alone).
     let src = "(import \"std\")\n(body a (shape (box 10 10 10)))\n\
                (body b (shape (move (box 10 10 10) (* 40 (/ t 1s)) 0 0)))\n(body c (shape (move (sphere 2) 12 12 0)))\n\
                (require clear (clearance (shape-of a) (shape-of c) 6))\n(require near (clearance (shape-of a) (shape-of c) 9))\n\
                (require meet (overlaps (shape-of a) (shape-of b)))\n(require slow (value (* (/ t 1s) (/ t 1s)) <= 0.25))\n\
                (require gone (empty (max x (- 600 (abs y)))))\n";
-    let doc = ink::load_str(src, "claims", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-    let ctx = doc.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(doc, ctx);
+    let mut v = view(src);
     let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
     let c: Vec<_> = r.asserts.iter().map(|a| &a.check).collect();
     assert!(c[0].status == Status::Holds && matches!(c[0].evidence, Evidence::ClearanceSearch { verdict: ink::query::Verdict::Proven, .. }), "{:?}", c[0]);
     assert!(c[1].status == Status::Fails && matches!(c[1].evidence, Evidence::ClearanceSearch { pair: Some(_), .. }), "{:?}", c[1]);
     assert!(c[2].status == Status::Holds && matches!(c[2].evidence, Evidence::Overlaps(..)), "{:?}", c[2]);
     assert!(c[3].status == Status::Holds && matches!(c[3].evidence, Evidence::Value(0.0)), "{:?}", c[3]);
-    // Empty in the window, but a half-slab is not proven bounded: unknown.
     assert!(c[4].status == Status::Unknown && c[4].in_window == Some(Status::Holds) && c[4].unbounded, "{:?}", c[4]);
     let count = |s: Status| r.asserts.iter().filter(|a| a.check.status == s).count();
     assert_eq!((count(Status::Holds), count(Status::Fails), count(Status::Unknown)), (3, 1, 1));
-    // Over t in [0, 1], t ranged: b leaves a at t = 0.25 (a moment found
-    // apart), and t^2 passes 0.25.
     assert!(v.set_motion(Some((1.0, 0.0))).is_err());
     v.set_motion(Some((0.0, 1.0))).unwrap();
     let r = run_asserts(&mut v, Some("meet"), false, ClaimOptions::default()).unwrap();
@@ -2837,8 +2424,6 @@ fn claims_run_on_a_model_view() {
     let t = |c: &ink::claims::Check| c.motion.as_ref().and_then(|m| m.motion.t).unwrap_or(f64::NAN);
     assert!(c.status == Status::Fails && matches!(&c.evidence, Evidence::Overlaps(..)) && t(c) > 0.25, "{c:?}");
     let c = &run_asserts(&mut v, Some("slow"), false, ClaimOptions::default()).unwrap().asserts[0].check;
-    // A failure at a sampled moment is a witness (the samples come first),
-    // as one with t ranged is.
     let past = |e: &Evidence| match e {
         Evidence::Value(x) => *x > 0.25,
         Evidence::ValueSpan(s) => s.witness.as_ref().is_some_and(|w| w.1 > 0.25),
@@ -2848,20 +2433,12 @@ fn claims_run_on_a_model_view() {
     assert!(run_asserts(&mut v, Some("missing"), false, ClaimOptions::default()).is_err());
 }
 
-/// Statuses of a model's asserts, in order (a test model in a string), at
-/// cell size `res` if given.
 fn assert_statuses(src: &str, res: Option<f64>) -> Vec<(String, ink::claims::Check)> {
     use ink::claims::{ClaimOptions, run_asserts};
-    let doc = ink::load_str(src, "claims", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-    let ctx = doc.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(doc, ctx);
+    let mut v = view(src);
     run_asserts(&mut v, None, false, ClaimOptions { res, ..ClaimOptions::default() }).unwrap().asserts.into_iter().map(|a| (a.name, a.check)).collect()
 }
 
-/// A copy is integrated in its body's frame only where its placement is
-/// finite numbers over the scope: moved past the floats (e^1000 is inf,
-/// at every value of a ranged param s in 1 .. 2 too), its world field has
-/// no material, so its volume is not its body's.
 #[test]
 fn a_placement_past_the_floats_is_not_integrated_in_its_frame() {
     use ink::claims::Status::*;
@@ -2874,14 +2451,6 @@ fn a_placement_past_the_floats_is_not_integrated_in_its_frame() {
     }
 }
 
-/// Integrals and weighted means over a target's bodies,
-/// against exact answers: a uniform box's centre is proven inside a
-/// slightly larger region and disproven outside it, its mass bracketed;
-/// two densities (two bodies, or one body's density field, placed and
-/// turned) move the centre of mass off the centroid, to 7.5 of 20.
-/// Each part of an integral is measured from its own box: a 0.01 mm shim
-/// beside a 25 mm block holds its volume (0.01) under 0.0105, where cells
-/// sized by the block, sharing one cell budget, read it 0.0124.
 #[test]
 fn an_integral_over_parts_of_mixed_size_resolves_each() {
     let src = "(import \"std\")\n\
@@ -2893,9 +2462,6 @@ fn an_integral_over_parts_of_mixed_size_resolves_each() {
     assert_eq!(got[0].1.status, ink::claims::Status::Holds, "{:?}", got[0].1);
 }
 
-/// A 0.3 mm layer of density (3 g) the first boxes' samples miss is in
-/// their bounds, so the claim is not decided on the samples (0 g, under 1
-/// g).
 #[test]
 fn an_integral_claim_is_not_decided_by_samples_that_miss_a_layer() {
     let src = "(import \"std\")\n\
@@ -2908,13 +2474,6 @@ fn an_integral_claim_is_not_decided_by_samples_that_miss_a_layer() {
 #[test]
 fn integral_and_mean_claims() {
     use ink::claims::{Evidence, Status::*};
-    // A 10 x 20 x 30 box turned 30 degrees about z, centred at (6 12 18),
-    // density 0.002 g/mm^3: volume 6000, mass 12 g. Two 10 mm cubes side
-    // by side along x, densities 3 and 1 (x 0.001): centre of mass x = (3 5 + 1 15) / 4 =
-    // 7.5, centroid 10. The same as one 20 mm block with a density field,
-    // and that block turned half a turn about z and moved 100 along x:
-    // 100 - 7.5 = 92.5. A 10 mm cube with only (attr material "pla") has
-    // pla's density, 0.00124: 1.24 g.
     let src = "(import \"std\")\n\
                (body blk (shape (move (rotate-z (box 10 20 30) 30) 6 12 18)) (attr density .002g/mm3))\n\
                (require x-in (mean blk x < 6.2))\n(require x-in-above (mean blk x > 5.8))\n(require x-out (mean blk x < 5.8))\n\
@@ -2956,15 +2515,10 @@ fn integral_and_mean_claims() {
             ("pla-out", Fails),
         ]
     );
-    // Every side of a square about the centre is claimed: a side moved to
-    // 0.2 short of the centre fails, the others hold.
     let Evidence::Mean { means, .. } = &got[3].1.evidence else { panic!("{:?}", got[3]) };
     assert_eq!(means.iter().map(|m| m.1).collect::<Vec<_>>(), vec![Holds, Holds, Holds, Holds]);
     let Evidence::Mean { means, .. } = &got[4].1.evidence else { panic!("{:?}", got[4]) };
     assert_eq!(means.iter().map(|m| m.1).collect::<Vec<_>>(), vec![Holds, Holds, Fails, Holds]);
-    // What decided them: their proven bounds, refined until they did; the
-    // estimates shown, of the exact centre and of the weight (the volume, or
-    // mass), each to 1%.
     for (name, c) in &got {
         let exact = match name.as_str() {
             "x-in" | "x-in-above" | "x-out" => (6.0, 6000.0),
@@ -2980,17 +2534,6 @@ fn integral_and_mean_claims() {
     }
 }
 
-/// What an integral or a mean cannot answer, it says: a shape not proven
-/// bounded (a slab) has an integral's lower bound where the integrand is
-/// at least 0 everywhere, and else no bounds. A mean exists only where the
-/// weight's integral is proven finite and positive and the moment's
-/// finite: not over a slab (its weight, proven above 0, is infinite), nor
-/// a target with no material (an empty assembly, whose integrals are
-/// exactly 0, as many as the fields), nor with a weight unbounded near its
-/// material (1 / x^2 over a 2 mm box from x = 0). (attr NAME) needs a body
-/// that has it, and every body gives as many fields. At 5 mm cells (a 100th
-/// of the window: the slab is 20 thick), so nothing is refined; the box at
-/// 0.2 mm.
 #[test]
 fn integral_and_mean_claims_say_what_they_cannot_answer() {
     use ink::claims::{Check, Evidence, Status::*};
@@ -3000,14 +2543,11 @@ fn integral_and_mean_claims_say_what_they_cannot_answer() {
                (assembly none)\n(require none-mass (integral none 1 < -1))\n(require none-moments (integral none (vec x y) <= 0))\n\
                (require none-mean (mean none x < 1))\n";
     let got = assert_statuses(src, Some(5.0));
-    // With no material there is nothing to refine: a res of no size (or
-    // below 0) must not refine without end.
     for res in [0.0, -1.0] {
         let empty = assert_statuses("(body b (shape 1))\n(require a (mean b x < 1))\n(require v (integral b 1 > 1))\n", Some(res));
         let s: Vec<_> = empty.iter().map(|(n, c)| (n.as_str(), c.status)).collect();
         assert_eq!(s, vec![("a", Unknown), ("v", Fails)], "res {res}");
     }
-    // Of a shape not proven bounded nothing is estimated.
     let s: Vec<_> = got.iter().map(|(n, c)| (n.as_str(), c.status, c.unbounded)).collect();
     assert_eq!(
         s,
@@ -3038,10 +2578,8 @@ fn integral_and_mean_claims_say_what_they_cannot_answer() {
     assert!(e.contains("is a field, with no attributes"), "{e}");
     let e = err("(body b (shape (sphere 3)) (attr density .002g/mm3))\n(require a (integral b (attr mass) > 0))");
     assert!(e.contains("'b' has no attr 'mass'") && e.contains("its attrs: density"), "{e}");
-    // A density is g/mm^3: one in kg/m^3 or g/cm^3, unsaid, is refused.
     let e = err("(body b (shape (sphere 3)) (attr density 1270g/mm3))");
     assert!(e.contains("write 1270kg/m3") && e.contains("1270g/cm3"), "{e}");
-    // So is a material's, from a record.
     let dir = crate::common::Scratch::new("material-density");
     std::fs::write(dir.join("m.json"), r#"{"E": 2100, "density": 1270}"#).unwrap();
     let e = format!("{:?}", ink::load_str("(body b (shape (- x 1)) (attr material (read-json \"m.json\")))", "m", &dir).err().expect("refused"));
@@ -3060,12 +2598,6 @@ fn integral_and_mean_claims_say_what_they_cannot_answer() {
     assert!(e.contains("is 1 field for 'pair/a' but 2 fields for 'pair/b'"), "{e}");
 }
 
-/// Over a ranged param or a time span, an integral claim's bounds hold at
-/// every value; where they cannot decide it, the scope is halved, and a
-/// failure found at a piece's middle is a witness: a box's centre moves
-/// to x = 5 + off over off in [0, 4], another's to 10 t over t in [0, 1]
-/// (it only moves rigidly: its mean is proven over the motion), a third
-/// grows with t. At 0.5 mm cells.
 #[test]
 #[ignore = "slow: owed for a change to integral claims over ranged params or t"]
 fn integral_claims_split_their_scope() {
@@ -3074,9 +2606,7 @@ fn integral_claims_split_their_scope() {
                (require fails-past-the-middle (mean b x < 7.5))\n\
                (body m (shape (move (box 10 10 10) (* 10 (/ t 1s)) 0 0)))\n(require moving-holds (mean m x < 10.5))\n\
                (body g (shape (box (+ 10 (* 10 (/ t 1s))) 10 10)))\n(require growing-holds (mean g x < 0.5))\n";
-    let doc = ink::load_str(src, "scope.ink", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-    let ctx = doc.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(doc, ctx);
+    let mut v = view(src);
     let spans = v.declared_spans().unwrap();
     v.set_param_spans(&spans).unwrap();
     let sampled = |c: &ink::claims::Check| match &c.evidence {
@@ -3085,18 +2615,9 @@ fn integral_claims_split_their_scope() {
     };
     let opts = ClaimOptions { res: Some(0.5), ..ClaimOptions::default() };
     let run = |v: &mut ink::view::ModelView, name: &str| run_asserts(v, Some(name), false, opts).unwrap().asserts.remove(0).check;
-    // Fails for off from 2.5 (the mean 7.5), not at the scope's middle
-    // (off = 2): found at the first value sampled there whose bounds show
-    // it (one a hair past 2.5 is too near the limit for them to decide).
     let c = run(&mut v, "fails-past-the-middle");
     let s = sampled(&c);
     assert!(c.status == Fails && c.ranged.len() == 1 && s.failing.as_ref().is_some_and(|w| w.len() == 1 && w[0].1 > 2.5 && w[0].1 <= 3.0), "{c:?}");
-    // Over a motion, a body that only moves rigidly has its own frame's
-    // integrals carried by its placement: its mean is 10 t, proven below
-    // 10.5 at every moment (ink-lang carried.rs). One that grows has
-    // no such form: it holds at every moment read, and what lies between
-    // them is not shown, so it is not settled, saying so (never a yes from
-    // the moments).
     v.set_motion(Some((0.0, 1.0))).unwrap();
     let c = run(&mut v, "moving-holds");
     assert!(c.status == Holds && c.accuracy.is_some() && c.motion.as_ref().is_some_and(|m| m.bound && m.rigid), "{c:?}");
@@ -3104,16 +2625,6 @@ fn integral_claims_split_their_scope() {
     assert!(c.status == Unknown && c.motion.as_ref().is_some_and(|m| !m.bound && !m.rigid && m.between.is_some()), "{c:?}");
 }
 
-/// Over a motion, an integral or a mean of a body that only moves rigidly
-/// (a move, a turn, an instance's placement, each an isometry at every
-/// moment) is its own frame's integrals carried by its placement, bounded
-/// with t ranged: proven, or failing at a moment every moment near which
-/// fails. A bar turned about z by 90 t has its centre at 5 cos(90 t): above
-/// -0.01 at every moment, above 1 not past t = 0.87. A post and a crank
-/// turning beside it have their centre of mass at 18.93 + 9.18 cos(90 t),
-/// over 25 at the start. What is not so stays not settled: x^2 is not
-/// carried by a placement, and two boxes moving apart, a box stretched
-/// with t, a body mirrored as it moves are not one shape moved rigidly.
 #[test]
 fn integrals_of_a_body_that_only_moves_rigidly_are_carried_by_its_placement() {
     use ink::claims::{ClaimOptions, Status::*, run_asserts};
@@ -3130,9 +2641,7 @@ fn integrals_of_a_body_that_only_moves_rigidly_are_carried_by_its_placement() {
                (require apart (mean (min (box 2 2 2) (move (box 2 2 2) (* 10 (/ t 1s)) 0 0)) x < 5.5))\n\
                (require stretched (mean (warp (box 2 2 2) (/ x (+ 1 (/ t 1s))) y z) x < 1))\n\
                (require mirrored (mean (mirror-x (move (box 2 2 2) (* 3 (/ t 1s)) 0 0)) x < 1))\n";
-    let doc = ink::load_str(src, "rigid.ink", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-    let ctx = doc.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(doc, ctx);
+    let mut v = view(src);
     v.set_motion(Some((0.0, 1.0))).unwrap();
     let got: Vec<(String, ink::claims::Check)> = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap().asserts.into_iter().map(|a| (a.name, a.check)).collect();
     let rigid = |c: &ink::claims::Check| c.motion.as_ref().is_some_and(|m| m.rigid && m.bound);
@@ -3148,19 +2657,6 @@ fn integrals_of_a_body_that_only_moves_rigidly_are_carried_by_its_placement() {
     assert_eq!(got.len(), 9);
 }
 
-/// A body's placement and integrand read in its own frame are their
-/// numbers in real arithmetic, and read so only where every number is
-/// finite and every divisor apart from 0; and every part's shape is proven
-/// bounded, whatever its integrand. Each of these was once a proven wrong
-/// answer. (1e16 + 1) - 1e16 is 1, and 49 (x / 49) - x is 0: not decided
-/// from the floats; a stretch by 1.5 written as 1e16 x + 0.5 x - 1e16 x is
-/// no rotation; moves by 1e16, 1 and -1e16 put a turning box's centre at 1.
-/// A term times a pole less the same term is no 0 where the pole is
-/// infinite (at t = 0.5), in an integrand or a warp; an integrand of 0 over
-/// a half-space shows nothing. None is a yes; the one the rigid path can
-/// decide, a mean of x + 1 of a box at 5 + 10 t, fails. At 1 mm cells (the
-/// claims the rigid path leaves are measured at moments, which finer cells
-/// slow to a minute).
 #[test]
 fn rigid_measures_read_real_numbers_finite_terms_and_bounded_shapes() {
     use ink::claims::{ClaimOptions, Status::*, run_asserts};
@@ -3177,9 +2673,7 @@ fn rigid_measures_read_real_numbers_finite_terms_and_bounded_shapes() {
                (require pole-warp (volume slab < 10))\n(require pole-thick (min-thickness slab > 1.5) (res 0.25))\n\
                (def half (move x (* 10 (/ t 1s)) 0 0))\n\
                (require zero (integral half 0 < 1))\n(require cancelled (integral half (- x x) < 1))\n";
-    let doc = ink::load_str(src, "real.ink", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-    let ctx = doc.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(doc, ctx);
+    let mut v = view(src);
     v.set_motion(Some((0.0, 1.0))).unwrap();
     let got: Vec<(String, ink::claims::Check)> =
         run_asserts(&mut v, None, false, ClaimOptions { res: Some(1.0), ..ClaimOptions::default() }).unwrap().asserts.into_iter().map(|a| (a.name, a.check)).collect();
@@ -3192,18 +2686,6 @@ fn rigid_measures_read_real_numbers_finite_terms_and_bounded_shapes() {
     }
 }
 
-/// Integrals over bodies whose placements move over the scope are taken in
-/// each body's own frame: its shape stays put, the motion
-/// enters only the integrands, and the placement's determinant scales the
-/// result. The desk lamp (examples/desk-lamp.ink) with its arm and head
-/// swung about the post through any angle: its mass (2747.2 g by hand)
-/// reads no swing, so one descent bounds it (in the world, each piece of
-/// the swing smeared the head over its sweep: unknown after 64 pieces);
-/// the long-armed lamp's centre of mass circles the post at radius 92.97,
-/// past the octagon's apothem 69.29 along every normal it faces: disproven
-/// at the scope's centre, swing 180. A turn of 30 degrees is floats, which
-/// no rotation is: composed with the swing, a 10 mm cube's moment of z
-/// about its lift of 50 (50000 at every swing) is bounded by one descent.
 #[test]
 #[ignore = "slow: owed for a change to integrals over moving bodies or placements"]
 fn integrals_over_moving_bodies_are_taken_in_their_frames() {
@@ -3227,9 +2709,7 @@ fn integrals_over_moving_bodies_are_taken_in_their_frames() {
                (body cube (shape (box 10 10 10)))\n\
                (assembly tilted (instance c cube (at (rot-z swing) (rot-x 30) (move 0 0 50))))\n\
                (require tilted-z (integral tilted z > 45000))\n";
-    let doc = ink::load_str(src, "frames.ink", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-    let ctx = doc.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(doc, ctx);
+    let mut v = view(src);
     let spans = v.declared_spans().unwrap();
     v.set_param_spans(&spans).unwrap();
     let got: Vec<(String, ink::claims::Check)> = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap().asserts.into_iter().map(|a| (a.name, a.check)).collect();
@@ -3239,8 +2719,6 @@ fn integrals_over_moving_bodies_are_taken_in_their_frames() {
     };
     let statuses: Vec<(&str, ink::claims::Status)> = got.iter().map(|(n, c)| (n.as_str(), c.status)).collect();
     assert_eq!(statuses, vec![("mass", Holds), ("long-stands", Fails), ("tilted-z", Holds)]);
-    // Taken in the bodies' frames, what they read does not read the swing:
-    // one estimate each, about the exact values.
     let (mass, sampled) = integral(&got[0].1);
     assert!(sampled.is_none() && (mass - 2747.2).abs() < 0.01 * 2747.2, "{mass:?} {sampled:?}");
     let (z, sampled) = integral(&got[2].1);
@@ -3249,19 +2727,11 @@ fn integrals_over_moving_bodies_are_taken_in_their_frames() {
     assert!(s.failing.is_some(), "{s:?}");
 }
 
-/// A placement in a body's frame reads what the evaluator reads. An
-/// expression of constants and fixed params is its f64 value: (- (+ p 1) p)
-/// with p = 1e16 is 0, so a unit cube moved up by it, and swung, has its
-/// centre at z = 0 (read as real arithmetic, 1). An exact turn adds no
-/// error: half a cube moved along x by a ranged p lies below z = 0, and the
-/// jump there (an unbounded slope) still bounds it to 0.5.
 #[test]
 fn integrals_in_frames_read_placements_as_the_evaluator_does() {
     use ink::claims::{ClaimOptions, Evidence, Status::*, run_asserts};
     let run = |src: &str| {
-        let doc = ink::load_str(src, "placed.ink", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-        let ctx = doc.ctx(&[], 0.0).unwrap();
-        let mut v = ink::view::ModelView::new(doc, ctx);
+        let mut v = view(src);
         let spans = v.declared_spans().unwrap();
         v.set_param_spans(&spans).unwrap();
         run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap().asserts.into_iter().map(|a| (a.name, a.check)).collect::<Vec<_>>()
@@ -3278,17 +2748,11 @@ fn integrals_in_frames_read_placements_as_the_evaluator_does() {
     assert!(got[0].1.status == Holds && (integrals[0].0 - 0.5).abs() < 0.01, "{got:?}");
 }
 
-/// An integral claim stops where the bounds proven so far decide it, and
-/// reports the estimate there: a sphere's volume (4189 mm^3) claimed under
-/// 10000 is decided on coarser boxes than one claimed under 4250, which
-/// goes on to the mass's 2%; both hold, with the estimate as the value.
 #[test]
 fn an_integral_claim_stops_where_its_bounds_decide_it() {
     use ink::claims::{ClaimOptions, Evidence, Status::Holds, run_asserts};
     let src = "(import \"std\")\n(body b (shape (sphere 10)))\n(require far (integral b 1 < 10000))\n(require near (integral b 1 < 4250))\n";
-    let doc = ink::load_str(src, "stops.ink", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-    let ctx = doc.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(doc, ctx);
+    let mut v = view(src);
     let got = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap().asserts;
     let res: Vec<f64> = got
         .iter()
@@ -3303,8 +2767,6 @@ fn an_integral_claim_stops_where_its_bounds_decide_it() {
     assert!(res[0] > res[1], "far stopped at boxes of {}, near at {}", res[0], res[1]);
 }
 
-/// Each assert knows the file and line it is written in, so the runner can
-/// check a file's own claims and leave its imports' to their files.
 #[test]
 fn asserts_know_their_file() {
     use ink::claims::{ClaimOptions, Status, run_asserts};
@@ -3325,10 +2787,6 @@ fn asserts_know_their_file() {
     assert!(r.asserts.len() == 2 && r.asserts.iter().any(|a| a.check.status != Status::Holds) && r.imported_not_run.is_none());
 }
 
-/// An ASCII STL is read strictly: a vertex that is not three numbers, a
-/// facet cut short, or a file ending inside one is an error at its line
-/// (a dropped vertex would shift every triangle after it); a mesh of only
-/// degenerate triangles is an error, not a panic.
 #[test]
 fn stl_input_is_read_strictly() {
     let facet = |v: [&str; 3]| format!("facet normal 0 0 0\n outer loop\n  vertex {}\n  vertex {}\n  vertex {}\n endloop\nendfacet\n", v[0], v[1], v[2]);
@@ -3360,8 +2818,6 @@ fn stl_input_is_read_strictly() {
     std::fs::write(dir.join("point.stl"), format!("solid p\n{}endsolid p\n", facet(["1 1 1", "1 1 1", "1 1 1"]))).unwrap();
     let e = ink::load_str("(def m (import-stl \"point.stl\" (res 0.5)))", "t", &dir).err().unwrap();
     assert!(e.message.contains("STL has no triangles of nonzero area (1 degenerate facet)"), "{e:?}");
-    // An import inside a function reads the mesh beside its definition,
-    // even when the caller has a degenerate mesh of the same name.
     std::fs::create_dir_all(dir.join("lib")).unwrap();
     std::fs::write(dir.join("lib/point.stl"), tet("0 0 1")).unwrap();
     std::fs::write(dir.join("lib/part.ink"), r#"(fn part () (import-stl "point.stl" (res 0.5)))"#).unwrap();
@@ -3369,7 +2825,6 @@ fn stl_input_is_read_strictly() {
     assert_eq!(d.g.grids.len(), 1);
 }
 
-/// A binary STL of these triangles.
 fn write_stl(path: &Path, tris: &[[[f32; 3]; 3]]) {
     let mut b = vec![0u8; 80];
     b.extend((tris.len() as u32).to_le_bytes());
@@ -3381,20 +2836,11 @@ fn write_stl(path: &Path, tris: &[[[f32; 3]; 3]]) {
     std::fs::write(path, b).unwrap();
 }
 
-/// The cube 0..10, outward-facing.
-fn cube_tris() -> Vec<[[f32; 3]; 3]> {
-    box_tris([0.0; 3], [10.0; 3])
-}
-
-/// The box lo..hi, outward-facing.
 fn box_tris(lo: [f32; 3], hi: [f32; 3]) -> Vec<[[f32; 3]; 3]> {
     let v = |i: usize| -> [f32; 3] { std::array::from_fn(|a| if (i >> a) & 1 == 1 { hi[a] } else { lo[a] }) };
     [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]].iter().flat_map(|q| [[v(q[0]), v(q[1]), v(q[2])], [v(q[0]), v(q[2]), v(q[3])]]).collect()
 }
 
-/// The boxes -2..0 and 0..2 by -1..1 by -1..1, outward-facing, their
-/// shared face split along one diagonal in the first and the other in the
-/// second.
 fn adjacent_cubes() -> Vec<[[f32; 3]; 3]> {
     let mut t = box_tris([-2.0, -1.0, -1.0], [0.0, 1.0, 1.0]);
     t.extend(box_tris([0.0, -1.0, -1.0], [2.0, 1.0, 1.0]).into_iter().filter(|t| t.iter().any(|v| v[0] != 0.0)));
@@ -3403,24 +2849,18 @@ fn adjacent_cubes() -> Vec<[[f32; 3]; 3]> {
     t
 }
 
-/// The signed distance to the box lo..hi, in floats.
 fn box_distance(p: [f64; 3], lo: [f64; 3], hi: [f64; 3]) -> f64 {
     let q: [f64; 3] = std::array::from_fn(|a| (lo[a] - p[a]).max(p[a] - hi[a]));
     let out = q.iter().map(|v| v.max(0.0).powi(2)).sum::<f64>().sqrt();
     out + q[0].max(q[1]).max(q[2]).min(0.0)
 }
 
-/// A closed mesh is sampled as the signed distance to the solid it
-/// encloses, sides by parity: whichever way its facets face, a turned
-/// solid's slanted faces, and two bodies sharing a face (parity cancels the
-/// face's two sheets, the distance still counts them).
 #[test]
 fn a_meshs_samples_are_its_solids_signed_distance() {
     use ink::grid::MeshDistance;
     let tris = |t: &[[[f32; 3]; 3]]| -> Vec<[[f64; 3]; 3]> { t.iter().map(|t| t.map(|v| v.map(|c| c as f64))).collect() };
     let mut flipped = box_tris([-1.0; 3], [1.0; 3]);
     flipped.iter_mut().for_each(|t| t.swap(1, 2));
-    // An octahedron turned off the axes: inside where |u| + |v| + |w| < 1.
     let (c, s) = (0.8f64, 0.6f64);
     let rot = |q: [f64; 3]| [c * q[0] - s * q[1], s * c * q[0] + c * c * q[1] - s * q[2], s * s * q[0] + s * c * q[1] + c * q[2]];
     let unrot = |q: [f64; 3]| [c * q[0] + s * c * q[1] + s * s * q[2], -s * q[0] + c * c * q[1] + s * c * q[2], -s * q[1] + c * q[2]];
@@ -3455,15 +2895,12 @@ fn a_meshs_samples_are_its_solids_signed_distance() {
             assert!((v - d).abs() <= 1e-9, "{name}: sample {v} at {p:?}, distance {d}");
         }
     }
-    // Closed: every edge in an even number of triangles (a doubled facet
-    // keeps it so); a missing facet does not.
     let mut t = box_tris([-1.0; 3], [1.0; 3]);
     assert!(MeshDistance::new(&tris(&t[..11])).odd_edges() > 0);
     t.extend([t[0], t[0]]);
     assert_eq!(MeshDistance::new(&tris(&t)).odd_edges(), 0);
 }
 
-/// The distance from p to triangle t, from its plane and its edges.
 fn tri_dist(p: [f64; 3], t: &[[f64; 3]; 3]) -> f64 {
     let sub = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] { std::array::from_fn(|k| a[k] - b[k]) };
     let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
@@ -3474,14 +2911,11 @@ fn tri_dist(p: [f64; 3], t: &[[f64; 3]; 3]) -> f64 {
     if inside { (dot(n, sub(t[0], p)) / dot(n, n).sqrt()).abs() } else { edges }
 }
 
-/// Claims on an imported mesh are measured on its samples: they hold or
-/// fail as estimates (no accuracy), and name what was sampled, at what spacing, with the
-/// error measured (no bound: sampled in floats).
 #[test]
 fn claims_on_an_import_are_measured_on_its_samples() {
     use ink::claims::{ClaimOptions, Status, run_asserts};
     let dir = crate::common::Scratch::new("import");
-    let cube = cube_tris();
+    let cube = box_tris([0.0; 3], [10.0; 3]);
     write_stl(&dir.join("cube.stl"), &cube);
     write_stl(&dir.join("open.stl"), &cube[..11]);
     let src = "(import \"std\")\n(body c (shape (import-stl \"cube.stl\" (res 0.5))))\n\
@@ -3501,7 +2935,6 @@ fn claims_on_an_import_are_measured_on_its_samples() {
     let ctx = doc.ctx(&[], 0.0).unwrap();
     let mut v = ink::view::ModelView::new(doc, ctx);
     let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
-    // Each status, and whether it is an estimate (no accuracy).
     let got: Vec<(&str, Status, bool)> = r.asserts.iter().map(|a| (a.name.as_str(), a.check.status, a.check.asked.is_none())).collect();
     use Status::*;
     assert_eq!(
@@ -3518,8 +2951,6 @@ fn claims_on_an_import_are_measured_on_its_samples() {
             ("plain", Holds, false),
         ]
     );
-    // What each read: the mesh, its spacing, and the deviation measured at
-    // probes, below what a 1-Lipschitz field's samples can be off by.
     let s = &r.asserts[0].check.inexact.samples;
     assert!(s.len() == 1 && s[0].what == "cube.stl" && s[0].kind == "mesh" && s[0].res == 0.5 && s[0].band.is_none(), "{s:?}");
     let (measured, probes) = s[0].measured.unwrap();
@@ -3529,10 +2960,6 @@ fn claims_on_an_import_are_measured_on_its_samples() {
     assert!(r.asserts[8].check.inexact.samples.is_empty());
 }
 
-// ---------------------------------------------------------------- ranged params (tolerances)
-
-/// A model, viewed with these params ranged over these bands (each param's
-/// value at the middle of its band).
 fn ranged_view(src: &str, bands: &[(&str, f64, f64)]) -> ink::view::ModelView {
     let d = ink::load_str(&format!("(import \"std\")\n{src}"), "test", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
     let mut ctx = d.ctx(&[], 0.0).unwrap();
@@ -3545,7 +2972,6 @@ fn def_field(v: &ink::view::ModelView, name: &str) -> u32 {
     f
 }
 
-/// The disproof's witness point and params (by name), from its evidence.
 fn witness_of(v: &ink::view::ModelView, c: &ink::claims::Check) -> ([f64; 3], Vec<(String, f64)>) {
     use ink::claims::Evidence;
     use ink::query::Verdict;
@@ -3560,7 +2986,6 @@ fn witness_of(v: &ink::view::ModelView, c: &ink::claims::Check) -> ([f64; 3], Ve
     (w, ps.into_iter().map(|(k, x)| (v.doc.params[k as usize].name.clone(), x)).collect())
 }
 
-/// A field's value at a point with the params at these values (unranged).
 fn value_at(v: &ink::view::ModelView, f: u32, p: [f64; 3], params: &[(String, f64)]) -> f64 {
     let mut ctx = Ctx::new(v.ctx.t, v.ctx.params.clone());
     for (n, x) in params {
@@ -3569,8 +2994,6 @@ fn value_at(v: &ink::view::ModelView, f: u32, p: [f64; 3], params: &[(String, f6
     eval_point(&Tape::new(&v.doc.g, f), &ctx, p)
 }
 
-/// A claim checked exactly (accuracy 0): these tests are of the ranged
-/// params' witnesses and bounds, whatever the accuracy.
 fn check(v: &mut ink::view::ModelView, c: ink::lang::Claim) -> ink::claims::Check {
     ink::claims::check(v, c, None, ink::claims::ClaimOptions { accuracy: Some(0.0), ..Default::default() }).unwrap()
 }
@@ -3583,16 +3006,11 @@ const FIT: &str = "(param shaft-d 8) (param bore-d 8.2)
 fn a_fit_is_proven_over_its_tolerances_or_fails_inside_them() {
     use ink::claims::Status;
     use ink::lang::Claim;
-    // Shaft 7.95..8.05 in a bore 8.15..8.25: the radial gap is at least
-    // (8.15 - 8.05) / 2 = 0.05 for every pair of sizes.
     let mut v = ranged_view(FIT, &[("shaft-d", 7.95, 8.05), ("bore-d", 8.15, 8.25)]);
     let (shaft, sleeve) = (def_field(&v, "shaft"), def_field(&v, "sleeve"));
     assert_eq!(check(&mut v, Claim::Clearance(shaft, sleeve, 0.04)).status, Status::Holds);
     let both = v.doc.g.max(shaft, sleeve);
     assert_eq!(check(&mut v, Claim::Empty(both)).status, Status::Holds);
-    // A bore 8.00..8.10: the gap is 0.025 at the middle sizes, but a 8.05
-    // shaft in an 8.00 bore interferes by 0.025. A witness: params in their
-    // bands, the point inside both.
     let mut v = ranged_view(FIT, &[("shaft-d", 7.95, 8.05), ("bore-d", 8.0, 8.1)]);
     let both = v.doc.g.max(shaft, sleeve);
     let c = check(&mut v, Claim::Empty(both));
@@ -3601,15 +3019,11 @@ fn a_fit_is_proven_over_its_tolerances_or_fails_inside_them() {
     let get = |n: &str| ps.iter().find(|p| p.0 == n).unwrap().1;
     assert!((7.95..=8.05).contains(&get("shaft-d")) && (8.0..=8.1).contains(&get("bore-d")), "{ps:?}");
     assert!(value_at(&v, shaft, w, &ps) < 0.0 && value_at(&v, sleeve, w, &ps) < 0.0, "{w:?} {ps:?}");
-    // The same clearance claim fails too, with a pair at one pair of sizes.
     let c = check(&mut v, Claim::Clearance(shaft, sleeve, 0.01));
     assert_eq!(c.status, Status::Fails, "{c:?}");
-    // At the values alone (8 in 8.2) it would have passed.
     let mut nominal = ranged_view(FIT, &[]);
     let both = nominal.doc.g.max(shaft, sleeve);
     assert_eq!(check(&mut nominal, Claim::Empty(both)).status, Status::Holds);
-    // To an accuracy: an interference of 0.025 is within 0.05, beyond 0.01,
-    // whose witness's cube of half-side 0.01 is inside both at its sizes.
     let both = v.doc.g.max(shaft, sleeve);
     let to = |v: &mut ink::view::ModelView, t: f64| {
         ink::claims::check(v, Claim::Disjoint(shaft, sleeve), None, ink::claims::ClaimOptions { accuracy: Some(t), ..Default::default() }).unwrap()
@@ -3633,17 +3047,12 @@ fn ranged_values_fail_inside_their_ranges_not_only_at_corners() {
     let v = ranged_view("(param p 0) (def sq (square p)) (def lifted (+ (square p) 0.3)) (def pp (* p p))", &[("p", -1.0, 1.0)]);
     let opts = v.proof_options(None, 0.0);
     let tape = |n: &str| Tape::new(&v.doc.g, def_field(&v, n));
-    // p^2 >= 0.25 holds at both ends of [-1, 1], and fails at p = 0.
     let r = value_span(&tape("sq"), &v.ctx, [0.0; 3], ink::ranged::Comparison::exact(Cmp::Ge, 0.25), &opts);
     assert!(r.status == Status::Disproven && r.witness.as_ref().is_some_and(|(at, x)| at.params[0].1.abs() < 0.5 && *x < 0.25), "{r:?}");
     assert_eq!(value_span(&tape("lifted"), &v.ctx, [0.0; 3], ink::ranged::Comparison::exact(Cmp::Ge, 0.25), &opts).status, Status::Proven);
-    // p p < 4 on [1, 3]: the same param twice is the same value (9 at p = 3).
     let w = ranged_view("(param p 2) (def pp (* p p))", &[("p", 1.0, 3.0)]);
     let r = value_span(&Tape::new(&w.doc.g, def_field(&w, "pp")), &w.ctx, [0.0; 3], ink::ranged::Comparison::exact(Cmp::Lt, 4.0), &opts);
     assert_eq!(r.status, Status::Disproven, "{r:?}");
-    // 2 p - p - p is 0 at every p: first order in p its rate is 0 and the
-    // whole band is one piece. Plain bounds over a piece of width w give
-    // +-2 w, and halving p 8 times leaves it unknown.
     let w = ranged_view("(param p 0) (def zero (- (* 2 p) (+ p p)))", &[("p", 0.0, 1.0)]);
     let shallow = ink::ranged::ProofOptions { depth: 2, ..opts };
     let r = value_span(&Tape::new(&w.doc.g, def_field(&w, "zero")), &w.ctx, [0.0; 3], ink::ranged::Comparison::exact(Cmp::Lt, 1e-9), &shallow);
@@ -3652,11 +3061,6 @@ fn ranged_values_fail_inside_their_ranges_not_only_at_corners() {
 
 #[test]
 fn a_ranged_value_meeting_its_bound_along_a_curve_ends_at_its_first_undecided_piece() {
-    // a a - 2 a b + b b >= 0 holds for every a, b in [-1, 1], meeting 0 all
-    // along a = b, where bounds over a piece reach below 0 at any size:
-    // asked exactly, unknown at the first piece no halving decides (each
-    // param halved 32 times), not after refining the whole line (a million
-    // pieces). To 0.001 it holds; moved down by 0.0001 it fails off the line.
     use ink::lang::Cmp;
     use ink::ranged::{Comparison, Status, value_span};
     let v = ranged_view("(param a 0) (param b 0) (def sq (+ (* a a) (* -2 a b) (* b b))) (def low (- sq 0.0001))", &[("a", -1.0, 1.0), ("b", -1.0, 1.0)]);
@@ -3668,10 +3072,6 @@ fn a_ranged_value_meeting_its_bound_along_a_curve_ends_at_its_first_undecided_pi
     assert_eq!(r.status, Status::Proven, "{r:?}");
     let r = value_span(&tape("low"), &v.ctx, [0.0; 3], Comparison::exact(Cmp::Ge, 0.0), &opts);
     assert!(r.status == Status::Disproven && r.witness.as_ref().is_some_and(|(_, x)| *x < 0.0), "{r:?}");
-    // A param the value does not read, narrowed to one value (as a
-    // middle's search narrows its input), is no axis: the search is the
-    // same (its share of the band, 0, made every piece tie, searched in the
-    // order made, 4,163 pieces then 73,283).
     let w = ranged_view("(param a 0) (param b 0) (param c 0) (def sq (+ (* a a) (* -2 a b) (* b b)))", &[("a", -1.0, 1.0), ("b", -1.0, 1.0), ("c", 0.0, 1.0)]);
     let sq = Tape::new(&w.doc.g, def_field(&w, "sq"));
     let k = w.doc.param_index("c").unwrap() as u32;
@@ -3680,9 +3080,6 @@ fn a_ranged_value_meeting_its_bound_along_a_curve_ends_at_its_first_undecided_pi
     assert!(r.status == Status::Unknown && at.status == Status::Unknown && at.pieces == r.pieces, "{r:?} {at:?}");
 }
 
-/// p p - (2 p - 1) - 2^-55 for p within 2^-30 of 1 + 2^-27: in real
-/// numbers (p - 1)^2 - 2^-55 > 0, but in floats at the middle p p rounds
-/// to 2 p - 1, and the value is -2^-55.
 const TRAP: &str = "(param p 1)
 (def trap (- (- (* p p) (- (* 2 p) 1)) 2.7755575615628914e-17))
 (def cube (max (box 2 2 2) trap))";
@@ -3694,8 +3091,6 @@ fn trap_view() -> ink::view::ModelView {
 
 #[test]
 fn a_value_witness_means_what_its_proof_means() {
-    // trap > 0 holds for every p in the band (in real numbers). Read in
-    // floats at the band's middle it would be -2^-55 and "violate" it.
     use ink::ranged::{Status, value_span};
     let v = trap_view();
     let opts = ink::ranged::ProofOptions { depth: 2, ..v.proof_options(None, 0.0) };
@@ -3705,9 +3100,6 @@ fn a_value_witness_means_what_its_proof_means() {
 
 #[test]
 fn a_witness_point_means_what_its_proof_means() {
-    // A cube where trap < 0: empty for every p in the band (in real
-    // numbers); read in floats at the band's middle the whole cube would be
-    // a witness.
     use ink::claims::Status;
     let mut v = trap_view();
     let cube = def_field(&v, "cube");
@@ -3717,8 +3109,6 @@ fn a_witness_point_means_what_its_proof_means() {
 
 #[test]
 fn a_part_moved_by_a_ranged_param_is_found_wherever_it_goes() {
-    // A ball moved p along x, p in [0, 1000]: its reach is the whole
-    // family's, not the box at one value; a ball at 500 meets it.
     use ink::claims::Status;
     let mut v = ranged_view("(param p 0) (def ball (move (sphere 1) p 0 0)) (def far (move (sphere 1) 500 0 0))", &[("p", 0.0, 1000.0)]);
     let (ball, far) = (def_field(&v, "ball"), def_field(&v, "far"));
@@ -3731,12 +3121,8 @@ fn a_part_moved_by_a_ranged_param_is_found_wherever_it_goes() {
     assert!((ps[0].1 - 500.0).abs() < 2.0 && (w[0] - 500.0).abs() < 1.0, "{w:?} {ps:?}");
 }
 
-/// An overlap over ranged params is not proven by a point found at one
-/// value of them: unknown, wherever they overlap; apart at every value, it
-/// fails.
 #[test]
 fn overlaps_over_ranged_params_are_not_proven_at_one_value() {
-    // Two unit balls, the second p along x: they overlap for p < 2 only.
     use ink::claims::Status;
     let src = "(param p 0) (def a (sphere 1)) (def b (move (sphere 1) p 0 0))";
     for ((lo, hi), want) in [((0.0, 3.0), Status::Unknown), ((0.0, 1.0), Status::Unknown), ((3.0, 4.0), Status::Fails)] {
@@ -3749,9 +3135,6 @@ fn overlaps_over_ranged_params_are_not_proven_at_one_value() {
 
 #[test]
 fn promises_bound_slopes_in_space_not_over_params() {
-    // x - 1000 p promised 1-Lipschitz: true in space, but over p in [0, 1]
-    // it moves by 1000. At p = 0 it is clear of the block at x = 5..6 by 5;
-    // over the band it is not.
     use ink::claims::Status;
     use ink::lang::Claim;
     let mut v = ranged_view("(param p 0) (def half (lipschitz 1 (- x (* 1000 p)))) (def block (move (box 1 1 1) 5.5 0 0))", &[("p", 0.0, 1.0)]);
@@ -3759,12 +3142,6 @@ fn promises_bound_slopes_in_space_not_over_params() {
     assert_eq!(check(&mut v, Claim::Clearance(half, block, 0.5)).status, Status::Fails);
     let both = v.doc.g.max(half, block);
     assert_eq!(check(&mut v, Claim::Empty(both)).status, Status::Fails);
-    // Over p in [0, 0.001] its face moves from 0 to 1, against a block from
-    // 0.6: at the middle value (face at 0.5) the block is clear by 0.1, and
-    // the search bounds the cells near it first order in p. Its rate is the
-    // formula's, -1000: the face moves by 0.5 either side. Bounded by the
-    // promise instead (1), it would seem to move by 0.0005, and both claims
-    // would be proven.
     let mut v = ranged_view("(param p 0) (def half (lipschitz 1 (- x (* 1000 p)))) (def block (move (box 1 1 1) 1.1 0 0))", &[("p", 0.0, 0.001)]);
     let (half, block) = (def_field(&v, "half"), def_field(&v, "block"));
     let c = check(&mut v, Claim::Clearance(half, block, 0.05));
@@ -3778,15 +3155,6 @@ fn promises_bound_slopes_in_space_not_over_params() {
 
 #[test]
 fn a_part_that_jumps_with_a_param_is_found_past_the_jump() {
-    // A cube at x = 0 for p < 1 and x = 3 from p = 1 (a select on p),
-    // against a cube at x = 3, p in [0, 1.5]. At the middle value (0.75) it
-    // is clear, and its position's rate is 0 on either side of the jump: a
-    // first-order bound from a point derivative would keep it at 0 for
-    // every p and prove the cubes apart. Across the jump its rate is
-    // unbounded: the plain bound stands, and the search halves p where a
-    // half's bound rises (one half always holds the jump), down to a piece
-    // past it. A floor, the same: x = 3 floor(p). The position as a value,
-    // the same.
     use ink::claims::Status;
     use ink::lang::Claim;
     use ink::ranged::value_span;
@@ -3807,14 +3175,6 @@ fn a_part_that_jumps_with_a_param_is_found_past_the_jump() {
 
 #[test]
 fn one_param_read_twice_is_proven_tight() {
-    // A shaft of diameter d in a sleeve whose bore is
-    // d + 0.1, d anywhere in 7..9: the radial gap is 0.05 for every d.
-    // Plain bounds read d once in each part and blur each surface by the
-    // band, so at cells of 0.2 a search over pieces of d leaves both claims
-    // unknown (halving d down to 1/256 of its band still blurs each surface
-    // by 0.004, and the cells settle nothing near the gap). First order in
-    // d, a facing pair's rates cancel (1/2 (-1/2) + 1/2 (1/2) = 0), and the
-    // cells along the gap are settled at once wherever d puts it.
     use ink::claims::Status;
     use ink::lang::Claim;
     let src = "(param d 8) (def shaft (cylinder-z (/ d 2) 4)) (def sleeve (subtract (cylinder-z 6 5) (cylinder-z (+ (/ d 2) 0.05) 8)))";
@@ -3824,10 +3184,6 @@ fn one_param_read_twice_is_proven_tight() {
     assert_eq!(ink::claims::check(&mut v, Claim::Clearance(shaft, sleeve, 0.02), None, opts).unwrap().status, Status::Holds);
     let both = v.doc.g.max(shaft, sleeve);
     assert_eq!(ink::claims::check(&mut v, Claim::Empty(both), None, opts).unwrap().status, Status::Holds);
-    // Two blocks one param places a gap of 0.01 apart (a block (box a ...)
-    // at a / 2, the next at a + 0.01 + 5), a in 9.9..10.1: proven outright
-    // with cells five times the gap. Touching (no gap), proven disjoint to
-    // an accuracy (not exactly), as at a single value.
     let blocks = |gap: f64| format!("(param a 10) (def pa (move (box a 10 10) (/ a 2) 0 0)) (def pb (move (box 10 10 10) (+ a {gap} 5) 0 0)) (def ab (max pa pb))");
     let mut v = ranged_view(&blocks(0.01), &[("a", 9.9, 10.1)]);
     let ab = def_field(&v, "ab");
@@ -3842,10 +3198,6 @@ fn one_param_read_twice_is_proven_tight() {
 
 #[test]
 fn time_and_params_compose() {
-    // A unit cube sliding 10 t + p along x, t in [0, 1], p in [-0.5, 0.5]:
-    // its face reaches 11 at t = 1, p = 0.5. A wall from 10.8 is hit (at
-    // end, t near 1, and p > 0.3); one from 11.2 never is, proven with t
-    // and p ranged in one search.
     use ink::claims::Status;
     let src = "(param p 0) (def cube (move (box 1 1 1) (+ (* 10 (/ t 1s)) p) 0 0))
 (def near (max cube (move (box 2 4 4) 11.8 0 0)))
@@ -3863,11 +3215,8 @@ fn time_and_params_compose() {
     assert!(c.status == Status::Holds && c.accuracy.is_some(), "{c:?}");
 }
 
-/// A model's view with its declared tolerances applied (as `ink require`).
 fn toleranced(src: &str) -> Result<ink::view::ModelView, ink::InkError> {
-    let d = ink::load_str(&format!("(import \"std\")\n{src}"), "test", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-    let ctx = d.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(d, ctx);
+    let mut v = view(&format!("(import \"std\")\n{src}"));
     let spans = v.declared_spans()?;
     v.set_param_spans(&spans)?;
     Ok(v)
@@ -3875,9 +3224,6 @@ fn toleranced(src: &str) -> Result<ink::view::ModelView, ink::InkError> {
 
 #[test]
 fn tolerance_bands_hold_their_real_ends() {
-    // Deviations from the value, the ends exact where the sums are, else
-    // the nearest float outside: 8 (tol 0 0.022) is 8.000..8.022, its top
-    // end the least float at least 8 + 0.022 (x - 8 is exact here).
     let d =
         ink::load_str("(param a 8 (tol 0 0.022)) (param b 8 (tol -0.5 0.25)) (param c 1 (tol 0 8.673617379884035e-19)) (param e 8 (tol -0.022 0))", "t", Path::new(ROOT)).unwrap();
     let band = |n: &str| d.params[d.param_index(n).unwrap()].band(d.params[d.param_index(n).unwrap()].default).unwrap();
@@ -3886,7 +3232,6 @@ fn tolerance_bands_hold_their_real_ends() {
     let (lo, hi) = band("e");
     assert!(hi == 8.0 && 8.0 - lo >= 0.022 && 8.0 - lo.next_up() < 0.022, "{lo}");
     assert_eq!(band("b"), (7.5, 8.25));
-    // 1 + 2^-60 is between 1 and the next float.
     assert_eq!(band("c"), (1.0, 1f64.next_up()));
     for bad in ["(param a 8 (tol 1 0))", "(param a 8 (tol 0))", "(param a 8 (tolerance 0 1))"] {
         assert!(ink::load_str(bad, "t", Path::new(ROOT)).is_err(), "{bad}");
@@ -3895,9 +3240,6 @@ fn tolerance_bands_hold_their_real_ends() {
 
 #[test]
 fn a_param_whose_value_is_used_at_load_time_is_not_ranged() {
-    // An if on n makes it one number at load time: ranging it is refused,
-    // naming where. A claim's bound is kept as an expression (not used at
-    // load time), and a field of a param stays symbolic: those range.
     let src = "(param n 3 (tol 0 1)) (param w 2 (tol 0 0.5)) (param b 1 (tol 0 1))
 (def plate (if (> n 2) (box 10 10 1) (box 5 5 1)))
 (def bar (box w 1 1))
@@ -3912,25 +3254,18 @@ fn a_param_whose_value_is_used_at_load_time_is_not_ranged() {
 #[test]
 fn a_bound_that_varies_is_part_of_the_value_and_refused_elsewhere() {
     use ink::claims::{ClaimOptions, Status, run_asserts};
-    // 1 < p for p in [0, 2] fails for p <= 1; the bound sampled at the
-    // value (2, or any one) would say it holds.
     let mut v = toleranced("(param p 2 (tol -2 0)) (require above (value 1 < p)) (require below (value p <= 2))").unwrap();
     let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
     assert_eq!(r.asserts.iter().map(|a| a.check.status).collect::<Vec<_>>(), vec![Status::Fails, Status::Holds], "{r:?}");
     assert!(r.asserts[0].check.note.is_some() && r.asserts[0].check.ranged.len() == 1);
-    // A clearance distance is one number.
     let mut v = toleranced("(param d 1 (tol 0 1)) (require gap (clearance (sphere 1) (move (sphere 1) 5 0 0) d))").unwrap();
     let e = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap_err();
     assert!(e.message.contains("requirement 'gap'") && e.message.contains("d"), "{e:?}");
 }
 
-/// `within`'s corners may read params: the box stays a
-/// field of them, so a ranged one is proven over its band, not at its value.
 #[test]
 fn within_corners_read_params_over_their_bands() {
     use ink::claims::{ClaimOptions, Status, run_asserts};
-    // A ball of radius 1.5. a in [2, 2.5]: inside the box at every a. w in
-    // [1.3, 1.6]: inside at the value 1.6, out for w < 1.5.
     let src = "(param a 2 (tol 0 0.5)) (param w 1.6 (tol -0.3 0))
 (body s (shape (sphere 1.5)))
 (require roomy (within (shape-of s) ((- 0 a) -2 -2) (a 2 2)))
@@ -3954,20 +3289,13 @@ fn within_corners_read_params_over_their_bands() {
         },
         e => panic!("{e:?}"),
     }
-    // At the values only, both hold.
-    let d = ink::load_str(&format!("(import \"std\")\n{src}"), "test", Path::new(ROOT)).unwrap();
-    let ctx = d.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(d, ctx);
+    let mut v = view(&format!("(import \"std\")\n{src}"));
     let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
     assert!(!r.asserts.is_empty() && r.asserts.iter().all(|a| a.check.holds_guaranteed()), "{r:?}");
-    // A corner is a point of numbers, not of space.
     let e = ink::load_str("(import \"std\") (require c (within (sphere 1) (-2 -2 -2) (x 2 2)))", "t", Path::new(ROOT)).err().expect("refused");
     assert!(e.message.contains("corner"), "{e:?}");
 }
 
-/// An assert states the cell size it needs, and is checked
-/// at the finer of that and the run's: a hexagonal prism 0.0025 inside a
-/// bore is proven (to the tolerance) at either.
 #[test]
 fn an_assert_is_checked_at_its_own_res_or_the_runs_if_finer() {
     use ink::claims::{ClaimOptions, ResBy, Status, run_asserts};
@@ -3975,9 +3303,7 @@ fn an_assert_is_checked_at_its_own_res_or_the_runs_if_finer() {
 (def hex (extrude-z (polygon (regular-polygon-points 6 4.9975)) -2 2))
 (require tight (subset hex (cylinder-z 5 6)) (res 0.01))
 (require plain (subset hex (cylinder-z 5 6)))";
-    let doc = ink::load_str(src, "claims", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-    let ctx = doc.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(doc, ctx);
+    let mut v = view(src);
     let mut run = |res: Option<f64>| {
         run_asserts(&mut v, None, false, ClaimOptions { res, ..ClaimOptions::default() }).unwrap().asserts.into_iter().map(|a| (a.check.status, a.res)).collect::<Vec<_>>()
     };
@@ -3985,8 +3311,6 @@ fn an_assert_is_checked_at_its_own_res_or_the_runs_if_finer() {
     assert_eq!(run(Some(0.005)), vec![(Status::Holds, Some((0.005, ResBy::Run))), (Status::Holds, Some((0.005, ResBy::Run)))]);
     assert_eq!(run(None)[0], (Status::Holds, Some((0.01, ResBy::Claim))));
     assert_eq!(run(None)[1].1, None);
-    // A res is a constant cell size above 0 and finite, given once; it is
-    // an option of claims checked on cells.
     for (bad, says) in [
         ("(res 0)", "above 0"),
         ("(res -0.1)", "above 0"),
@@ -4004,8 +3328,6 @@ fn an_assert_is_checked_at_its_own_res_or_the_runs_if_finer() {
     }
     let e = ink::load_str("(param p 1) (require c (value p < 2) (res p))", "t", Path::new(ROOT)).err().expect("a param res");
     assert!(e.message.contains("constant"), "{e:?}");
-    // An accuracy is in the claim's units: a shape claim's a length, a
-    // value's its own; a range or a point is decided exactly and has none.
     for claim in ["(range x -1 1 (sphere 1))", "(subset (probe 0 0 0) (sphere 1))"] {
         let e = ink::load_str(&format!("(import \"std\") (require c {claim} (accuracy 0.1))"), "t", Path::new(ROOT)).err().expect(claim);
         assert!(e.message.contains("decided exactly"), "{claim}: {e:?}");
@@ -4014,25 +3336,10 @@ fn an_assert_is_checked_at_its_own_res_or_the_runs_if_finer() {
     assert_eq!(d.asserts[0].accuracy, Some(0.1));
 }
 
-/// Asserts in `src` (with std) run on a model view: each one's status and
-/// evidence, by name.
 fn run_claims(src: &str) -> Vec<(String, ink::claims::Check)> {
-    use ink::claims::{ClaimOptions, run_asserts};
-    let doc = ink::load_str(&format!("(import \"std\")\n{src}"), "claims", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-    let ctx = doc.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(doc, ctx);
-    let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
-    r.asserts.iter().map(|a| (a.name.clone(), a.check.clone())).collect()
+    assert_statuses(&format!("(import \"std\")\n{src}"), None)
 }
 
-/// An unknown clearance examined only in the window holds to its
-/// attained accuracy there, not for the shapes: two tiny cubes turned 45
-/// degrees about z, corner to corner 4.25 apart (each field reads 3 at the
-/// other), and two balls in the default window, each shape also the
-/// half-space x > 2000 beyond it, where they overlap (distance 0). The
-/// clearance of 3.5 is unknown, holding to some accuracy in the window
-/// only, and `ink distance`'s lower bound stays 0, not the window's
-/// attained bound (2.99).
 #[test]
 fn an_attained_bound_in_the_window_says_nothing_past_it() {
     use ink::claims::{ClaimOptions, Status};
@@ -4058,10 +3365,6 @@ fn an_attained_bound_in_the_window_says_nothing_past_it() {
 
 #[test]
 fn clearance_between_unbounded_slabs_is_proven_over_all_of_space() {
-    // Two slabs 13.98 apart against 13.9. max(a, b - 13.9) is never
-    // negative, which interval bounds over pieces reaching infinity cannot
-    // see, but its first-order bound can (the faces' slopes cancel exactly,
-    // turned or not), so the claim covers all of space, not only the window.
     use ink::claims::{Evidence, Status};
     let c = run_claims(
         "(def ra (rotate-x (rotate-z (slab-z 0 1) 25) 30))\n(def rb (rotate-x (rotate-z (slab-z 1.5 3) 25) 30))\n\
@@ -4075,8 +3378,6 @@ fn clearance_between_unbounded_slabs_is_proven_over_all_of_space() {
     assert!(at("turned-apart").status == Status::Holds && !at("turned-apart").unbounded, "{:?}", at("turned-apart"));
     assert_eq!(at("crossing").status, Status::Fails);
 
-    // A one-ulp change in the turn tilts the infinite slabs toward
-    // each other. Their shared-looking slopes must not cancel.
     let other =
         run_claims("(def a (rotate-x (slab-z 0 1) 30)) (def b (rotate-x (slab-z 1.5 3) 29.999999999999996)) (require apart (disjoint a b)) (require gap (clearance a b 0.45))");
     for (_, c) in other {
@@ -4086,10 +3387,6 @@ fn clearance_between_unbounded_slabs_is_proven_over_all_of_space() {
 
 #[test]
 fn clearance_from_a_shape_beyond_the_window_searches_around_its_bounded_partner() {
-    // The half-space x > 2000 is not proven bounded and is empty in the
-    // window (the 1 m cube), which says nothing about the rest of it: a
-    // ball, proven bounded, gives the search its region. A ball at 2000
-    // meets it; one at 1900 clears it by 99, over all of space.
     use ink::claims::Status;
     let c = run_claims("(def a (- 2000 x))\n(require meets (clearance a (move (sphere 1) 2000 0 0) 0.5))\n(require clear (clearance a (move (sphere 1) 1900 0 0) 10))\n");
     assert_eq!(c[0].1.status, Status::Fails, "{:?}", c[0].1);
@@ -4098,16 +3395,10 @@ fn clearance_from_a_shape_beyond_the_window_searches_around_its_bounded_partner(
 
 #[test]
 fn clearance_at_a_coarse_res_given_still_refines() {
-    // Two balls 0.01 apart, cleared by 0.009. A res given is a size the
-    // search reaches, its first cells where coarser than its own: at 1, as
-    // at 0.01, the cells halve down to the claim's precision, and it holds
-    // (at 1, not unknown for want of a cell finer than the res).
     use ink::claims::{ClaimOptions, Status, run_asserts};
     let at = |res: f64| {
         let src = "(import \"std\")\n(require clear (clearance (sphere 1) (move (sphere 1) 2.01 0 0) 0.009) (accuracy 0.0005))\n";
-        let doc = ink::load_str(src, "claims", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-        let ctx = doc.ctx(&[], 0.0).unwrap();
-        let mut v = ink::view::ModelView::new(doc, ctx);
+        let mut v = view(src);
         run_asserts(&mut v, None, false, ClaimOptions { res: Some(res), ..ClaimOptions::default() }).unwrap().asserts[0].check.clone()
     };
     for res in [0.01, 1.0] {
@@ -4118,15 +3409,6 @@ fn clearance_at_a_coarse_res_given_still_refines() {
 
 #[test]
 fn clearance_slope_is_bounded_where_the_shapes_meet() {
-    // A collar 0.25 inside a cup
-    // turned from a polygon. The collar, cut from a socket whose taper is
-    // turned from a polygon too, has an unbounded slope bound over its box
-    // grown by the clearance (the taper and collar both lie within a few mm
-    // of its corners, so their min is undecided and the polygon's sign
-    // enters it). Only segments from one shape to the other no longer than
-    // the clearance need the slope, so cells with neither shape within the
-    // clearance are left out, and those near both give 1: the offset form,
-    // as written by hand (disjoint hub (- collar 0.2)).
     use ink::claims::{Evidence, Status};
     let src = "(def hub (subtract (move (cylinder-z 22 8) 0 0 4) (revolve-z (polygon (vec (vec -1 1) (vec 19.5 1) (vec 19.5 9) (vec -1 9))))))\n\
                (def taper (revolve-z (polygon (vec (vec 0 12.5) (vec 19.25 12.5) (vec 17 15) (vec 0 15)))))\n\
@@ -4138,16 +3420,9 @@ fn clearance_slope_is_bounded_where_the_shapes_meet() {
         ink::claims::Check { status: Status::Holds, evidence: Evidence::ClearanceSearch { .. }, .. } => {}
         x => panic!("{x:?}"),
     }
-    // 0.05 too near, far past the polygons' allowances (2e-6): it fails,
-    // read with each shape at its smallest (it was not settled: a clearance
-    // over a band had no failing point).
     assert_eq!(c[1].1.status, Status::Fails, "{:?}", c[1].1);
 }
 
-/// A profile drawn from x = 0, as every revolve is, has an edge on the
-/// axis; turned, that edge is no surface: the axis is inside where the
-/// profile touches it (here 3 from the wall, its distance), and outside
-/// across a notch between two such edges.
 #[test]
 fn a_revolve_is_inside_along_its_axis() {
     use ink::claims::Status;
@@ -4162,12 +3437,6 @@ fn a_revolve_is_inside_along_its_axis() {
     }
 }
 
-/// revolve-z leaves out a term only where its coefficients are proven: a
-/// is y in real numbers, though its float coefficients round to 0, so
-/// a - x is a wall, not an edge on the axis. The turned field is the
-/// profile read at the radius, unchanged: the one less the other is
-/// dropped, to the exact 0 a spatial value less itself is, and at
-/// (1, 0, 3), outside in real numbers, never reads inside.
 #[test]
 fn a_revolve_keeps_a_wall_whose_floats_look_like_its_axis() {
     use ink::claims::Status;
@@ -4184,7 +3453,6 @@ fn a_revolve_keeps_a_wall_whose_floats_look_like_its_axis() {
     assert_ne!(c.status, Status::Fails, "{c:?}");
 }
 
-/// Axis terms grouped in a max of their own are left out too.
 #[test]
 fn a_revolve_leaves_out_grouped_axis_terms() {
     use ink::claims::Status;
@@ -4196,8 +3464,6 @@ fn a_revolve_leaves_out_grouped_axis_terms() {
     }
 }
 
-/// Axis terms wrapped in a name or written as neg of a min are left out
-/// too: each reads 3 deep on the axis, as the bare max does.
 #[test]
 fn a_revolve_leaves_out_wrapped_axis_groups() {
     use ink::claims::Status;
@@ -4210,8 +3476,6 @@ fn a_revolve_leaves_out_wrapped_axis_groups() {
     }
 }
 
-/// std's ways to write a profile reaching the axis: a polygon scaled (a
-/// division under a positive factor) and polygon-distance (a select).
 #[test]
 fn a_revolve_of_std_profiles_is_inside_along_its_axis() {
     use ink::claims::Status;
@@ -4226,8 +3490,6 @@ fn a_revolve_of_std_profiles_is_inside_along_its_axis() {
     }
 }
 
-/// revolve-z reads each shared expression once: a40 = a39 + a39 ... over
-/// -x is 2^40 terms written out, 41 nodes shared.
 #[test]
 fn a_revolve_reads_a_shared_profile_once() {
     let mut src = String::from("(def a0 (neg x))\n");
@@ -4235,9 +3497,6 @@ fn a_revolve_reads_a_shared_profile_once() {
         src += &format!("(def a{k} (+ a{} a{}))\n", k - 1, k - 1);
     }
     src += "(def turned (revolve-z (max a40 (- x 3) (- (abs y) 5))))\n";
-    // Ends: read once per path, 2^40 terms would never finish. A minute is
-    // a guard against that, not a speed (it takes milliseconds; 5 s was a
-    // speed a loaded machine could miss).
     let start = std::time::Instant::now();
     let (_, t) = field(&src, "turned");
     assert!(start.elapsed().as_secs_f64() < 60.0, "{:?}", start.elapsed());
@@ -4245,9 +3504,6 @@ fn a_revolve_reads_a_shared_profile_once() {
     assert!(v < -2.999, "{v}");
 }
 
-/// A shared min tree is rewritten once per node, not once per path: a44,
-/// the min of a43 and a42 down to x and 2x, is about 10^9 paths over 46
-/// nodes.
 #[test]
 fn a_revolve_reads_a_shared_min_tree_once() {
     let mut binds = String::from("(a0 x) (a1 (* 2 x))");
@@ -4255,8 +3511,6 @@ fn a_revolve_reads_a_shared_min_tree_once() {
         binds += &format!(" (a{k} (min a{} a{}))", k - 1, k - 2);
     }
     let src = format!("(def turned (let ({binds}) (revolve-z (neg (min a44 (- 3 x) (- 5 (abs y)))))))\n");
-    // Ends: rewritten once per path, about 10^9 of them would never finish.
-    // A minute is a guard against that, not a speed (it takes milliseconds).
     let start = std::time::Instant::now();
     let (_, t) = field(&src, "turned");
     assert!(start.elapsed().as_secs_f64() < 60.0, "{:?}", start.elapsed());
@@ -4266,14 +3520,6 @@ fn a_revolve_reads_a_shared_min_tree_once() {
 
 #[test]
 fn fits_beside_a_keyway_are_proven() {
-    // A hub's bore 0.01 clear of a shaft with a
-    // keyway, and a key 0.005 above the keyway's floor. The first-order
-    // bound needs the facing surfaces' terms: through the offset (a shifted
-    // max), the keyway subtracted (a negated max: at its floor-wall corner,
-    // the least of the floor's and the wall's bounds), and the hub's union
-    // of bore and slot subtracted (a negated min). Taken as one term, the
-    // shaft's offset would have the hull of the cylinder's and the keyway's
-    // slopes at the keyway's edge: proven only to tolerance.
     use ink::claims::Status;
     let src = "(def keyway (max (- (len2 x (- z (clamp z 89 111))) 4) (- 11 y)))\n\
                (def shaft (subtract (move (cylinder-z 15 40) 0 0 100) keyway))\n\
@@ -4288,13 +3534,6 @@ fn fits_beside_a_keyway_are_proven() {
 
 #[test]
 fn clearance_search_grows_either_shape() {
-    // A collar 0.25 inside a cup turned from a profile with no slope bound
-    // at its surface (a sign times the root of a square), with a steep blob (slope 2) 0.3 above the cup's floor.
-    // The collar's slope bound near both is 2, so its offset (0.4) passes
-    // the 0.25 gap: no proof by emptiness. Covering the collar and growing
-    // the cup needs the cup's slope near the collar: unknown. Covering the
-    // cup and growing the collar, each cell by the collar's slope near it
-    // (1 at the wall, 2 at the blob), proves it.
     use ink::claims::{Evidence, Status};
     let src = "(def bore (let ((g (move (rect-2d 2 4) 0 3 0))) (* (select g -1 1) (sqrt (square g)))))\n\
                (def cup (subtract (move (cylinder-z 2 4) 0 0 2) (revolve-z bore)))\n\
@@ -4305,21 +3544,13 @@ fn clearance_search_grows_either_shape() {
     assert_eq!(c[1].1.status, Status::Fails, "{:?}", c[1].1);
 }
 
-/// A direction must have a length: a rotation about a zero axis would be
-/// 0 / 0 = 0 in Rodrigues' formula, a uniform scale by cos(angle), and a
-/// unit sphere turned 60 degrees about (0 0 0) would read inside at 1.5.
-/// Refused at load where the axis is constant or reads fixed params, at a
-/// moment where it reads t, and over a scope unless proven nonzero there;
-/// std's sweeps take a path's tangents and normals with (unit v).
 #[test]
 fn a_direction_without_a_length_is_refused() {
     let load = |src: &str, overrides: &[(String, ink::lang::Given)]| ink::load_str_with(&format!("(import \"std\")\n{src}"), "axis.ink", Path::new(ROOT), overrides);
     let err = |src: &str| load(src, &[]).err().unwrap_or_else(|| panic!("loads: {src}"));
     let ball = "(body ball (shape (sphere 1)))\n";
-    // A constant axis, refused at the step.
     let e = err(&format!("{ball}(assembly root (instance b ball (at (rot 0 0 0 60))))"));
     assert!(e.message.contains("the axis of (rot 0 0 0 60) has zero length") && e.line == 3, "{e:?}");
-    // A fixed param's value, overrides included, named with the form.
     let at_a = format!("(param a 0)\n{ball}(assembly root (instance b ball (at (rot a 0 0 60))))");
     let e = err(&at_a);
     assert!(e.message.contains("(rot a 0 0 60) at axis.ink:4 (assembly root ...) has zero length at a = 0"), "{e:?}");
@@ -4328,7 +3559,6 @@ fn a_direction_without_a_length_is_refused() {
     let b = d.items("root/b").unwrap().remove(0);
     let world = d.placed_field(&b);
     assert!((eval_point(&Tape::new(&d.g, world), &ctx, [1.5, 0.0, 0.0]) - 0.5).abs() < 1e-12);
-    // Over ranged params: refused unless proven nonzero over the band.
     let ranged = |tol: &str, axis: &str| {
         let d = load(&format!("(param a 1 (tol {tol}))\n{ball}(assembly root (instance b ball (at (rot {axis} 60))))"), &[]).unwrap();
         let ctx = d.ctx(&[], 0.0).unwrap();
@@ -4336,13 +3566,10 @@ fn a_direction_without_a_length_is_refused() {
         let spans = v.declared_spans().unwrap();
         v.set_param_spans(&spans)
     };
-    // The zero itself, at a = 0: its squared length bounds to exactly 0
-    // there (an exact result is not widened).
     let e = ranged("-2 2", "a 0 0").unwrap_err();
     assert!(e.message.contains("(rot a 0 0 60) at axis.ink:4 (assembly root ...) has zero length at a = 0 (squared length 0), within a in [-1, 3]"), "{e:?}");
     ranged("-0.5 2", "a 0 0").unwrap();
     ranged("-1 6", "(cos a) (sin a) 0").unwrap();
-    // Over time: at each moment, and over a motion (by steps).
     let d = load(&format!("{ball}(assembly root (instance b ball (at (rot (- (/ t 1s) 1) 0 0 60))))"), &[]).unwrap();
     assert!(d.ctx(&[], 1.0).unwrap_err().contains("has zero length at t = 1"));
     let ctx = d.ctx(&[], 0.0).unwrap();
@@ -4350,31 +3577,13 @@ fn a_direction_without_a_length_is_refused() {
     let e = v.set_motion(Some((0.0, 2.0))).unwrap_err();
     assert!(e.message.contains("has zero length at t = 1 (squared length 0), within t in [0, 2]"), "{e:?}");
     v.set_motion(Some((1.5, 3.0))).unwrap();
-    // std's frames: two equal points, and up along the first segment.
     let e = err("(body p (shape (sweep (circle-2d 1) (vec (vec 0 0 0) (vec 0 0 10) (vec 0 0 10) (vec 10 0 10)) (vec 1 0 0))))");
     assert!(e.message.contains("(unit (- b a)) has zero length") && e.called_from.iter().any(|c| c.0 == "sweep" && c.2 == 2), "{e:?}");
     let e = err("(body p (shape (sweep (circle-2d 1) (vec (vec 0 0 0) (vec 0 0 10) (vec 10 0 10)) (vec 0 0 1))))");
     assert!(e.message.contains("(unit (cross (cross (nth tans 0) up) (nth tans 0))) has zero length"), "{e:?}");
-    // Over space, a field: its zero is an undefined case, as any division.
     load("(def f (unit (vec x y z)))", &[]).unwrap();
 }
 
-/// Fail fast: best first, a box undecided at the finest cells ends the
-/// search. Two plates touching over a 20 x 20 face (at z = 1/3, off the
-/// cells' faces) are apart exactly: the boxes across the face split there.
-/// The upper one's height read as (z + 3 y) - 3 y, the same in real numbers
-/// but sharing nothing with the lower's, they stay undecided there at any
-/// res, asked exactly: the search ends at its first box on the
-/// face at the finest cells (Ended::Finest), the rest of the face not
-/// refined (all of it is four million boxes at 0.01), and it holds to
-/// about that box's size (accuracy attained; their intersection is empty).
-/// To the accuracy they hold, and a bump into the
-/// lower plate at a corner of the face is found, 0.3 mm deep or only 0.104
-/// (just over twice the accuracy, 0.05). Two boxes overlapping by 0.01
-/// asked to 0.005: unknown, holding to
-/// no less than the 0.005 the overlap's middle is deep (the boxes left,
-/// coarse where the search ended early, bound it by their samples); to
-/// 0.05 they hold.
 #[test]
 fn a_search_ends_where_a_box_stays_undecided_at_its_finest_cells() {
     use ink::query::{Ended, Verdict, prove_empty};
@@ -4407,7 +3616,6 @@ fn a_search_ends_where_a_box_stays_undecided_at_its_finest_cells() {
     assert!(matches!(prove_empty(&both, &CTX, [-6.0; 3], [16.0; 3], None, 0.025, 0.05).verdict, Verdict::Proven));
 }
 
-/// A def's value at the default params: a field or a vec of fields.
 fn nums(d: &Doc, name: &str) -> Vec<f64> {
     let v = |f: ink::graph::NodeId| eval_point(&Tape::new(&d.g, f), &Ctx::new(0.0, d.params.iter().map(|p| p.default).collect()), [0.0; 3]);
     match d.def(name).unwrap_or_else(|| panic!("no def {name}")) {
@@ -4423,9 +3631,6 @@ fn near(a: &[f64], b: &[f64]) -> bool {
 
 #[test]
 fn frames_compose_through_assemblies() {
-    // A frame declared on a body, exported by an assembly, read from the
-    // world: origin and x axis by hand. (at F (move ...)) moves along the
-    // outer axes, (at (move ...) F) along F's own.
     let src = "(body plate (shape (box 10 10 2)) (frame top (at (move 0 0 1))))
 (fn put (d) (let ((h (* 2 d))) (at (rot-z 90) (move h 0 0))))
 (assembly a (instance p plate (put 2.5)) (frame t (frame-of p top)))
@@ -4442,7 +3647,6 @@ fn frames_compose_through_assemblies() {
     assert!(near(&nums(&d, "own"), &[5.0, 1.0, 11.0]), "{:?}", nums(&d, "own"));
     assert!(near(&nums(&d, "outer"), &[6.0, 0.0, 11.0]), "{:?}", nums(&d, "outer"));
     assert!(near(&nums(&d, "local"), &[0.0, 0.0, 1.0]));
-    // The box sits centred on the frame's origin.
     assert!(eval_point(&t, &CTX, [5.0, 0.9, 11.0]) < 0.0 && eval_point(&t, &CTX, [5.0, 1.1, 11.0]) > 0.0);
     for (bad, msg) in [
         ("(def f (frame-of root/q nope))", "'a' has no frame 'nope'. Its frames: t"),
@@ -4460,9 +3664,6 @@ fn frames_compose_through_assemblies() {
 
 #[test]
 fn select_chooses_between_frames() {
-    // An agent's robot arm: a marker rests at a point until t = 1, then
-    // rides a frame of the assembly (a part picked up), its placement
-    // (select c F G) as written there.
     let src = "(body plate (shape (box 80 60 6)) (frame seat (at (rot-z 90) (move 0 0 3))))
 (body marker (shape (sphere 3)))
 (assembly root
@@ -4479,16 +3680,12 @@ fn select_chooses_between_frames() {
     assert!(near(&at("o", 1.5), &[0.0, 0.0, 3.0]) && near(&at("xa", 1.5), &[0.0, 1.0, 0.0]), "{:?} {:?}", at("o", 1.5), at("xa", 1.5));
     let e = ink::load_str("(import \"std\")\n(def f (select 1 (at) (vec 1 2 3)))", "test", Path::new(ROOT)).err().unwrap();
     assert!(e.message.contains("'select' expects numbers or vecs, or a number and two frames, got a frame"), "{e:?}");
-    // A choice by x is no placement: the body would be in both places at
-    // once. Refused where the frame is used, however it was made.
     let e = ink::load_str(&format!("(import \"std\")\n{src}\n(assembly two (instance a marker (select (- x 1) (at) (at (move 5 0 0)))))"), "test", Path::new(ROOT)).err().unwrap();
     assert!(e.message.contains("placements cannot depend on x, y or z") && e.line == 9, "{e:?}");
 }
 
 #[test]
 fn a_top_level_form_inside_another_says_where_it_goes() {
-    // As agents write them: (t-span ...) in an assembly; (def t-span
-    // (t-span 0 2)).
     for (src, inside) in [
         ("(body b (shape (box 1 1 1)))\n(assembly root (t-span 0 2s) (instance a b))", "an assembly"),
         ("(body b (shape (box 1 1 1)) (param w 3))", "a body"),
@@ -4503,10 +3700,6 @@ fn a_top_level_form_inside_another_says_where_it_goes() {
 
 #[test]
 fn axes_writes_a_frame_as_ink_prints_one() {
-    // (axes (origin ...) (x ...) (z ...)) is the frame with those
-    // directions: z kept, x made square to it, y = z cross x. Quarter
-    // turns are exact, so a turn written either way is the same numbers,
-    // bit for bit; a tilt read from a param is the turn to rounding.
     let src = "(param tilt 65)
 (def a (axes (origin 0 6 20) (x 1 0 0) (z 0 1 0)))
 (def b (at (rot-x -90) (move 0 6 20)))
@@ -4541,9 +3734,6 @@ fn axes_writes_a_frame_as_ink_prints_one() {
 
 #[test]
 fn frame_of_reads_local_instance_names_in_a_namespace() {
-    // Two files define `bracket`; in each, an instance named like a
-    // top-level body reads the instance, not the body, in a frame-of path,
-    // and a WHERE reading a def named like an instance reads the def.
     let dir = crate::common::Scratch::new("frames-ns");
     for (f, h) in [("a.ink", 2.0), ("b.ink", 7.0)] {
         let src = format!(
@@ -4577,16 +3767,12 @@ fn frame_of_reads_local_instance_names_in_a_namespace() {
     assert!(near(&nums(&d, "ta"), &[0.0, 0.0, 2.0]), "{:?}", nums(&d, "ta"));
     assert!(near(&nums(&d, "tb"), &[0.0, 0.0, 4.5]), "{:?}", nums(&d, "tb"));
     assert!(near(&nums(&d, "tl"), &[0.0, 0.0, 6.5]), "{:?}", nums(&d, "tl"));
-    // Instances declared in (nested) `for` clauses are local names too, and
-    // a loop variable shadows a def (not: `b.row` has no instance 'bracket').
     assert!(near(&nums(&d, "tr"), &[0.0, 0.0, 3.0]), "{:?}", nums(&d, "tr"));
     assert!(near(&nums(&d, "tp"), &[0.0, 0.0, 5.5]), "{:?}", nums(&d, "tp"));
-    // A body's arguments are local names too, not the file's def `w`.
     assert!(near(&nums(&d, "tw"), &[0.0, 0.0, 3.0]), "{:?}", nums(&d, "tw"));
     assert!(near(&nums(&d, "tv"), &[0.0, 0.0, 1.0]), "{:?}", nums(&d, "tv"));
 }
 
-/// `nums` with params set by name.
 fn nums_at(d: &Doc, name: &str, set: &[(&str, f64)]) -> Vec<f64> {
     let mut params: Vec<f64> = d.params.iter().map(|p| p.default).collect();
     for (n, x) in set {
@@ -4602,12 +3788,6 @@ fn nums_at(d: &Doc, name: &str, set: &[(&str, f64)]) -> Vec<f64> {
 
 #[test]
 fn frames_place_parts() {
-    // A motor seated under a turned, moved bracket by its mount frame,
-    // turned 45 about the bracket's underside normal (which points down).
-    // Motor x goes FLIP -> Rz(45) -> Rx(180) -> Rz(30): -15 degrees in the
-    // world. Its side connector (local (23, 0, -7.5)) is the off-axis probe:
-    // a missing FLIP puts the motor above the plate, a reversed turn puts
-    // the connector at +75 degrees, clear of everything.
     let src = "(param T 5)
 (body bracket (shape (subtract (box 60 60 T) (cylinder-z 11.5 (+ T 2))))
   (frame under (at (rot-x 180) (move 0 0 (* -0.5 T)))))
@@ -4630,15 +3810,11 @@ fn frames_place_parts() {
     assert!(at([40.0, 10.0, 16.5]) < 0.0 && at([40.0, 10.0, 18.5]) > 0.0, "shaft tip");
     let probe = |deg: f64| [40.0 + 23.0 * deg.to_radians().cos(), 10.0 + 23.0 * deg.to_radians().sin(), -10.0];
     assert!(at(probe(-15.0)) < 0.0 && at(probe(75.0)) > 0.0, "connector");
-    // The bracket's underside meets the mount face: the motor's top is at z = -2.5.
     assert!(at([40.0 + 15.0, 10.0, -2.6]) < 0.0 && at([40.0 + 15.0, 10.0, -2.4]) < 0.0 && at([40.0 + 15.0, 10.0, 2.6]) > 0.0);
 }
 
 #[test]
 fn a_seat_meets_rotated_and_translated_frames() {
-    // C = Rx(90) at (1,2,3) met with WHERE = Ry(90) then Rz(90) at
-    // (10,20,30): (x, y, z) -> (z + 7, y + 18, 31 - x). (turn z 90) sends
-    // C's x to WHERE's y; (slide x 4) puts C's origin at (10, 20, 26).
     let src = "(body c (shape (box 1 1 1)) (frame f (at (rot-x 90) (move 1 2 3))))
 (def w (at (rot-y 90) (rot-z 90) (move 10 20 30)))
 (assembly seat (instance i c w f))
@@ -4660,8 +3836,6 @@ fn a_seat_meets_rotated_and_translated_frames() {
 
 #[test]
 fn a_reused_sub_assembly_exports_its_tool_frame() {
-    // The same segment twice, each turned on the previous one's tip:
-    // tool = (200 cos s, 200 sin s, 44), its x along the arm.
     let src = "(body beam (shape (move (box 116 16 6) 50 0 0))
   (frame hub (at (rot-x 180) (move 0 0 -3))) (frame tip (at (move 100 0 3))))
 (body post (shape (cylinder-z 10 40)) (frame top (at (move 0 0 20))))
@@ -4687,7 +3861,6 @@ fn a_reused_sub_assembly_exports_its_tool_frame() {
         assert!(near(&nums_at(&d, "o", &[("shoulder", s)]), &[200.0 * c, 200.0 * sn, 44.0]), "{s}: {:?}", nums_at(&d, "o", &[("shoulder", s)]));
         assert!(near(&nums_at(&d, "xa", &[("shoulder", s)]), &[c, sn, 0.0]));
     }
-    // Pin material just under the tool frame, at the default shoulder.
     let r = 30f64.to_radians();
     let (c, s) = (r.cos(), r.sin());
     assert!(eval_point(&t, &Ctx::new(0.0, vec![30.0]), [200.0 * c, 200.0 * s, 43.9]) < 0.0);
@@ -4706,7 +3879,6 @@ fn joint_limits_are_claims() {
 (def o (get (frame-of root/a/c base) \"origin\"))
 (def all (shape-of root))";
     let (d, t) = field(src, "all");
-    // The carriage's underside sits on the rail top, s along it.
     assert!(near(&nums(&d, "o"), &[100.0, 0.0, 8.0]), "{:?}", nums(&d, "o"));
     assert!(eval_point(&t, &Ctx::new(0.0, vec![100.0]), [100.0 + 20.0, 0.0, 12.0]) < 0.0);
     assert!(eval_point(&t, &Ctx::new(0.0, vec![100.0]), [100.0 + 24.0, 0.0, 12.0]) > 0.0);
@@ -4748,9 +3920,6 @@ fn joint_limits_are_claims() {
 #[test]
 fn assemblies_take_arguments() {
     use ink::claims::{ClaimOptions, Status::*, run_asserts};
-    // A motor whose rotor's turn is a parameter, driven by its instances:
-    // a default (still), a spin-up from a def of t, a gear pair's ratio of
-    // it, and a fixed angle passed through a parent's parameter.
     let src = "(body housing (shape (cylinder-z 10 20)) (frame axis (at (move 0 0 10))))
 (body rotor (shape (move (box 2 8 4) 0 0 2)) (frame base (at (rot-x 180))) (frame tip (at (move 6 0 4))))
 (def top 6000)
@@ -4772,13 +3941,11 @@ fn assemblies_take_arguments() {
 (def still-tip (get (frame-of root/still tip) \"origin\"))
 (def all (shape-of root))";
     let (d, _) = field(src, "all");
-    // Equal values share one assembly (bodies are shared by all of them).
     let child = |a: &str, i: &str| d.assembly(a).unwrap().instances.iter().find(|x| x.name == i).unwrap().child.clone();
     assert_eq!((child("root", "still"), child("root", "zero")), ("motor".into(), "motor".into()));
     assert_eq!((child("root", "m"), child("root", "q"), child("root/q", "g")), ("root/m".into(), "root/q".into(), "root/q/g".into()));
     assert_eq!(d.assembly("root/q/g").unwrap().instances.len(), 3, "n = 2: the housing and two rotors");
     assert_eq!(d.assembly("root/q").unwrap().params, vec![("a".to_string(), "30".to_string())]);
-    // The rotor turns by its argument (the file's own `angle` is not the parameter).
     let at = |name: &str, t: f64| {
         let Some(Value::Vec(v)) = d.def(name) else { panic!() };
         v.iter().map(|f| if let Value::Field(f, _) = f { eval_point(&Tape::new(&d.g, *f), &Ctx::new(t, vec![9000.0]), [0.0; 3]) } else { panic!() }).collect::<Vec<_>>()
@@ -4789,8 +3956,6 @@ fn assemblies_take_arguments() {
     assert!(near(&at("m-tip", 0.1), &[6.0 * r.cos(), 6.0 * r.sin(), 14.0]), "{:?}", at("m-tip", 0.1));
     let r = (-60f64).to_radians();
     assert!(near(&at("q-tip", 0.0), &[40.0 + 6.0 * r.cos(), 50.0 + 6.0 * r.sin(), 14.0]), "{:?}", at("q-tip", 0.0));
-    // The speed limit is a claim on the drive's rate, over the motion: the
-    // spin-up passes 6000 rpm at t = 2/3 of a second (at top-rpm 9000).
     let run = |top: f64, name: &str| {
         let d = ink::load_str(&format!("(import \"std\")\n{src}"), "test", Path::new(ROOT)).unwrap();
         let ctx = d.ctx(&[("top-rpm".into(), top.into())], 0.0).unwrap();
@@ -4798,7 +3963,6 @@ fn assemblies_take_arguments() {
         v.set_motion(Some((0.0, 1.0))).unwrap();
         run_asserts(&mut v, Some(name), false, ClaimOptions::default()).unwrap().asserts.remove(0).check
     };
-    // From rest: the rate starts on its floor, 0, so it holds to tolerance there.
     assert_eq!(run(5000.0, "speed-limits:root/m/r0").status, Holds);
     assert_eq!(run(5000.0, "speed-limits:motor/r0").status, Holds);
     let c = run(9000.0, "speed-limits:root/m/r0");
@@ -4821,9 +3985,6 @@ fn assemblies_take_arguments() {
 
 #[test]
 fn bodies_take_arguments() {
-    // A rod whose length is an argument, as an assembly's: its shape, an
-    // attribute and a frame read it. A slider's argument passes on to it,
-    // so the rod's shape reads t where a parent drives the slider with t.
     let src = "(body (rod (h 10) (w 2))
   (shape (move (box w w h) 0 0 (* 0.5 h)))
   (attr reach h)
@@ -4840,16 +4001,12 @@ fn bodies_take_arguments() {
 (def all (shape-of root))";
     let (d, all) = field(src, "all");
     let child = |a: &str, i: &str| d.assembly(a).unwrap().instances.iter().find(|x| x.name == i).unwrap().child.clone();
-    // The defaults, given or not, are the body as defined; equal values
-    // share one body; others build it again, named after the instance.
     assert_eq!((child("root", "plain"), child("root", "ten")), ("rod".into(), "rod".into()));
     assert_eq!((child("root", "c"), child("root", "d"), child("root/a", "r")), ("root/c".into(), "root/c".into(), "root/a/r".into()));
     let b = d.body("root/c").unwrap();
     assert_eq!((b.of.as_deref(), b.params.clone()), (Some("rod"), vec![("h".to_string(), "30".to_string()), ("w".to_string(), "2".to_string())]));
-    // The moving rod reads t (through the slider's argument); the others do not.
     let reads_t = |n: &str| d.g.depends_on(d.body(n).unwrap().shape, |v| matches!(v, ink::graph::Var::T));
     assert!(reads_t("root/a/r") && !reads_t("rod") && !reads_t("root/c"));
-    // Its shape and its frame follow the slider: 20 long at t = 0, 30 at t = 1.
     let inside = |t: f64, p: [f64; 3]| eval_point(&all, &Ctx::new(t, vec![]), p) < 0.0;
     assert!(!inside(0.0, [0.0, 0.0, 25.0]) && inside(1.0, [0.0, 0.0, 25.0]) && inside(0.0, [30.0, 0.0, 25.0]));
     let Some(Value::Vec(v)) = d.def("tip") else { panic!() };
@@ -4866,21 +4023,9 @@ fn bodies_take_arguments() {
     }
 }
 
-/// Over a motion, a contact is proven over each step's moments at once
-/// (bounds over the step see the parts move), or at the step's middle to
-/// the tolerance less how far one part moves relative to the other. A
-/// block sliding 10 mm along a wall it touches is proven at rest, no
-/// pieces: the wall without its end planes reads nothing along the slide
-/// (motion::Relaxed; not the 16 starting pieces, its face seen still by
-/// bounds over each); a block turning on a still table it rests on, 8 mm
-/// out, by its envelope (the cylinder it turns in, resting on the table)
-/// with no pieces, not 16 steps over time. Resting on a turntable that
-/// turns it, one instance's parts,
-/// the pair is asked with t ranged: one search, no pieces.
 #[test]
 fn a_contact_over_a_motion_steps_by_how_its_parts_move_relative_to_each_other() {
     use ink::claims::{ClaimOptions, Status, run_asserts};
-    use ink::view::ModelView;
     let slide = "(import \"std\")
 (t-span 0 1s)
 (body block (shape (box 2 2 2)))
@@ -4903,9 +4048,7 @@ fn a_contact_over_a_motion_steps_by_how_its_parts_move_relative_to_each_other() 
 (require seated (disjoint (shape-of root/t/table) (shape-of root/t/block)))"
     );
     let steps = |src: &str, tol: Option<f64>| {
-        let doc = ink::load_str(src, "motion", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-        let ctx = doc.ctx(&[], 0.0).unwrap();
-        let mut v = ModelView::new(doc, ctx);
+        let mut v = view(src);
         v.set_motion(v.doc.t_span).unwrap();
         let r = run_asserts(&mut v, None, false, ClaimOptions { accuracy: tol, ..ClaimOptions::default() }).unwrap();
         let c = &r.asserts[0].check;
@@ -4917,13 +4060,6 @@ fn a_contact_over_a_motion_steps_by_how_its_parts_move_relative_to_each_other() 
     assert_eq!((steps(&together, Some(0.5)), steps(&together, None)), (0, 0));
 }
 
-/// tests/motion: tiny moving models, each checked over its `(t-span ...)`
-/// with t ranged, every claim as its
-/// `; expect-status:` lines say (else it holds), over their declared
-/// tolerances. Each catches a wrong answer over the motion (a body's
-/// radius, a parent's turn, a slide's or a value's rate, a ranged rate, a
-/// nonlinear drive, a jump) or a measured input (solved, sampled) taken
-/// for a proof.
 #[test]
 #[ignore = "slow: owed for a change to motion: frames, rates, ranged params over t (tests/motion)"]
 fn motion_models_hold_or_fail_as_declared() {
@@ -4935,19 +4071,16 @@ fn motion_models_hold_or_fail_as_declared() {
     assert!(files.len() >= 5);
     let load = |f: &Path| {
         let mut v = ModelView::load_in(ink::registry(), f, &[], 0.0)?;
-        // Over the declared tolerances, as ink require ranges them.
         let spans = v.declared_spans().unwrap();
         v.set_param_spans(&spans).unwrap();
         v.set_motion(v.doc.t_span).unwrap();
         Ok::<_, ink::InkError>(v)
     };
-    // The models side by side: one after another, they are this binary's longest test.
     use rayon::prelude::*;
     files.par_iter().for_each(|f| {
         let text = std::fs::read_to_string(f).unwrap();
         let mut v = match load(f) {
             Ok(v) => v,
-            // A model using a package this build lacks (a solve, without design).
             Err(e) if e.message.ends_with("not in this build") => return,
             Err(e) => panic!("{f:?}: {e:?}"),
         };
@@ -4955,8 +4088,6 @@ fn motion_models_hold_or_fail_as_declared() {
         let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
         for a in &r.asserts {
             let want = text.lines().find_map(|l| l.strip_prefix(&format!("; expect-status: {} ", a.name))).map(str::trim);
-            // As the model rule's verdict: the status, and `estimate` after
-            // one that holds or fails with no tolerance.
             let st = a.check.status;
             let estimate = st != ink::claims::Status::Unknown && a.check.accuracy.is_none();
             let got = if estimate { format!("{} estimate", st.as_str()) } else { st.as_str().to_string() };
@@ -4964,48 +4095,35 @@ fn motion_models_hold_or_fail_as_declared() {
                 Some(w) => assert_eq!(got, w, "{f:?} {}: {:?}", a.name, a.check),
                 None => assert!(a.check.holds_guaranteed(), "{f:?} {}: {:?}", a.name, a.check),
             }
-            // A ball 1e12 out is outside ink's range: not checked.
             if matches!(a.check.evidence, ink::claims::Evidence::Outside(_)) {
                 continue;
             }
             let m = a.check.motion.as_ref().unwrap_or_else(|| panic!("{f:?} {} was stepped", a.name));
-            // An estimate never comes from the proof path, but a proof
-            // about inexact inputs (samples).
             if estimate {
                 assert!(!m.bound || a.check.inexact.any(), "{f:?} {}: {:?}", a.name, a.check);
             }
         }
     });
-    // The arm's pieces find the post where the arm starts and ends.
     let mut v = load(&dir.join("spin-arm.ink")).unwrap();
     let r = run_asserts(&mut v, Some("sweeps-post"), false, ClaimOptions::default()).unwrap();
     let t = r.asserts[0].check.motion.as_ref().unwrap().motion.t.unwrap();
-    // Within 0.02 of an end (NaN fails, as it must).
     assert!((t - 0.5).abs() > 0.48, "{t}");
-    // Two lines turned by one drive: the post in reach is hit at a moment
-    // the arm reaches it (90 degrees of a turn).
     let mut v = load(&dir.join("shared-drive.ink")).unwrap();
     let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
     let (clear, hits) = (&r.asserts[0].check, &r.asserts[1].check);
     assert!(clear.status == ink::claims::Status::Holds, "{clear:?}");
     let t = hits.motion.as_ref().unwrap().motion.t.unwrap();
     assert!(hits.status == ink::claims::Status::Fails && (0.0..=1.0).contains(&t) && ((3600.0 * t) % 360.0 - 90.0).abs() < 3.0, "{hits:?}");
-    // Lines at 1/3 and 2/3 of a drive of 1080 degrees a second: the arms
-    // that never meet hold, and those that meet only near 700 degrees of
-    // each 1080 fail at a moment there, in some second.
     let mut v = load(&dir.join("train-rates.ink")).unwrap();
     let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
     let (meets, misses) = (&r.asserts[0].check, &r.asserts[1].check);
     let t = meets.motion.as_ref().unwrap().motion.t.unwrap();
     assert!(meets.status == ink::claims::Status::Fails && (0.638..0.712).contains(&(t % 1.0)), "{meets:?}");
     assert!(misses.status == ink::claims::Status::Holds, "{misses:?}");
-    // A speed pulse past its limit fails at a moment inside it.
     let mut v = load(&dir.join("speed-step.ink")).unwrap();
     let r = run_asserts(&mut v, Some("speed-limits:root/pulse"), false, ClaimOptions::default()).unwrap();
     let t = r.asserts[0].check.motion.as_ref().unwrap().motion.t.unwrap();
     assert!((0.53..=0.54).contains(&t), "{t}");
-    // A drive's jump is unbounded speed: its speed limit is unknown at the
-    // jump, never held.
     let jump = |file: &str, name: &str, start: f64, at: f64| {
         let mut v = load(&dir.join(file)).unwrap();
         v.set_motion(Some((start, v.motion.unwrap().1))).unwrap();
@@ -5015,16 +4133,12 @@ fn motion_models_hold_or_fail_as_declared() {
         assert!((t - at).abs() < 1e-3 && c.status == ink::claims::Status::Unknown, "{c:?}");
     };
     jump("speed-step.ink", "speed-limits:root/jump", 0.0, 0.5);
-    // 360t mod 180 also turns through half a revolution at the opening
-    // endpoint. Starting after that wrap exposes the next one at 0.5.
     jump("turn-wraps.ink", "speed-limits:root/flipped", 0.0, 0.0);
     jump("turn-wraps.ink", "speed-limits:root/flipped", 0.125, 0.5);
 }
 
 #[test]
 fn std_blends_are_constructions_of_their_own() {
-    // A can's wall names no point of its rim's fillet, so the
-    // wall's face is the cylinder alone.
     let src = "(def can-shell (max (tag can-wall (circle-2d 6)) (tag can-flats (- (abs y) 5))))
                (def can (fillet-intersect can-shell (- (abs z) 10) 1.5 90))
                (def ch (chamfer-union (- z) (- x) 2))
@@ -5033,21 +4147,16 @@ fn std_blends_are_constructions_of_their_own() {
     let (d, t) = field(src, "can");
     let names = |t: &Tape, p: [f64; 3]| -> Vec<String> { ink::eval::provenance(t, &CTX, p).iter().map(|&i| d.g.tag_names[i as usize].clone()).collect() };
     assert!(names(&t, [6.0, 0.0, 0.0]).contains(&"can-wall".to_string()));
-    // 45 degrees round the fillet's arc, centred at radius 4.5, height 8.5.
     let (s, c) = 45f64.to_radians().sin_cos();
     let p = [4.5 + 1.5 * c, 0.0, 8.5 + 1.5 * s];
     assert!(eval_point(&t, &CTX, p).abs() < 1e-9);
     let n = names(&t, p);
     assert!(n.contains(&"fillet".to_string()) && !n.contains(&"can-wall".to_string()), "{n:?}");
-    // The bevel and the smooth blend likewise, where the two sides are equal.
     for (def, name, p) in [("ch", "chamfer", [-1.0, 0.0, -1.0]), ("sm", "blend", [-0.5, 0.0, -0.5])] {
         let (_d, t) = field(src, def);
         assert!(eval_point(&t, &CTX, p).abs() < 1e-12, "{def}");
         assert!(names(&t, p).contains(&name.to_string()), "{def}: {:?}", names(&t, p));
     }
-    // Outside its band (the balls 8 apart, blended over 1) the blend
-    // changes nothing: a ball's face is the ball's, whichever operand of
-    // the min the blend is.
     let (_d, t) = field(src, "balls");
     for (p, ball) in [([-1.0, 0.0, 0.0], "ball"), ([0.0, 1.0, 0.0], "ball"), ([11.0, 0.0, 0.0], "other")] {
         let n = names(&t, p);
@@ -5057,10 +4166,6 @@ fn std_blends_are_constructions_of_their_own() {
 
 #[test]
 fn a_name_tied_with_what_it_names_forms_the_face() {
-    // A flat screw head: its top, the plane z named head-top, ties in the
-    // max with the slab's own z. The named side is z itself, by a name and
-    // a choice, not a construction on it: the survey's walk sees head-top
-    // form the top (a construction computing from z would not).
     let src = "(def head (max (tag countersink (- (len2 x y) (+ 3 z))) (tag head-top z) (slab-z -2 0)))\n\
                (def top (max (tag top-face z) z))";
     let (d, t) = field(src, "head");
@@ -5070,7 +4175,6 @@ fn a_name_tied_with_what_it_names_forms_the_face() {
         let decided = named(ink::eval::decided_names(&t, &CTX, p, 0.01));
         assert!(decided.contains(&"head-top".to_string()), "{p:?}: {decided:?}");
     }
-    // Tied with what it names directly, the name is the point's.
     let (d2, t2) = field(src, "top");
     let shown: Vec<String> = ink::eval::provenance(&t2, &CTX, [0.3, 0.0, 0.0]).iter().map(|&i| d2.g.tag_names[i as usize].clone()).collect();
     assert!(shown.contains(&"top-face".to_string()), "{shown:?}");
@@ -5078,8 +4182,6 @@ fn a_name_tied_with_what_it_names_forms_the_face() {
 
 #[test]
 fn degenerate_forms_are_errors_not_panics() {
-    // Operations must not fail: a form or claim missing its parts, or with
-    // an empty list where a part goes, is a load error.
     let claims = ["empty", "disjoint", "subset", "within", "clearance", "range", "volume", "min-thickness", "cavities", "value", "overlaps", "integral", "mean", "metric"];
     let mut srcs: Vec<String> = ["()", "(())", "(require)", "(require ())", "(require x)", "(require x ())", "(require x (()))"].map(String::from).into();
     for h in ink::lang::CORE_FORMS {
@@ -5097,16 +4199,8 @@ fn degenerate_forms_are_errors_not_panics() {
 
 #[test]
 fn a_circulating_belts_wraps_are_undecided_only_in_their_tooth_band() {
-    // A belt whose shift reads t, bounded over a span in which it goes
-    // round many times (as a viewer bounds a shape that moves): each wrap's
-    // tooth section is turned by its angle, so a cell inside the root
-    // circle, or between the land and the back, is decided at any turn.
-    // Turned about the origin instead (rotate-z), a cell's box swings
-    // toward the centre, and most of the wrap inside the back is maybe
-    // surface.
     use ink::interval::I;
     let span = Ctx { t_span: Some((0.0, 10.0)), ..CTX.clone() };
-    // Two radii exercise the arc's local coordinates at different scales.
     for (radius, h) in [(6.0, 0.1), (14.0, 0.2)] {
         let src = format!("(import \"tests/fixtures/belt.ink\" as b)\n(def belt (b.belt {radius} 60 (* 1000 (/ t 1s))))");
         let (_d, t) = field(&src, "belt");
@@ -5122,14 +4216,6 @@ fn a_circulating_belts_wraps_are_undecided_only_in_their_tooth_band() {
     }
 }
 
-/// A shape claim's tolerance is a length, whatever the field's scale (a
-/// field-value tolerance would not be: 1000 a has the solid of a, and its
-/// values a thousand times a's). Two 10 mm cubes whose faces overlap by
-/// 0.03, or by 0.08 (no point deeper than 0.04, though the finest cells lie
-/// wholly inside the overlap: points beyond them settle them), are proven
-/// disjoint to 0.05 mm, with either one's field scaled by 1000 or by
-/// 1/1000; by 0.2 they are disproven, whatever the scale, the witness's
-/// cube of half-side 0.05 inside both.
 #[test]
 fn a_tolerance_is_a_length_whatever_the_fields_scale() {
     use ink::claims::Status;
@@ -5143,16 +4229,11 @@ fn a_tolerance_is_a_length_whatever_the_fields_scale() {
         let want = if name.starts_with("shallow") { Status::Holds } else { Status::Fails };
         assert!(c.status == want && c.accuracy == Some(0.05), "{name}: {c:?}");
         if let ink::claims::Evidence::Empty(ink::ranged::Proof { verdict: ink::query::Verdict::Disproven { witness, .. }, .. }) = c.evidence {
-            // 0.05 inside both along x: the overlap is 4.8 .. 5.0.
             assert!((4.85..=4.95).contains(&witness[0]), "{name}: {witness:?}");
         }
     }
 }
 
-/// Parts that sit against each other: `touches` holds where they overlap
-/// no deeper than the tolerance and come within it of each other (flush,
-/// 0.03 into each other, 0.03 apart), and fails where they float (0.2
-/// apart: not seated) or overlap deeper (0.2 into each other).
 #[test]
 fn touching_parts_are_seated_and_not_clashing() {
     use ink::claims::Status;
@@ -5168,9 +4249,6 @@ fn touching_parts_are_seated_and_not_clashing() {
 #[test]
 fn touching_over_params_fails_only_apart_at_every_value() {
     use ink::claims::{ClaimOptions, Status, run_asserts};
-    // A contact found at one value says nothing of the others: seated
-    // throughout, or floating at some values, is unknown; apart throughout
-    // fails.
     let src = "(import \"std\")
 (param near 0.01 (tol 0 0.02))
 (param far 0.01 (tol 0 1))
@@ -5179,9 +4257,7 @@ fn touching_over_params_fails_only_apart_at_every_value() {
 (require seated (touches a (move (box 1 1 1) (+ 1 near) 0 0)))
 (require floats (touches a (move (box 1 1 1) (+ 1 far) 0 0)))
 (require apart (touches a (move (box 1 1 1) (+ 1 off) 0 0)))";
-    let doc = ink::load_str(src, "touch", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-    let ctx = doc.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(doc, ctx);
+    let mut v = view(src);
     let spans = v.declared_spans().unwrap();
     v.set_param_spans(&spans).unwrap();
     let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
@@ -5189,9 +4265,6 @@ fn touching_over_params_fails_only_apart_at_every_value() {
     assert_eq!(got, [Status::Unknown, Status::Unknown, Status::Fails], "{r:?}");
 }
 
-/// A point (std's probe) is inside or outside a shape by the field's sign
-/// there, exactly: no tolerance (a tiny cube held to a tolerance larger
-/// than itself could not fail), and none may be given.
 #[test]
 fn a_probe_is_a_point_decided_exactly() {
     use ink::claims::Status;
@@ -5204,13 +4277,9 @@ fn a_probe_is_a_point_decided_exactly() {
     );
     let got: Vec<Status> = c.iter().map(|(_, c)| c.status).collect();
     assert_eq!(got, [Status::Holds, Status::Holds, Status::Fails, Status::Fails]);
-    // Exact: a tolerance of 0.
     assert!(c.iter().all(|(_, c)| c.accuracy == Some(0.0)), "{c:?}");
 }
 
-/// A point moves with what moves it: place puts it at a frame (R p + T,
-/// forward, as std's in-frame-point at a path frame). Arithmetic on it is
-/// an error: a point is no field.
 #[test]
 fn a_probe_moves_as_a_point() {
     use ink::claims::Status;
@@ -5228,16 +4297,6 @@ fn a_probe_moves_as_a_point() {
     }
 }
 
-/// A warp says where a shape is read from, not where a point goes (that
-/// is its inverse), so a warp of a point is an error. Each warp below,
-/// taken as moving the point, to its inverse by cofactors over the
-/// determinant, would prove each claim at a point no preimage is at: a
-/// warp not affine though its derivatives are numbers (floor's); a time
-/// map reading x, which makes the inner warp's 1 + t^2 a field of x (x (1 +
-/// x^2) = 1 has no root at 1); a matrix singular in real numbers (row 3 =
-/// row 1 + row 2) whose rounded determinant is 32; a scale of 1e200 whose
-/// inverse overflows to the origin; t x over t in [0, 1], singular at t =
-/// 0 (there an estimate that holds, at the steps).
 #[test]
 fn a_warp_does_not_move_a_point() {
     let loaded: Vec<&str> = [
@@ -5263,13 +4322,6 @@ fn a_warp_does_not_move_a_point() {
     assert!(loaded.is_empty(), "a point moved by a warp: {loaded:#?}");
 }
 
-/// A point's sign is its bounds there, rounded outward: at x = 1e16 they
-/// straddle 0, and neither side is proven. A
-/// point placed past the largest number is at infinity, no point: the field
-/// there (a sphere's, infinite) would prove it both outside and inside the
-/// sphere's complement; so too with another coordinate ranged, where the
-/// field reads the coordinates as expressions and the overflow is not
-/// looked for at a placeholder origin.
 #[test]
 fn a_point_far_out_is_never_both_inside_and_outside() {
     use ink::claims::{ClaimOptions, Status, run_asserts};
@@ -5293,12 +4345,6 @@ fn a_point_far_out_is_never_both_inside_and_outside() {
     assert!(r.asserts.len() == 2 && r.asserts.iter().all(|a| a.check.status == Status::Unknown), "{:?}", r.asserts.iter().map(|a| &a.check).collect::<Vec<_>>());
 }
 
-/// A point on a branch cut of its field's formula: an ISO thread's angle
-/// cuts at its roots, where the angle's bounds at the point, rounded
-/// outward, reach either side of atan2's cut. Bounded as a choice of the
-/// two sides (eval::forked), each near pi, the point's own bounds are one
-/// number's (a probe of metal at the internal thread's minor diameter; a
-/// DIN 1587 nut's).
 #[test]
 fn a_probe_on_a_thread_root_is_decided() {
     use ink::claims::{ClaimOptions, Evidence, Status, run_asserts};
@@ -5312,12 +4358,6 @@ fn a_probe_on_a_thread_root_is_decided() {
     }
 }
 
-/// A point on a tooth's centre line, where std's involute gear folds its
-/// angle (a mod of atan2 that wraps there): on the +x axis the angle is
-/// exactly 0 (SUS1-15's back-frame-in: placed by a half turn, exact since
-/// quarter turns are); a tooth over, turned by 24 degrees, its bounds reach
-/// either side of the wrap, a choice of two sides (eval::forked), not the
-/// whole tooth they span.
 #[test]
 fn a_probe_on_a_gear_tooth_centre_line_is_decided() {
     use ink::claims::{ClaimOptions, Evidence, Status, run_asserts};
@@ -5326,9 +4366,7 @@ fn a_probe_on_a_gear_tooth_centre_line_is_decided() {
                (require root (subset (probe 6.25 0 5) g))
                (require turned (subset (place (probe 6.25 0 -0.06) (at (rot-x 180))) g))
                (require tooth-1 (subset (place (probe 6.25 0 5) (at (rot-z 24))) g))";
-    let doc = ink::load_str(src, "claims", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-    let ctx = doc.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(doc, ctx);
+    let mut v = view(src);
     for a in run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap().asserts {
         let c = &a.check;
         let Evidence::Point { bounds, .. } = c.evidence else { panic!("{c:?}") };
@@ -5336,13 +4374,6 @@ fn a_probe_on_a_gear_tooth_centre_line_is_decided() {
     }
 }
 
-/// An overlap whose intersection's proven box is thinner than twice the
-/// accuracy cannot be shown at it (no point of it is deeper than the
-/// accuracy), and says so: a probe box 0.02 across against the model's
-/// 0.05. At an accuracy under half its side it holds, as does a fit 0.02
-/// deep (unknown at 0.05: the boxes of 10 mm shapes are proven to cells
-/// coarser than the fit, so its hint is the search's); a deep overlap
-/// holds and says nothing of it.
 #[test]
 fn an_overlap_thinner_than_twice_the_accuracy_says_so() {
     use ink::claims::{ClaimOptions, Evidence, Status, run_asserts};
@@ -5352,9 +4383,7 @@ fn an_overlap_thinner_than_twice_the_accuracy_says_so() {
                (require probe-fine (overlaps (shape-of f) (box 0.02 0.02 0.05)) (accuracy 0.005))\n\
                (require fit-fine (overlaps (shape-of f) (move (box 2 2 2) 5.98 0 0)) (accuracy 0.005))\n\
                (require deep (overlaps (shape-of f) (move (box 2 2 2) 4.5 0 0)))\n";
-    let doc = ink::load_str(src, "thin-overlap", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"));
-    let ctx = doc.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(doc, ctx);
+    let mut v = view(src);
     let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
     let thin = |i: usize| match &r.asserts[i].check.evidence {
         Evidence::Overlaps(_, t) => *t,
@@ -5369,18 +4398,6 @@ fn an_overlap_thinner_than_twice_the_accuracy_says_so() {
     }
 }
 
-/// std's belt places its teeth by how far a point is along the path from
-/// the nearest tooth (a fold of std's mod), which the kernel shows
-/// continuous where the mod wraps: so a box across several teeth has a
-/// slope bound. Every box of 2 mm the surface may cross bounds its slope,
-/// over a closed belt's whole length and both wraps, and over an open
-/// route whose start moves with t round a wheel half a turn, give or take
-/// (its sweep crosses half a turn in the span), save those holding a
-/// wheel's centre, where the angle round it is undefined. Sampled
-/// gradients and pairs of points, at moments across the span, lie within
-/// the bounds. The belt is a GT2 (tests/fixtures/gt2-belt.json, its
-/// profile's record), 6 mm wide: closed on 20 and 36 teeth 60 mm apart,
-/// and open round a 20-tooth wheel.
 #[test]
 fn a_belts_teeth_have_bounded_slope_across_several() {
     use ink::interval::I;

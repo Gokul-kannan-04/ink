@@ -1,17 +1,13 @@
-//! Batched point evaluation and point derivatives.
-
 use super::context::Ctx;
-use super::corner::corner_reach_point;
+use super::corner::{corner_reach_point, corner_reach_points};
 use crate::V3;
 use crate::graph::{BinOp, UnOp, Var, bin_f64, dbin, defined, div_f64, dun, un_f64};
 use crate::tape::{Op, Tape};
 
-/// Lane width for batched evaluation (8 AVX-512 vectors of f64).
+/// 8 AVX-512 vectors of f64.
 pub const L: usize = 64;
 
 pub fn eval_points(tape: &Tape, ctx: &Ctx, pts: &[V3], out: &mut Vec<f64>) {
-    // A lone point in one lane, a few (a cell's samples) in narrow
-    // lanes, as eval_grads.
     match pts.len() {
         1 => points_in::<1>(tape, ctx, pts, out),
         ..=8 => points_in::<8>(tape, ctx, pts, out),
@@ -19,7 +15,6 @@ pub fn eval_points(tape: &Tape, ctx: &Ctx, pts: &[V3], out: &mut Vec<f64>) {
     }
 }
 
-/// `eval_points` in chunks of N points.
 fn points_in<const N: usize>(tape: &Tape, ctx: &Ctx, pts: &[V3], out: &mut Vec<f64>) {
     out.clear();
     out.reserve(pts.len());
@@ -37,7 +32,6 @@ fn points_in<const N: usize>(tape: &Tape, ctx: &Ctx, pts: &[V3], out: &mut Vec<f
     }
 }
 
-/// `eval_points` split across all cores (for large point sets).
 pub fn eval_points_par(tape: &Tape, ctx: &Ctx, pts: &[V3]) -> Vec<f64> {
     use rayon::prelude::*;
     pts.par_chunks(4096)
@@ -55,8 +49,6 @@ pub fn eval_point(tape: &Tape, ctx: &Ctx, p: V3) -> f64 {
     s[tape.out_slot()][0]
 }
 
-/// The tape over N points at once, one lane each (L for batches, 1 for a
-/// lone point: the same code, so the same values).
 fn run_lanes<const N: usize>(tape: &Tape, ctx: &Ctx, x: &[f64; N], y: &[f64; N], z: &[f64; N], s: &mut [[f64; N]]) {
     for (i, ins) in tape.code.iter().enumerate() {
         let o = ins.out as usize;
@@ -106,23 +98,27 @@ fn run_lanes<const N: usize>(tape: &Tape, ctx: &Ctx, x: &[f64; N], y: &[f64; N],
                 let f = &tape.code[tape.ssa[i].b as usize];
                 let (cx, cy, cz) = (s[f.a as usize], s[f.b as usize], s[f.c as usize]);
                 let (ta, tb) = (&tape.forms[fa as usize], &tape.forms[fb as usize]);
-                let mut out = [0.0; N];
-                for k in 0..N {
-                    if gv[k] < 0.0 {
-                        out[k] = corner_reach_point(ta, tb, ctx, rv[k], [cx[k], cy[k], cz[k]]);
-                    }
-                }
-                s[o] = out;
+                s[o] = corner_lanes(ta, tb, ctx, N, &rv, &gv, [&cx, &cy, &cz]);
             }
         }
     }
 }
 
-/// Slot `o` of each lane as `f` of slots `args` there, read where they are:
-/// copying a slot of L lanes per operand cost more than the arithmetic. An
-/// output that reuses an operand's slot is computed whole first and then
-/// stored: each lane reads only its own lane, so the values are the same
-/// as writing lane by lane, and the loop is the same straight one.
+fn corner_lanes<const N: usize>(ta: &Tape, tb: &Tape, ctx: &Ctx, n: usize, r: &[f64; N], guard: &[f64; N], q: [&[f64; N]; 3]) -> [f64; N] {
+    let mut out = [0.0; N];
+    let lanes: Vec<usize> = (0..n).filter(|&k| guard[k] < 0.0).collect();
+    if !lanes.is_empty() {
+        let at: Vec<V3> = lanes.iter().map(|&k| q.map(|c| c[k])).collect();
+        let rs: Vec<f64> = lanes.iter().map(|&k| r[k]).collect();
+        for (&k, v) in lanes.iter().zip(corner_reach_points(ta, tb, ctx, &rs, &at)) {
+            out[k] = v;
+        }
+    }
+    out
+}
+
+/// Read in place: copying L lanes per operand cost more than the arithmetic. An
+/// output reusing an operand's slot is computed whole first, then stored.
 #[inline(always)]
 fn lanes<const N: usize>(s: &mut [[f64; N]], o: usize, args: [usize; 3], f: impl Fn([f64; 3]) -> f64) {
     if args.contains(&o) {
@@ -143,10 +139,7 @@ fn lanes<const N: usize>(s: &mut [[f64; N]], o: usize, args: [usize; 3], f: impl
     }
 }
 
-/// Value and spatial gradient `[f, df/dx, df/dy, df/dz]` at each point.
 pub fn eval_grads(tape: &Tape, ctx: &Ctx, pts: &[V3]) -> Vec<[f64; 4]> {
-    // A few points (a cell's samples) in narrow lanes: the slots are
-    // allocated, and each op run, per lane.
     match pts.len() {
         1 => grads_in::<1>(tape, ctx, pts),
         0 | 2..=8 => grads_in::<8>(tape, ctx, pts),
@@ -156,9 +149,8 @@ pub fn eval_grads(tape: &Tape, ctx: &Ctx, pts: &[V3]) -> Vec<[f64; 4]> {
     }
 }
 
-/// Gradients at intermediate instructions of the same tape. Record the
-/// results before their slots are reused. Indices must be distinct, in
-/// increasing order and in range.
+/// Record results before their slots are reused. Indices must be distinct,
+/// increasing and in range.
 pub fn eval_grads_at(tape: &Tape, ctx: &Ctx, pts: &[V3], instructions: &[usize]) -> Vec<Vec<[f64; 4]>> {
     assert!(instructions.windows(2).all(|w| w[0] < w[1]) && instructions.last().is_none_or(|&i| i < tape.len()));
     if instructions.is_empty() {
@@ -176,7 +168,6 @@ pub fn eval_grads_at(tape: &Tape, ctx: &Ctx, pts: &[V3], instructions: &[usize])
     picked
 }
 
-/// `eval_grads` in chunks of N points.
 fn grads_in<const N: usize>(tape: &Tape, ctx: &Ctx, pts: &[V3]) -> Vec<[f64; 4]> {
     grad_batches::<N, false>(tape, ctx, pts, &[], &mut [])
 }
@@ -184,7 +175,6 @@ fn grads_in<const N: usize>(tape: &Tape, ctx: &Ctx, pts: &[V3]) -> Vec<[f64; 4]>
 #[cfg(test)]
 thread_local! { pub(super) static GRAD_INSTRUCTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
-/// Capture the requested gradients, or return just the final gradient.
 fn grad_batches<const N: usize, const PICK: bool>(tape: &Tape, ctx: &Ctx, pts: &[V3], instructions: &[usize], picked: &mut [Vec<[f64; 4]>]) -> Vec<[f64; 4]> {
     let mut out = if PICK { Vec::new() } else { Vec::with_capacity(pts.len()) };
     let mut s = vec![[[0.0f64; N]; 4]; tape.nslots];
@@ -214,8 +204,7 @@ fn grad_batches<const N: usize, const PICK: bool>(tape: &Tape, ctx: &Ctx, pts: &
                 Op::Var(Var::Param(p)) => s[o] = [[ctx.params[p as usize]; N], [0.0; N], [0.0; N], [0.0; N]],
                 Op::Un(op) => {
                     let a = [ins.a as usize; 3];
-                    // Dispatch before the lane loop, as for Bin: a match
-                    // in each lane kept it scalar.
+                    // Dispatch before the lane loop: a match in each lane kept it scalar.
                     match op {
                         UnOp::Neg => un_grad(&mut s, o, a, |x| dun(UnOp::Neg, x)),
                         UnOp::Abs => un_grad(&mut s, o, a, |x| dun(UnOp::Abs, x)),
@@ -229,8 +218,7 @@ fn grad_batches<const N: usize, const PICK: bool>(tape: &Tape, ctx: &Ctx, pts: &
                 }
                 Op::Bin(op) => {
                     let args = [ins.a as usize, ins.b as usize, ins.b as usize];
-                    // Dispatch before the lane loop for the common ops,
-                    // so its arithmetic can be vectorized.
+                    // Dispatch before the lane loop so its arithmetic vectorizes.
                     match op {
                         BinOp::Add => bin_grad(&mut s, o, args, |a, b| dbin(BinOp::Add, a, b)),
                         BinOp::Sub => bin_grad(&mut s, o, args, |a, b| dbin(BinOp::Sub, a, b)),
@@ -243,8 +231,6 @@ fn grad_batches<const N: usize, const PICK: bool>(tape: &Tape, ctx: &Ctx, pts: &
                 }
                 Op::Select => grad_lanes(&mut s, o, [ins.a as usize, ins.b as usize, ins.c as usize], |x| if x[0][0] < 0.0 { x[1] } else { x[2] }),
                 Op::Read => {
-                    // An op of its coordinates: its partials (its form's
-                    // gradient there) chained with theirs.
                     let f = &tape.code[tape.ssa[i].b as usize];
                     let (cx, cy, cz) = (s[f.a as usize], s[f.b as usize], s[f.c as usize]);
                     let at: Vec<V3> = (0..chunk.len()).map(|k| [cx[0][k], cy[0][k], cz[0][k]]).collect();
@@ -262,7 +248,6 @@ fn grad_batches<const N: usize, const PICK: bool>(tape: &Tape, ctx: &Ctx, pts: &
                 Op::Within(_) => s[o] = [s[ins.c as usize][0], [0.0; N], [0.0; N], [0.0; N]],
                 Op::Frame => s[o] = [[0.0; N]; 4],
                 Op::Grid(gi, m) => {
-                    // Chain rule through the coordinate expressions.
                     let (cx, cy, cz) = (s[ins.a as usize], s[ins.b as usize], s[ins.c as usize]);
                     let g = &tape.grids[gi as usize];
                     let r = &mut s[o];
@@ -280,13 +265,7 @@ fn grad_batches<const N: usize, const PICK: bool>(tape: &Tape, ctx: &Ctx, pts: &
                     let f = &tape.code[tape.ssa[i].b as usize];
                     let (cx, cy, cz) = (s[f.a as usize][0], s[f.b as usize][0], s[f.c as usize][0]);
                     let (ta, tb) = (&tape.forms[fa as usize], &tape.forms[fb as usize]);
-                    let mut out = [[0.0; N]; 4];
-                    for k in 0..chunk.len() {
-                        if gv[k] < 0.0 {
-                            out[0][k] = corner_reach_point(ta, tb, ctx, rv[k], [cx[k], cy[k], cz[k]]);
-                        }
-                    }
-                    s[o] = out;
+                    s[o] = [corner_lanes(ta, tb, ctx, chunk.len(), &rv, &gv, [&cx, &cy, &cz]), [0.0; N], [0.0; N], [0.0; N]];
                 }
             }
             if PICK && instructions.get(next) == Some(&i) {
@@ -322,12 +301,9 @@ fn bin_grad<const N: usize>(s: &mut [[[f64; N]; 4]], o: usize, args: [usize; 3],
     });
 }
 
-/// `lanes` for values and their gradients (`grads_in`'s slots): each
-/// lane's value and partials as `f` of its operands'. An output that reuses
-/// an operand's slot is computed whole, then stored, as `lanes` does:
-/// written lane by lane through the shared slot, each lane's operands were
-/// copied out one at a time and read back wider than written, which stalled
-/// (half of `grads_in`'s time on the Falcon swerve check).
+/// Written lane by lane through a shared slot, operands were copied out and read
+/// back wider than written, which stalled (half of grads_in's time on the Falcon
+/// swerve check).
 #[inline(always)]
 fn grad_lanes<const N: usize>(s: &mut [[[f64; N]; 4]], o: usize, args: [usize; 3], f: impl Fn([[f64; 4]; 3]) -> [f64; 4]) {
     let lane = |x: &[[f64; N]; 4], k: usize| [x[0][k], x[1][k], x[2][k], x[3][k]];
@@ -350,34 +326,26 @@ fn grad_lanes<const N: usize>(s: &mut [[[f64; N]; 4]], o: usize, args: [usize; 3
     }
 }
 
-/// The chain rule's product: `0 * inf = 0` (a zero partial means "no
-/// dependence"), as the value rules have it.
+/// 0 * inf = 0: a zero partial means no dependence, as the value rules have it.
 #[inline]
 fn mul0(f: f64, d: f64) -> f64 {
     if f == 0.0 || d == 0.0 { 0.0 } else { f * d }
 }
 
-/// The chain rule through three coordinates: partials `f` times their
-/// derivatives `d`, summed in order under the value rules (each sum
-/// defined), as graph::Graph::diff writes it.
+/// Summed in order under the value rules, as Graph::diff writes it.
 #[inline]
 fn chain(f: V3, d: V3) -> f64 {
     defined(defined(mul0(f[0], d[0]) + mul0(f[1], d[1])) + mul0(f[2], d[2]))
 }
 
-/// Value and every partial derivative at one point:
 /// `[f, d/dx, d/dy, d/dz, d/dt, d/dparam0, ...]`.
 pub fn eval_dual(tape: &Tape, ctx: &Ctx, p: V3) -> Vec<f64> {
     let dirs: Vec<usize> = (0..4 + ctx.params.len()).collect();
     dual_along(tape, ctx, p, &dirs)
 }
 
-/// `eval_dual` with the partials along ctx's ranged params alone (those
-/// its derivations own and read among them), every other one 0: what a
-/// witness search pushing those params reads (ink-kernel's
-/// scope::pushed). Each partial is computed from its own direction's
-/// alone, so these are eval_dual's to the bit, at a cost in the ranged
-/// params, not in all of a model's (thousands in an assembly).
+/// Each partial is computed from its own direction alone, so these are
+/// eval_dual's to the bit.
 pub fn eval_dual_ranged(tape: &Tape, ctx: &Ctx, p: V3) -> Vec<f64> {
     let mut ks = ctx.p_spans.along();
     ks.retain(|&k| (k as usize) < ctx.params.len());
@@ -391,11 +359,9 @@ pub fn eval_dual_ranged(tape: &Tape, ctx: &Ctx, p: V3) -> Vec<f64> {
     out
 }
 
-/// Value and the partials along `dirs` (eval_dual's numbering less one:
-/// 0..3 x y z, 3 t, 4 + i param i; distinct), in that order after it.
+/// `dirs`: 0..3 x y z, 3 t, 4 + i param i; distinct.
 fn dual_along(tape: &Tape, ctx: &Ctx, p: V3, dirs: &[usize]) -> Vec<f64> {
     let w = dirs.len() + 1;
-    // Each direction's column (0: not carried).
     let mut col = vec![0usize; 4 + ctx.params.len()];
     for (j, &dir) in dirs.iter().enumerate() {
         col[dir] = 1 + j;
@@ -442,7 +408,6 @@ fn dual_along(tape: &Tape, ctx: &Ctx, p: V3, dirs: &[usize]) -> Vec<f64> {
                 r.copy_from_slice(&s[src..src + w]);
             }
             Op::Read => {
-                // As eval_grads.
                 let f = &tape.code[tape.ssa[i].b as usize];
                 let (a, b, c) = (&s[f.a as usize * w..][..w], &s[f.b as usize * w..][..w], &s[f.c as usize * w..][..w]);
                 let gr = eval_grads(&tape.forms[ins.c as usize], ctx, &[[a[0], b[0], c[0]]])[0];

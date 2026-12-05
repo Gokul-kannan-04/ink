@@ -36,6 +36,10 @@
 ;     lowered by y + 0.02 clears it (proven), lowered by y - 0.05 does not.
 ; expect-status: control-seated-0.11-disproven fails
 ; expect-status: control-short-deflection-disproven fails
+;
+; The press study uses 419,161 cells with 0.03125 mm cells at the fillet
+; ends. A cold model-rule run took 191 s and peaked at 2.01 GiB (four
+; threads). The three strength grids read 2.398, 2.441 and 2.522.
 
 (import "std")
 
@@ -70,11 +74,16 @@
 (def strain-root (/ (* 1.5 h y-req) (square a)))
 
 ; deflect the hook by hand-calc force on its flat top; base held by its back face
+(def root (move (box 1.8 6.8 3.6) 0.7 0 0.8))
+(def fillet-ends (min (move (box 0.875 0.75 0.75) 0.75 -3 1.625)
+                      (move (box 0.875 0.75 0.75) 0.75  3 1.625)))
 (study press (shape (shape-of clip))
   (elastic (material petg))
   (fix wall (face base (normal -1 0 0)))
   (load finger (force 0 0 (* 1N (neg P))) (region (face hook (normal 0 0 1) (depth 0.3))))
-  (res 0.05))   ; the root fillet's peak, resolved (its grids converge within the claim at 0.05 mm, not at 0.1)
+  (res 0.125)
+  (refine root 0.0625)
+  (refine fillet-ends 0.03125))  ; the peak is at an end of the fillet
 
 ; press the flat down y by a finger free to turn about its middle line:
 ; the force it takes is the finger's reaction

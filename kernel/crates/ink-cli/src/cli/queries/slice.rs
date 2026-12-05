@@ -1,5 +1,3 @@
-//! Cross-section queries and DXF outlines.
-
 use super::target::whole_placed_field;
 use crate::{Arc, Args, CliView, InkError, J, Records, Session, Tape, V3, export, json, measured, n, query, union_bounds, v3};
 
@@ -11,27 +9,30 @@ pub(crate) fn cmd_slice(s: &mut Session, a: &Args) -> Result<J, InkError> {
         "z" => 2,
         o => return Err(InkError::msg(format!("--axis must be x, y or z, got '{o}'"))),
     };
-    // Each target is sliced on its own, so parts that touch (or nearly touch)
-    // do not merge into one loop; the plane defaults to the middle of them all.
     let fields: Vec<u32> = items.iter().map(|it| whole_placed_field(s, it)).collect::<Result<_, _>>()?;
-    let bounds: Vec<_> = fields.iter().map(|&f| s.bounds(f)).collect();
+    let bounds: Vec<_> = fields.iter().zip(&items).map(|(&f, it)| s.bounds_checked(f).map_err(|_| InkError::bounds_stopped(&it.label))).collect::<Result<_, _>>()?;
     let all: Vec<(V3, V3, f64)> = bounds.iter().flatten().copied().collect();
     let Some((ulo, uhi)) = union_bounds(&all) else { return Ok(json!({"empty": true, "loops": []})) };
     let at = a.f64("at")?.unwrap_or((ulo[axis] + uhi[axis]) / 2.0);
     let (u, v) = query::slice_axes(axis);
     let names = ["x", "y", "z"];
     let shape = Records::new(a);
-    // An outline to cut (DXF) is sliced at the model's accuracy, not a
-    // picture's 1/400 of the target.
     let out = a.get("out");
     if let Some(o) = out.filter(|o| !o.ends_with(".dxf")) {
         return Err(InkError::msg(format!("--out {o}: a slice writes .dxf")));
     }
     let (mut total, mut lj, mut hmin, mut tmax) = (0.0, Vec::new(), f64::INFINITY, 0.0f64);
-    // Samples on 0 no bound decides, drawn as air (sign::drawn).
     let mut undecided: Vec<V3> = Vec::new();
-    // Each outline's layer, points, whether it closes and whether a mark.
     let mut cut: Vec<(String, Vec<[f64; 2]>, bool, bool)> = Vec::new();
+    let mut keep_points = |r: &mut J, l: &query::Loop, tol: f64, layer: &str, mark: bool| {
+        if shape.names("points") || out.is_some() {
+            let pts = simplify_polyline(&l.pts, l.closed, tol);
+            if shape.names("points") {
+                r["points"] = pts.iter().map(|p| json!([n(p[0]), n(p[1])])).collect();
+            }
+            cut.push((layer.to_string(), pts, l.closed, mark));
+        }
+    };
     for ((it, &f), b) in items.iter().zip(&fields).zip(&bounds) {
         let Some((lo, hi, _)) = b else { continue };
         if at < lo[axis] || at > hi[axis] {
@@ -56,19 +57,9 @@ pub(crate) fn cmd_slice(s: &mut Session, a: &Args) -> Result<J, InkError> {
             let mut r = json!({"target": it.label, "kind": if l.area >= 0.0 {"outer"} else {"hole"}, "closed": l.closed,
                    "area": n(l.area), "perimeter": n(l.perimeter),
                    "min": json!([n(b0[0]), n(b0[1])]), "max": json!([n(b1[0]), n(b1[1])])});
-            // A loop's points only when --keys names them: an outline of
-            // tens of loops is tens of KB.
-            if shape.names("points") || out.is_some() {
-                let pts = simplify_polyline(&l.pts, l.closed, tol);
-                if shape.names("points") {
-                    r["points"] = pts.iter().map(|p| json!([n(p[0]), n(p[1])])).collect();
-                }
-                cut.push((it.label.clone(), pts, l.closed, false));
-            }
+            keep_points(&mut r, &l, tol, &it.label, false);
             lj.push(r);
         }
-        // Its body's marks (a sheet's bend lines), within its bounds:
-        // open curves on their own layers, to draw, not to cut.
         let body = it.instance.as_ref().map_or(it.label.as_str(), |(b, _)| b.as_str());
         let marks = s.doc.body(body).map(|b| b.marks.clone()).unwrap_or_default();
         for (name, g, rg) in marks {
@@ -78,19 +69,11 @@ pub(crate) fn cmd_slice(s: &mut Session, a: &Args) -> Result<J, InkError> {
             undecided.extend(open);
             for l in loops {
                 let mut r = json!({"target": it.label, "kind": "mark", "mark": name, "closed": l.closed, "length": n(l.perimeter)});
-                if shape.names("points") || out.is_some() {
-                    let pts = simplify_polyline(&l.pts, l.closed, tol);
-                    if shape.names("points") {
-                        r["points"] = pts.iter().map(|p| json!([n(p[0]), n(p[1])])).collect();
-                    }
-                    cut.push((name.clone(), pts, l.closed, true));
-                }
+                keep_points(&mut r, &l, tol, &name, true);
                 lj.push(r);
             }
         }
     }
-    // Each target sliced on its own; outer loops counter-clockwise
-    // (positive area) in plane_axes, holes clockwise.
     let mut r = json!({"axis": names[axis], "at": n(at), "plane_axes": [names[u], names[v]], "res": n(hmin),
               "area": n(total), "loop_count": lj.len(), "loops": shape.shape(lj, &[])?});
     if let Some(p) = undecided.first() {
@@ -108,7 +91,6 @@ pub(crate) fn cmd_slice(s: &mut Session, a: &Args) -> Result<J, InkError> {
     Ok(r)
 }
 
-/// Ramer-Douglas-Peucker simplification of a (possibly closed) polyline.
 fn simplify_polyline(pts: &[[f64; 2]], closed: bool, tol: f64) -> Vec<[f64; 2]> {
     if pts.len() < 4 {
         return pts.to_vec();

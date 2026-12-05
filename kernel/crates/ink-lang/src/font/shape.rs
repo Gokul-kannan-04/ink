@@ -1,45 +1,33 @@
-//! Text shaped into glyphs: a line set as the font sets it (HarfBuzz's
-//! algorithm, harfrust), and a bound on every line a set of characters
-//! can make that holds whatever the font substitutes.
-//!
-//! The shaper reads the font's GSUB and GPOS: its ligatures, contextual
-//! forms, composed accents and marks placed on their bases, and its
-//! kerning, at the face's variation axes. Lines run left to right.
-//!
-//! The bound does not follow which glyphs a text reaches: any glyph of
-//! the font may appear. It reads the font as the shaper does (face.rs: the
-//! same reader, the same instance, the same variation arithmetic), walking
-//! GSUB's and GPOS's lookup lists in their bytes, and counts how often each
-//! lookup can act on one glyph (from the stages the shaper runs and the
-//! calls contextual substitutions make) and the most each lookup can move
-//! or widen a glyph or multiply the glyphs. Any table, lookup type or
-//! format it does not interpret it refuses, as it does scripts with their
-//! own shapers, marks, cursive attachment, contextual positioning and
-//! contextual substitutions calling contextual ones.
-
+use super::bidi;
 use super::face::Face;
 use std::collections::HashMap;
 use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
-/// A glyph of a shaped line, in font units: its id, where it is drawn
-/// (its pen, and with its offset x and y), and the cluster it is in.
 pub(super) struct Placed {
     pub id: u16,
     pub x: f64,
     pub y: f64,
-    pub pen: f64,
+    pub adv: f64,
     pub cluster: usize,
 }
 
-/// Line `text` shaped in `face` (its axes set): its glyphs, its advance,
-/// and the characters each cluster stands for counted (one cluster each).
-/// A character the font lacks is an error naming it.
 pub(super) fn shape(font: &harfrust::Font, key: &str, text: &str) -> Result<(Vec<Placed>, f64, usize), String> {
+    let dir = direction(text)?.map_err(|(r, l)| {
+        format!(
+            "{text:?} runs both right to left ({}) and left to right ({}), which lettering does not order: set each direction as a lettering of its own",
+            super::char_name(r as u32),
+            super::char_name(l as u32)
+        )
+    })?;
+    shape_in(font, key, text, dir)
+}
+
+pub(super) fn shape_in(font: &harfrust::Font, key: &str, text: &str, dir: harfrust::Direction) -> Result<(Vec<Placed>, f64, usize), String> {
     let sf = harfrust::ShaperFont::new(font);
     let mut buf = harfrust::Buffer::new();
     buf.push_str(text);
     buf.guess_segment_properties();
-    buf.set_direction(harfrust::Direction::LeftToRight);
+    buf.set_direction(dir);
     harfrust::shape(&sf, &mut buf, harfrust::ShapeOptions::new()).map_err(|e| format!("font {key} cannot shape {text:?}: {e:?}"))?;
     let (mut pen, mut placed, mut clusters) = (0.0, Vec::new(), Vec::<u32>::new());
     for (i, p) in buf.glyph_infos().iter().zip(buf.glyph_positions()) {
@@ -50,32 +38,40 @@ pub(super) fn shape(font: &harfrust::Font, key: &str, text: &str) -> Result<(Vec
         if clusters.last() != Some(&i.cluster) {
             clusters.push(i.cluster);
         }
-        placed.push(Placed { id: i.glyph_id as u16, x: pen + p.x_offset as f64, y: p.y_offset as f64, pen, cluster: clusters.len() - 1 });
+        placed.push(Placed { id: i.glyph_id as u16, x: pen + p.x_offset as f64, y: p.y_offset as f64, adv: p.x_advance as f64, cluster: clusters.len() - 1 });
         pen += p.x_advance as f64;
     }
     Ok((placed, pen, clusters.len()))
 }
 
+pub(super) fn direction(text: &str) -> R<Result<harfrust::Direction, (char, char)>> {
+    use bidi::Class::{B, X};
+    use harfrust::Direction::{LeftToRight, RightToLeft};
+    if let Some(c) = text.chars().find(|&c| matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}') || matches!(bidi::class(c), X | B)) {
+        let what = if bidi::class(c) == B { "the end of a paragraph" } else { "a control of the direction text runs" };
+        return Err(format!("{text:?} holds {}, {what}, which lettering does not follow", super::char_name(c as u32)));
+    }
+    let lv = bidi::levels(text);
+    let (odd, even) = (lv.iter().find(|l| l.1 % 2 == 1), lv.iter().find(|l| l.1 % 2 == 0));
+    Ok(match (odd, even) {
+        (Some(r), Some(l)) => Err((r.0, l.0)),
+        (Some(_), None) => Ok(RightToLeft),
+        _ => Ok(LeftToRight),
+    })
+}
+
 type R<T> = Result<T, String>;
 
-fn u16_at(d: &[u8], at: usize) -> Option<u16> {
-    d.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]))
-}
+const ENDS_EARLY: &str = "has a layout table ink cannot read (it ends early)";
 
-fn u32_at(d: &[u8], at: usize) -> Option<u32> {
-    d.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-}
-
-/// A table's u16 at `at`, or the error a read past its end is.
 fn rd(t: &[u8], at: usize) -> R<usize> {
-    u16_at(t, at).map(usize::from).ok_or_else(|| "has a layout table ink cannot read (it ends early)".into())
+    t.get(at..at + 2).map(|b| usize::from(u16::from_be_bytes([b[0], b[1]]))).ok_or_else(|| ENDS_EARLY.into())
 }
 
 fn rd32(t: &[u8], at: usize) -> R<usize> {
-    u32_at(t, at).map(|v| v as usize).ok_or_else(|| "has a layout table ink cannot read (it ends early)".into())
+    t.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize).ok_or_else(|| ENDS_EARLY.into())
 }
 
-/// The coverage table at `at`: each glyph it covers, with its index.
 fn coverage(t: &[u8], at: usize) -> R<Vec<(u16, usize)>> {
     let mut out = Vec::new();
     match rd(t, at)? {
@@ -87,10 +83,8 @@ fn coverage(t: &[u8], at: usize) -> R<Vec<(u16, usize)>> {
         2 => {
             for r in 0..rd(t, at + 2)? {
                 let (start, end, first) = (rd(t, at + 4 + 6 * r)?, rd(t, at + 6 + 6 * r)?, rd(t, at + 8 + 6 * r)?);
-                for g in start..=end.max(start) {
-                    if g <= end {
-                        out.push((g as u16, first + g - start));
-                    }
+                for g in start..=end {
+                    out.push((g as u16, first + g - start));
                 }
             }
         }
@@ -99,7 +93,6 @@ fn coverage(t: &[u8], at: usize) -> R<Vec<(u16, usize)>> {
     Ok(out)
 }
 
-/// The class definition at `at`: each glyph's class (those not given, 0).
 fn classes(t: &[u8], at: usize) -> R<HashMap<u16, usize>> {
     let mut out = HashMap::new();
     match rd(t, at)? {
@@ -112,10 +105,8 @@ fn classes(t: &[u8], at: usize) -> R<HashMap<u16, usize>> {
         2 => {
             for r in 0..rd(t, at + 2)? {
                 let (start, end, class) = (rd(t, at + 4 + 6 * r)?, rd(t, at + 6 + 6 * r)?, rd(t, at + 8 + 6 * r)?);
-                for g in start..=end.max(start) {
-                    if g <= end {
-                        out.insert(g as u16, class);
-                    }
+                for g in start..=end {
+                    out.insert(g as u16, class);
                 }
             }
         }
@@ -124,10 +115,8 @@ fn classes(t: &[u8], at: usize) -> R<HashMap<u16, usize>> {
     Ok(out)
 }
 
-/// A GSUB or GPOS table's bytes, walked as they are.
 struct Layout<'a> {
     t: &'a [u8],
-    /// The extension lookup type: 7 in GSUB, 9 in GPOS.
     ext: usize,
     name: &'static str,
 }
@@ -142,12 +131,10 @@ impl<'a> Layout<'a> {
         Ok(Layout { t, ext: if gsub { 7 } else { 9 }, name })
     }
 
-    fn lookups(&self) -> R<usize> {
-        rd(self.t, rd(self.t, 8)?)
+    fn lookups(&self) -> R<Vec<(usize, Vec<usize>)>> {
+        (0..rd(self.t, rd(self.t, 8)?)?).map(|li| self.lookup(li)).collect()
     }
 
-    /// Lookup `li`: its type and its subtables' offsets, an extension's
-    /// resolved to what it wraps (all of one type, format 1).
     fn lookup(&self, li: usize) -> R<(usize, Vec<usize>)> {
         let t = self.t;
         let list = rd(t, 8)?;
@@ -174,19 +161,16 @@ impl<'a> Layout<'a> {
         Ok((kind, out))
     }
 
-    /// The lookups every version of each feature lists: its own, and those
-    /// a FeatureVariations record puts in its place at some axes (all
-    /// counted, whatever the axes). Each with the feature's index and tag.
     fn feature_versions(&self) -> R<Vec<(usize, [u8; 4], Vec<usize>)>> {
         let t = self.t;
         let list = rd(t, 6)?;
+        let read_lookups = |f: usize| (0..rd(t, f + 2)?).map(|j| rd(t, f + 4 + 2 * j)).collect::<R<Vec<usize>>>();
         let mut tags = Vec::new();
         let mut out = Vec::new();
         for i in 0..rd(t, list)? {
             let rec = list + 2 + 6 * i;
-            let tag: [u8; 4] = t.get(rec..rec + 4).and_then(|b| b.try_into().ok()).ok_or("has a layout table ink cannot read (it ends early)")?;
-            let f = list + rd(t, rec + 4)?;
-            let lookups = (0..rd(t, f + 2)?).map(|j| rd(t, f + 4 + 2 * j)).collect::<R<Vec<usize>>>()?;
+            let tag: [u8; 4] = t.get(rec..rec + 4).and_then(|b| b.try_into().ok()).ok_or(ENDS_EARLY)?;
+            let lookups = read_lookups(list + rd(t, rec + 4)?)?;
             tags.push(tag);
             out.push((i, tag, lookups));
         }
@@ -197,8 +181,7 @@ impl<'a> Layout<'a> {
                 for k in 0..rd(t, subst + 4)? {
                     let at = subst + 6 + 6 * k;
                     let fi = rd(t, at)?;
-                    let alt = subst + rd32(t, at + 2)?;
-                    let lookups = (0..rd(t, alt + 2)?).map(|j| rd(t, alt + 4 + 2 * j)).collect::<R<Vec<usize>>>()?;
+                    let lookups = read_lookups(subst + rd32(t, at + 2)?)?;
                     let tag = *tags.get(fi).ok_or("has a feature variation of no feature")?;
                     out.push((fi, tag, lookups));
                 }
@@ -207,7 +190,6 @@ impl<'a> Layout<'a> {
         Ok(out)
     }
 
-    /// The features some language system requires.
     fn required(&self) -> R<Vec<usize>> {
         let t = self.t;
         let list = rd(t, 4)?;
@@ -232,8 +214,6 @@ impl<'a> Layout<'a> {
         Ok(out)
     }
 
-    /// The lookups a contextual subtable (format `f`, chained or not, at
-    /// `sub`) calls, every call of every rule.
     fn calls(&self, sub: usize, f: usize, chained: bool) -> R<Vec<usize>> {
         let t = self.t;
         let mut out = Vec::new();
@@ -243,7 +223,6 @@ impl<'a> Layout<'a> {
             }
             Ok(())
         };
-        // A rule: its lookup records, after its glyph or class sequences.
         let rule = |r: usize, out: &mut Vec<usize>| -> R<()> {
             if chained {
                 let back = rd(t, r)?;
@@ -259,12 +238,10 @@ impl<'a> Layout<'a> {
             }
         };
         match (chained, f) {
-            (_, 1) | (_, 2) => {
-                // Rule sets, by index (a set may be NULL).
+            (_, 1 | 2) => {
                 let (count_at, first) = match (chained, f) {
-                    (false, 1) => (sub + 4, sub + 6),
+                    (_, 1) => (sub + 4, sub + 6),
                     (false, _) => (sub + 6, sub + 8),
-                    (true, 1) => (sub + 4, sub + 6),
                     (true, _) => (sub + 10, sub + 12),
                 };
                 for i in 0..rd(t, count_at)? {
@@ -298,16 +275,7 @@ impl<'a> Layout<'a> {
     }
 }
 
-/// How many times each lookup can act on one glyph of a line the default
-/// shaper sets (Latin, Greek, Cyrillic). It runs each lookup once a stage:
-/// GSUB has two (rvrn's features and the required one; then every other
-/// feature and the required one), GPOS one. A lookup any feature lists
-/// (any tag, any version) counts once for each stage it can be in, and
-/// once more for each call a contextual rule makes, each time its caller
-/// acts: a contextual lookup's matches do not overlap, so each call acts
-/// on a glyph once a time its caller acts. `calls` is each lookup's calls;
-/// a contextual lookup calling another is refused (its matches may start
-/// at each glyph before the one it acts on).
+// Default shaper runs 2 GSUB stages (rvrn + required, then rest + required) and 1 GPOS stage.
 fn applications(layout: &Layout, gsub: bool, calls: &[Vec<usize>]) -> R<Vec<u64>> {
     let n = calls.len();
     let required = layout.required()?;
@@ -340,9 +308,7 @@ fn applications(layout: &Layout, gsub: bool, calls: &[Vec<usize>]) -> R<Vec<u64>
     Ok(m)
 }
 
-/// The value record of format `f` at `at`: its x advance, x placement and
-/// y placement, each with its variation device's delta (`dev`), a device's
-/// offset counted from `base`.
+// OpenType ValueRecord: 0x8000 is VariationIndex device format.
 fn value_at(t: &[u8], at: usize, f: usize, base: usize, dev: &dyn Fn(u16, u16) -> f64) -> R<[f64; 3]> {
     let mut v = [0.0f64; 8];
     let mut p = at;
@@ -363,25 +329,16 @@ fn value_at(t: &[u8], at: usize, f: usize, base: usize, dev: &dyn Fn(u16, u16) -
     Ok([v[2] + v[6], v[0] + v[4], v[1] + v[5]])
 }
 
-/// The whole units the shaper may round `v` to. It turns an exact value
-/// into f32 before it rounds it (a variation delta; an advance with a
-/// fraction), and past 2^24 that f32 may already lie a unit or more from
-/// it: the unit below each of the two, and the unit above each. (Past
-/// i32 it saturates or wraps, toward 0, which every range here holds.)
+// HarfBuzz casts exact values to f32 before rounding, which can shift values past 2^24.
 pub(super) fn rounded(v: f64) -> [f64; 2] {
     let c = v as f32 as f64;
     [v.floor().min(c.floor()), v.ceil().max(c.ceil())]
 }
 
-/// The length of a value record of format `f`.
 fn value_len(f: usize) -> usize {
     2 * (f & 0xff).count_ones() as usize
 }
 
-/// What any line of characters from a set can be, whatever glyphs the font
-/// puts in it: how many glyphs it can hold per character, and what the
-/// font's positioning can add to any glyph's advance and offsets (font
-/// units, each a range from 0).
 pub(super) struct Bound {
     pub per_char: u64,
     pub advance: [f64; 2],
@@ -389,37 +346,26 @@ pub(super) struct Bound {
     pub dy: [f64; 2],
 }
 
-/// The scripts the default shaper sets, the only ones counted here.
 const SCRIPTS: &[harfrust::Script] = &[harfrust::Script::LATIN, harfrust::Script::GREEK, harfrust::Script::CYRILLIC, harfrust::Script::COMMON, harfrust::Script::INHERITED];
 
-/// The bound on any line of the characters `chars` in `face`. Refused,
-/// saying why, where it is not counted simply: a character the font lacks,
-/// a combining mark or one set as several glyphs; a script with its own
-/// shaper; a font shaped by its Apple tables or kerned by a `kern` table;
-/// a table, lookup type or format not read here; a substitution that makes
-/// a mark of another glyph, a mark positioned on a glyph that is not one,
-/// cursive attachment, contextual positioning; a contextual substitution
-/// calling another.
 pub(super) fn bound(face: &Face, key: &str, chars: &str) -> R<Bound> {
-    fn refuse<T>(why: String) -> R<T> {
-        Err(format!("{why}, which lettering-max does not bound: name the texts to check as cases"))
-    }
+    let refusal = |why: String| format!("{why}, which lettering-max does not bound: name the texts to check as cases");
     let font_says = |w: String| format!("font {key} {w}");
+    let refused = |w: String| refusal(font_says(w));
     for t in [b"morx", b"mort", b"kerx", b"trak", b"kern"] {
         if face.table(t).is_some() {
-            return refuse(format!("font {key} has a {} table", String::from_utf8_lossy(t)));
+            return Err(refused(format!("has a {} table", String::from_utf8_lossy(t))));
         }
     }
-    // Marks: GDEF's glyph classes (versions 1.0, 1.2 and 1.3 read here).
     let mut class = HashMap::new();
     if let Some(g) = face.table(b"GDEF") {
         let v = (rd(g, 0).map_err(font_says)?, rd(g, 2).map_err(font_says)?);
         if !matches!(v, (1, 0) | (1, 2) | (1, 3)) {
-            return refuse(format!("font {key} has a GDEF table of version {}.{}", v.0, v.1));
+            return Err(refused(format!("has a GDEF table of version {}.{}", v.0, v.1)));
         }
         let at = rd(g, 4).map_err(font_says)?;
         if at != 0 {
-            class = classes(g, at).or_else(|w| refuse(font_says(w)))?;
+            class = classes(g, at).map_err(refused)?;
         }
     }
     let is_mark = |g: u16| class.get(&g) == Some(&3);
@@ -428,7 +374,7 @@ pub(super) fn bound(face: &Face, key: &str, chars: &str) -> R<Bound> {
         let name = super::char_name(c as u32);
         let Some(g) = face.glyph_index(c) else { return Err(format!("font {key} has no glyph for {name}")) };
         if c.general_category_group() == GeneralCategoryGroup::Mark || is_mark(g) {
-            return refuse(format!("{name} is a combining mark, placed on the letter before it"));
+            return Err(refusal(format!("{name} is a combining mark, placed on the letter before it")));
         }
         let sf = harfrust::ShaperFont::new(font);
         let mut buf = harfrust::Buffer::new();
@@ -437,34 +383,32 @@ pub(super) fn bound(face: &Face, key: &str, chars: &str) -> R<Bound> {
         if let Some(sc) = buf.script()
             && !SCRIPTS.contains(&sc)
         {
-            return refuse(format!("{name} is in a script with its own shaping rules"));
+            return Err(refusal(format!("{name} is in a script with its own shaping rules")));
         }
         buf.set_direction(harfrust::Direction::LeftToRight);
         harfrust::shape(&sf, &mut buf, harfrust::ShapeOptions::new()).map_err(|e| format!("font {key} cannot shape {name}: {e:?}"))?;
         if buf.glyph_infos().len() > 1 {
-            return refuse(format!("{name} sets as {} glyphs in font {key}", buf.glyph_infos().len()));
+            return Err(refusal(format!("{name} sets as {} glyphs in font {key}", buf.glyph_infos().len())));
         }
     }
     let mut per_char = 1u64;
     if let Some(t) = face.table(b"GSUB") {
-        let layout = Layout::new(t, true).or_else(|w| refuse(font_says(w)))?;
-        let n = layout.lookups().or_else(|w| refuse(font_says(w)))?;
-        let lookups = (0..n).map(|li| layout.lookup(li)).collect::<R<Vec<_>>>().or_else(|w| refuse(font_says(w)))?;
-        let mut calls = vec![Vec::new(); n];
+        let layout = Layout::new(t, true).map_err(refused)?;
+        let lookups = layout.lookups().map_err(refused)?;
+        let mut calls = vec![Vec::new(); lookups.len()];
         for (li, (kind, subs)) in lookups.iter().enumerate() {
-            for &sub in subs {
-                if *kind == 5 || *kind == 6 {
-                    let f = rd(t, sub).or_else(|w| refuse(font_says(w)))?;
-                    calls[li].extend(layout.calls(sub, f, *kind == 6).or_else(|w| refuse(font_says(w)))?);
+            if matches!(kind, 5 | 6) {
+                for &sub in subs {
+                    let f = rd(t, sub).map_err(refused)?;
+                    calls[li].extend(layout.calls(sub, f, *kind == 6).map_err(refused)?);
                 }
             }
         }
-        let m = applications(&layout, true, &calls).or_else(|w| refuse(font_says(w)))?;
+        let m = applications(&layout, true, &calls).map_err(refused)?;
         for (li, (kind, subs)) in lookups.iter().enumerate() {
             let mut longest = 1u64;
             for &sub in subs {
-                let f = rd(t, sub).or_else(|w| refuse(font_says(w)))?;
-                // Each covered glyph and what it may become.
+                let f = rd(t, sub).map_err(refused)?;
                 let outs = |sub: usize| -> R<Vec<(u16, Vec<u16>)>> {
                     let cov = coverage(t, sub + rd(t, sub + 2)?)?;
                     let list = |at: usize| -> R<Vec<u16>> { (0..rd(t, at)?).map(|k| rd(t, at + 2 + 2 * k).map(|g| g as u16)).collect() };
@@ -485,7 +429,7 @@ pub(super) fn bound(face: &Face, key: &str, chars: &str) -> R<Bound> {
                     Ok(out)
                 };
                 let pairs = match (kind, f) {
-                    (1, 1) | (1, 2) | (2, 1) | (3, 1) | (4, 1) => outs(sub).or_else(|w| refuse(font_says(w)))?,
+                    (1, 1) | (1, 2) | (2, 1) | (3, 1) | (4, 1) => outs(sub).map_err(refused)?,
                     (5, 1..=3) | (6, 1..=3) => Vec::new(),
                     (8, 1) => {
                         let rev = || -> R<Vec<(u16, Vec<u16>)>> {
@@ -494,9 +438,9 @@ pub(super) fn bound(face: &Face, key: &str, chars: &str) -> R<Bound> {
                             let subs = ahead + 2 + 2 * rd(t, ahead)?;
                             coverage(t, sub + rd(t, sub + 2)?)?.into_iter().map(|(g, i)| Ok((g, vec![rd(t, subs + 2 + 2 * i)? as u16]))).collect()
                         };
-                        rev().or_else(|w| refuse(font_says(w)))?
+                        rev().map_err(refused)?
                     }
-                    _ => return refuse(format!("font {key} has a GSUB lookup ({li}) of type {kind}, format {f}, not read here")),
+                    _ => return Err(refused(format!("has a GSUB lookup ({li}) of type {kind}, format {f}, not read here"))),
                 };
                 for (g, o) in pairs {
                     if *kind == 2 {
@@ -506,11 +450,10 @@ pub(super) fn bound(face: &Face, key: &str, chars: &str) -> R<Bound> {
                         && !is_mark(g)
                         && let Some(x) = o.into_iter().find(|&x| is_mark(x))
                     {
-                        return refuse(format!("font {key} substitutes glyph {x}, a mark, for glyph {g}"));
+                        return Err(refused(format!("substitutes glyph {x}, a mark, for glyph {g}")));
                     }
                 }
             }
-            // Each time the lookup acts, a glyph may become `longest`.
             for _ in 0..m[li].min(64) {
                 per_char = per_char.saturating_mul(longest);
             }
@@ -518,22 +461,18 @@ pub(super) fn bound(face: &Face, key: &str, chars: &str) -> R<Bound> {
     }
     let (mut advance, mut dx, mut dy) = ([0.0f64; 2], [0.0f64; 2], [0.0f64; 2]);
     if let Some(t) = face.table(b"GPOS") {
-        let layout = Layout::new(t, false).or_else(|w| refuse(font_says(w)))?;
-        let n = layout.lookups().or_else(|w| refuse(font_says(w)))?;
-        let lookups = (0..n).map(|li| layout.lookup(li)).collect::<R<Vec<_>>>().or_else(|w| refuse(font_says(w)))?;
-        let m = applications(&layout, false, &vec![Vec::new(); n]).or_else(|w| refuse(font_says(w)))?;
-        let store = face.var_store().or_else(|w| refuse(font_says(w)))?;
+        let layout = Layout::new(t, false).map_err(refused)?;
+        let lookups = layout.lookups().map_err(refused)?;
+        let m = applications(&layout, false, &vec![Vec::new(); lookups.len()]).map_err(refused)?;
+        let store = face.var_store().map_err(refused)?;
         let coords = face.coords();
-        // A variation delta as the shaper computes it, and the whole units
-        // it may round it to.
         let delta = |outer: u16, inner: u16| store.as_ref().map_or(0.0, |s| Face::delta(s, coords, outer, inner));
         let below = |outer: u16, inner: u16| rounded(delta(outer, inner))[0];
         let above = |outer: u16, inner: u16| rounded(delta(outer, inner))[1];
         for (li, (kind, subs)) in lookups.iter().enumerate() {
-            // Each value record, as a pair's first glyph and its second.
             let mut sides: [Vec<[f64; 3]>; 2] = [Vec::new(), Vec::new()];
             for &sub in subs {
-                let f = rd(t, sub).or_else(|w| refuse(font_says(w)))?;
+                let f = rd(t, sub).map_err(refused)?;
                 let read = |dev: &dyn Fn(u16, u16) -> f64, sides: &mut [Vec<[f64; 3]>; 2]| -> R<()> {
                     match (kind, f) {
                         (1, 1) => sides[0].push(value_at(t, sub + 6, rd(t, sub + 4)?, sub, dev)?),
@@ -570,19 +509,18 @@ pub(super) fn bound(face: &Face, key: &str, chars: &str) -> R<Bound> {
                 };
                 match (kind, f) {
                     (1, 1) | (1, 2) | (2, 1) | (2, 2) => {
-                        read(&below, &mut sides).or_else(|w| refuse(font_says(w)))?;
-                        read(&above, &mut sides).or_else(|w| refuse(font_says(w)))?;
+                        read(&below, &mut sides).map_err(refused)?;
+                        read(&above, &mut sides).map_err(refused)?;
                     }
-                    (3, _) => return refuse(format!("font {key} joins glyphs by cursive attachment")),
-                    // Marks only: every glyph they place must be one.
+                    (3, _) => return Err(refused("joins glyphs by cursive attachment".into())),
                     (4, 1) | (5, 1) | (6, 1) => {
-                        let cov = coverage(t, sub + rd(t, sub + 2).or_else(|w| refuse(font_says(w)))?).or_else(|w| refuse(font_says(w)))?;
+                        let cov = coverage(t, sub + rd(t, sub + 2).map_err(refused)?).map_err(refused)?;
                         if let Some((g, _)) = cov.into_iter().find(|&(g, _)| !is_mark(g)) {
-                            return refuse(format!("font {key} positions glyph {g} as a mark, though it is not one"));
+                            return Err(refused(format!("positions glyph {g} as a mark, though it is not one")));
                         }
                     }
-                    (7, _) | (8, _) => return refuse(format!("font {key} positions glyphs by context (GPOS lookup {li})")),
-                    _ => return refuse(format!("font {key} has a GPOS lookup ({li}) of type {kind}, format {f}, not read here")),
+                    (7, _) | (8, _) => return Err(refused(format!("positions glyphs by context (GPOS lookup {li})"))),
+                    _ => return Err(refused(format!("has a GPOS lookup ({li}) of type {kind}, format {f}, not read here"))),
                 }
             }
             let times = m[li] as f64;

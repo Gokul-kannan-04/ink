@@ -1,8 +1,5 @@
-//! Rigid motions the supports leave free (`rigid`): every piece held,
-//! a mechanism the loads drive refused, one at rest held there.
-
 use crate::Physics;
-use crate::cells::SimCell;
+use crate::cells::{SimCell, rounded};
 use crate::mechanisms::{driven_failure, free_rigid_motions, rigid_mode};
 use crate::numerics::dot;
 use crate::system::System;
@@ -15,47 +12,30 @@ use super::assemble::{Mesh, Model};
 use super::holds::Clamp;
 use super::study::Study;
 
-/// The pieces' rigid motions: the pieces (each node's, their centroids
-/// and sizes; elastic alone), the motions held at rest, those of them that
-/// turn, and how many low-rank terms are the supports' own.
-#[allow(clippy::type_complexity)]
 pub(super) struct Rigid {
+    /// Each node's piece, and the pieces' centroids and sizes (elastic only).
     pub(super) pieces: Option<(Vec<usize>, Vec<V3>, Vec<f64>)>,
     pub(super) holds: Vec<Vec<f64>>,
     pub(super) rotations: Vec<usize>,
     pub(super) support_terms: usize,
 }
 
-// Rigid motions the supports leave free (a mechanism: a part on one
-// pin, or on a frictionless seat alone). Loads that drive one have no
-// static solution, which is said instead of solved into a displacement
-// set by the solver's tolerance; balanced loads leave the motion at
-// rest, held there by a term in it alone (the stiffness does not see a
-// rigid motion), and the study says so. Heat needs no hold (a
-// temperature fix holds every piece).
-// The pieces (kept, so each holds a clamp), their centroids and sizes.
-// The pieces of free material, joined through cells with free material
-// only (a cell all held keeps 1e-6 of its stiffness, which holds
-// nothing), and whether each has a hold of its own: a hold's terms beside
-// the springs keeping held material's nodes from floating, in its cells.
-// One with none is refused, whatever lost its holds: a bar whose hold's
-// edge was lost on a cell plane hung by its held cells on their held
-// nodes and read 1,507 mm for 0.19, "converged"; in heat 188,258,757 C.
+/// Loads driving a free rigid motion have no static solution and are refused; balanced loads leave it
+/// held at rest by a term in it alone (the stiffness does not see a rigid motion).
 pub(super) fn rigid(model: &Model, sys: &mut System, f: &[f64], parent: &mut [u32]) -> Result<(Rigid, Vec<String>), SolveError> {
-    let clamps = &model.holds.clamps;
-    // (Transient heat may leave a piece insulated: its heat capacity holds it.)
     anchored(model, sys)?;
     let pieces = rigid_pieces(model, parent);
     let support_terms = sys.lowrank.len();
-    let (holds, warnings, rotations) = mechanisms(model, &pieces, sys, clamps, f, &[])?;
+    let (holds, warnings, rotations) = mechanisms(model, &pieces, sys, &model.holds.clamps, f, &[])?;
     sys.hold(&holds);
     Ok((Rigid { pieces, holds, rotations, support_terms }, warnings))
 }
 
-/// Refused where nothing holds a piece of the part (`rigid`).
+/// Every piece of free material (joined through cells with free material only) needs a hold of its own
+/// beyond the held-node springs: a bar hung on those alone read 1,507 mm for 0.19, "converged".
 fn anchored(model: &Model, sys: &System) -> Result<(), SolveError> {
     let Model { st, holds, lent, mesh, .. } = *model;
-    let Study { s, ndof, ne, ref distributing, .. } = *st;
+    let Study { s, ndof, ref distributing, .. } = *st;
     let clamps = &holds.clamps;
     let Mesh { ref held_geometry, nn, ref hang, ref clamp_cells, ref final_of, ref final_pos, .. } = *mesh;
     if matches!(s.physics, Physics::Elastic { .. }) || s.transient.is_none() {
@@ -82,31 +62,24 @@ fn anchored(model: &Model, sys: &System) -> Result<(), SolveError> {
             let r = find(&mut up, sys.cells[cell].nodes[0]);
             let most = cl.t.kh.iter().fold(0.0f64, |m, v| m.max(v.abs()));
             let mut own = cl.t.kh.clone();
-            if let Some((beta, m)) = &cl.spring {
-                for (ij, v) in m.iter().enumerate() {
-                    for d in (0..ndof).filter(|&d| s.fixes[cl.fix].dofs[d]) {
-                        own[((ij / 8) * ndof + d) * ne + (ij % 8) * ndof + d] -= beta * v;
-                    }
-                }
+            if let Some(spring) = &cl.spring {
+                unsprung(&mut own, spring, &s.fixes[cl.fix].dofs, ndof);
             }
             if own.iter().any(|v| v.abs() > 1e-9 * most) || distributing[cl.fix] && cl.t.mass.iter().any(|v| *v != 0.0) {
                 held.entry(r).or_insert((false, cell)).0 = true;
             }
         }
-        // (a piece's traction read in the cell beside it holds that cell's
-        // material: its own cell may hold none free, its edge on their plane)
+        // A lent traction holds the lender's material (its own cell may hold none free).
         for l in lent.iter() {
             let cell = final_of[l.to] as usize;
             held.entry(find(&mut up, sys.cells[cell].nodes[0])).or_insert((false, cell)).0 = true;
         }
-        // (A modal study with no fix is of a free part: its rigid motions
-        // are no modes, `mechanisms`.)
         let free = s.modes > 0 && s.fixes.is_empty();
         if let Some(&(_, cell)) = held.values().filter(|h| !h.0 && !free).min_by_key(|h| h.1) {
             let what = if matches!(s.physics, Physics::Heat) { "temperature" } else { "place" };
             return Err(format!(
                 "nothing holds the {what} of the part's material about {:?} mm: no fix's edge lies in it (nor a face fix, a mirror or a film on it): give a fix a region whose edge lies in the part's material; where a hold leaves a sliver of the part free beyond it, extend the hold to the face; or refine (res r)",
-                final_pos[sys.cells[cell].nodes[0] as usize].map(|v| (v * 1000.0).round() / 1000.0)
+                rounded(final_pos[sys.cells[cell].nodes[0] as usize])
             )
             .into());
         }
@@ -114,8 +87,15 @@ fn anchored(model: &Model, sys: &System) -> Result<(), SolveError> {
     Ok(())
 }
 
-/// The pieces (kept, so each holds a clamp), their centroids and sizes.
-#[allow(clippy::type_complexity)]
+fn unsprung(a: &mut [f64], (beta, m): &(f64, [f64; 64]), dofs: &[bool; 3], ndof: usize) {
+    let ne = 8 * ndof;
+    for (ij, v) in m.iter().enumerate() {
+        for d in (0..ndof).filter(|&d| dofs[d]) {
+            a[((ij / 8) * ndof + d) * ne + (ij % 8) * ndof + d] -= beta * v;
+        }
+    }
+}
+
 fn rigid_pieces(model: &Model, parent: &mut [u32]) -> Option<(Vec<usize>, Vec<V3>, Vec<f64>)> {
     let Study { s, h, .. } = *model.st;
     let Mesh { nn, ref remap, ref final_pos, .. } = *model.mesh;
@@ -143,9 +123,6 @@ fn rigid_pieces(model: &Model, parent: &mut [u32]) -> Option<(Vec<usize>, Vec<V3
     })
 }
 
-// The motions held at rest and what the study must say of them; one
-// the loads drive is a failure.
-#[allow(clippy::type_complexity)]
 pub(super) fn mechanisms(
     model: &Model,
     pieces: &Option<(Vec<usize>, Vec<V3>, Vec<f64>)>,
@@ -158,21 +135,16 @@ pub(super) fn mechanisms(
     let Mesh { ref final_pos, ref clamp_cells, .. } = *model.mesh;
     let Some((comp_of, cent, size)) = &pieces else { return Ok(Default::default()) };
     let nc = cent.len();
-    // The supports' energy over each piece's rigid motions.
-    // As with the other element assemblies, compute each cell in
-    // parallel, then scatter in input order. A worker-local fold and
-    // Rayon reduce regroup these sums with scheduling; the resulting
-    // null-space vectors set the mechanism's stabilization operator.
+    // Scatter in input order: a rayon fold/reduce regroups the sums by schedule, and the null-space
+    // vectors they give set the mechanism's stabilisation.
     let parts: Vec<(usize, [f64; 36], f64)> = clamp_cells
         .par_iter()
         .map(|&(cell, k)| {
             let cl = &clamps[k];
             let nodes = sys.cells[cell].nodes;
             let c = comp_of[nodes[0] as usize];
-            // (a distributing hold's is its low-rank terms')
             let mut a = if distributing[cl.fix] { vec![0.0; 576] } else { cl.t.kh.clone() };
-            // (A symmetry plane's, which holds by its penalty alone: its
-            // mass, on the axes it leaves free.)
+            // A symmetry plane holds by its penalty alone: its mass, on the axes it leaves free.
             if reversed.get(cl.fix) == Some(&true) {
                 for i in 0..8 {
                     for j in 0..8 {
@@ -182,20 +154,13 @@ pub(super) fn mechanisms(
                     }
                 }
             }
-            // (Not the spring keeping held material's nodes from floating:
-            // a body only it holds is free, and refused where the loads
-            // drive it. Counted, a hold whose edge was lost read a bar
-            // pulled 1 MPa 8,007 mm long for 0.1995, "converged".)
+            // Held-node springs don't count: a body only they hold is free (counted, a bar read 8,007 mm
+            // long for 0.1995, "converged").
             let mut mass: f64 = cl.t.mass.iter().sum();
-            if let Some((beta, m)) = cl.spring.as_ref().filter(|_| !distributing[cl.fix]) {
-                for (ij, v) in m.iter().enumerate() {
-                    for d in (0..3).filter(|&d| s.fixes[cl.fix].dofs[d]) {
-                        a[((ij / 8) * 3 + d) * 24 + (ij % 8) * 3 + d] -= beta * v;
-                    }
-                    mass -= beta * v;
-                }
+            if let Some(spring) = cl.spring.as_ref().filter(|_| !distributing[cl.fix]) {
+                unsprung(&mut a, spring, &s.fixes[cl.fix].dofs, 3);
+                spring.1.iter().for_each(|v| mass -= spring.0 * v);
             }
-            // R (24 x 6: the rigid motions at the cell's nodes), then R^T A R.
             let r: Vec<f64> = (0..144).map(|ip| rigid_mode(final_pos[nodes[ip / 18] as usize], cent[c], size[c], ip % 6)[(ip / 6) % 3]).collect();
             let ar: Vec<f64> = (0..144).map(|ip| (0..24).map(|j| a[(ip / 6) * 24 + j] * r[j * 6 + ip % 6]).sum()).collect();
             let block = std::array::from_fn(|pq| (0..24).map(|i| r[i * 6 + pq / 6] * ar[i * 6 + pq % 6]).sum::<f64>());
@@ -207,8 +172,7 @@ pub(super) fn mechanisms(
         blocks[c].iter_mut().zip(block).for_each(|(x, y)| *x += y);
         scale[c] += s;
     }
-    // (a piece nothing but springs holds, a body held through: each of
-    // its motions free of the scale, which would otherwise divide by 0)
+    // A piece only springs hold has zero scale.
     scale.iter_mut().for_each(|s| {
         if !(*s > 0.0) {
             *s = 1.0;
@@ -217,21 +181,8 @@ pub(super) fn mechanisms(
     let (mut holds, mut warnings) = (Vec::new(), Vec::new());
     let (mut rotations, mut free) = (Vec::new(), Vec::new());
     for (what, g, turns) in free_rigid_motions(final_pos, comp_of, cent, size, &blocks, &scale, &sys.lowrank) {
-        // The loads' work on it per unit: the force along a slide (N),
-        // the moment about a turn's axis (N mm). Balanced loads keep a
-        // remainder from their sampling on the grid (a pull through the
-        // axis, the cells not quite symmetric about it: 5e-5 of the
-        // loads' work on it node by node), so under a thousandth of that
-        // (each node's work along it, all added as if one way) they are
-        // taken as balanced, and the warning says how far: a load whose
-        // line misses the motion by under about 0.057 degrees, as a pin
-        // with friction 0.001 would hold it. Loads square to the motion
-        // do no work on it and count for nothing (a balanced 1000 N
-        // pinch through a plate, counted by its size, let a 30 N mm
-        // twist about its pin pass as balanced); and rounding, a trace
-        // of the motion along a load square to it (a ball in a socket
-        // pushed straight down, its spin "driven" at 0 N mm), is under
-        // 1e-9 of each node's load times its motion.
+        // Grid sampling leaves balanced loads ~5e-5 of their nodewise work; under 1e-3 is balanced (a pin
+        // with friction 0.001). Loads square to the motion count for nothing (floor 1e-6 of |f||g|).
         if turns {
             rotations.push(holds.len());
         }
@@ -241,8 +192,7 @@ pub(super) fn mechanisms(
         let spread = along.max(1e-6 * most);
         let drives = work.abs() > 1e-3 * spread;
         let unit = if what.starts_with("turn") { "N mm about its axis" } else { "N along it" };
-        // A modal study's free motion is a mode at 0 Hz, no vibration: it is
-        // projected out of the modes (`modal`), which are the elastic ones.
+        // A modal study's free motion is a 0 Hz mode, projected out of the elastic ones.
         if s.modes > 0 {
             free.push(what);
             holds.push(g);
@@ -275,7 +225,6 @@ pub(super) fn mechanisms(
     Ok((holds, warnings, rotations))
 }
 
-/// Each node's reading reliable: inside material, or a full cell's corner.
 pub(super) fn node_reliable(model: &Model, sys: &System) -> Vec<bool> {
     let Study { s, ctx, .. } = *model.st;
     let Mesh { nn, ref final_pos, .. } = *model.mesh;
@@ -285,15 +234,9 @@ pub(super) fn node_reliable(model: &Model, sys: &System) -> Vec<bool> {
             support[n as usize] += c.frac;
         }
     }
-    // Inside test per node: corners of full cells are material; others use
-    // an adjacent cut cell's simplified tape.
     let mut node_cell: Vec<Option<u32>> = vec![None; nn];
     let mut on_full = vec![false; nn];
-    // (A cell whole but for rounding is whole, as a sample is: on 0.1 mm
-    // cells a bar's end face, on a cell plane, had its cells 0.99999999999999
-    // full and its nodes at x = 6.000000000000001, where the shape reads
-    // +8.9e-16, outside: none of them read, its peak displacement was taken
-    // a cell short, 0.0580 for 0.059.)
+    // A cell whole but for rounding is whole (a face on a cell plane read nodes +8.9e-16 outside).
     for (ci, c) in sys.cells.iter().enumerate() {
         for &n in &c.nodes {
             if c.frac > 1.0 - 1e-9 {
@@ -303,12 +246,10 @@ pub(super) fn node_reliable(model: &Model, sys: &System) -> Vec<bool> {
             }
         }
     }
-    let node_reliable: Vec<bool> = (0..nn)
+    (0..nn)
         .into_par_iter()
         .map(|n| {
-            // (a full cell's corner is its own field's, however few cells
-            // meet there: a cube's far corner, one cell's, was left out and
-            // its peak read a cell short along an edge, 0.0765 for 0.0771)
+            // A full cell's corner reads its own field however few cells meet there.
             if on_full[n] {
                 return true;
             }
@@ -318,17 +259,13 @@ pub(super) fn node_reliable(model: &Model, sys: &System) -> Vec<bool> {
             let tape = node_cell[n].and_then(|ci| sys.cells[ci as usize].tape.as_deref()).unwrap_or(&s.shape);
             crate::eval::eval_point(tape, ctx, final_pos[n]) <= 0.0
         })
-        .collect();
-    node_reliable
+        .collect()
 }
 
 impl Model<'_> {
-    /// The held material's share of each cell's nodes on the axes it holds
-    /// (`Clamp::hn`): its mass moves with the hold and its heat capacity is the held
-    /// temperature's, so neither counts in a mode or a time step (they did,
-    /// and held material's nodes, held by ALPHA's spring alone, would ring).
+    /// Held material's share of each cell's nodes: its mass and heat capacity move with the hold, so
+    /// neither counts in a mode or time step (else nodes held by ALPHA's spring alone ring).
     pub(super) fn held_share(&self, cells: &[SimCell]) -> std::collections::HashMap<usize, [[f64; 3]; 8]> {
-        let model = self;
         let ndof = self.st.ndof;
         let (clamps, clamp_cells) = (&self.holds.clamps, &self.mesh.clamp_cells);
         let mut out = std::collections::HashMap::new();
@@ -337,11 +274,20 @@ impl Model<'_> {
             if cl.hn.iter().flatten().all(|v| *v == 0.0) {
                 continue;
             }
-            let (vol, _) = model.sample_cell(&cells[cell], None, None);
             let e = out.entry(cell).or_insert([[0.0; 3]; 8]);
             for i in 0..8 {
                 for d in 0..ndof {
-                    e[i][d] = (e[i][d] + cl.hn[d][i] / vol[i].max(1e-300)).min(1.0);
+                    e[i][d] += cl.hn[d][i];
+                }
+            }
+        }
+        for (&cell, held) in &mut out {
+            let (vol, _) = self.sample_cell(&cells[cell], None, None);
+            for (held, vol) in held.iter_mut().zip(vol) {
+                for h in &mut held[..ndof] {
+                    // Extrapolated shape functions can make both integrals negative; clamp the ratio to [0, 1]
+                    // so subtracting held capacity cannot amplify roundoff.
+                    *h = if vol != 0.0 { h.clamp(vol.min(0.0), vol.max(0.0)) / vol } else { 0.0 };
                 }
             }
         }

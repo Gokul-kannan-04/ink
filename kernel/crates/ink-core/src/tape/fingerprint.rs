@@ -1,25 +1,13 @@
-//! Tape identity for cached answers and for sharing derived tapes.
-
 use super::{Ins, Op, Tape};
 use crate::graph::{Fingerprint, Var};
 
-/// A question's names: the tags and params its tapes read, numbered as they
-/// first appear in them (instructions, then names provenance stops at, then
-/// forms), then in the equations of the derivations they read
-/// (Ctx::read_by: whether t is read counts those too), then the context's
-/// other ranged params. The model's own numbers
-/// say where it declared or imported each, so a cached answer is keyed by
-/// these (`Tape::fingerprint`, `Ctx::fingerprint`): an unchanged part keeps
-/// its key in any model that imports it, wherever it does. An answer that
-/// names a tag or param by the model's number also hashes those (`raw`).
+/// The model's numbers say where it declared each, so cached answers are keyed
+/// by these: an unchanged part keeps its key in any model that imports it.
 #[derive(Clone, Debug, Default)]
 pub struct Names {
     tags: Vec<u32>,
     params: Vec<u32>,
-    /// The context's ranged params, the model's numbers, sorted.
     pub ranged: Vec<u32>,
-    /// Whether a tape reads t: else the moment is not in the question (a
-    /// part that does not move has one answer over a motion).
     pub reads_t: bool,
 }
 
@@ -50,22 +38,22 @@ impl Names {
         n
     }
 
-    /// Tag t's number in the question.
     pub fn tag(&self, t: u32) -> u32 {
         self.tags.iter().position(|&g| g == t).map_or(u32::MAX, |i| i as u32)
     }
 
-    /// Param k's number in the question.
     pub fn param(&self, k: u32) -> u32 {
         self.params.iter().position(|&p| p == k).map_or(u32::MAX, |i| i as u32)
     }
 
-    /// The params in the question's order (the model's numbers).
     pub fn params(&self) -> &[u32] {
         &self.params
     }
 
-    /// The model's numbers of the tags and params, in the question's order.
+    pub fn tags(&self) -> &[u32] {
+        &self.tags
+    }
+
     pub fn raw(&self, fp: &mut Fingerprint) {
         fp.word(self.tags.len() as u64).word(self.params.len() as u64);
         self.tags.iter().chain(&self.params).for_each(|&v| _ = fp.word(v as u64));
@@ -73,17 +61,10 @@ impl Names {
 }
 
 impl Tape {
-    /// Hash all of the tape into `fp`: every instruction of both views,
-    /// the grids and forms it reads, and what each instruction is marked
-    /// with, its tags and params by their numbers in the question (`Names`).
-    /// Equal hashes mean the same tape, instruction for instruction, up to
-    /// the model's numbering of names (and hash collisions), so the same
-    /// answer to any query on it in the same context: for keys of cached
-    /// answers (ink_kernel::cache).
     pub fn fingerprint(&self, fp: &mut Fingerprint, names: &Names) {
-        // Every field, named: one added must be hashed too.
-        // `jumps`, `joins`, `promises`, `axes`, `levels`, `apart` and `remainders` are derived from `ssa`; `pmask`, `pread` and
-        // `plist` enter as what they decide (below).
+        // Every field destructured: one added must be hashed too. `jumps`, `joins`,
+        // `promises`, `axes`, `levels`, `apart` and `remainders` derive from `ssa`;
+        // `pmask`, `pread` and `plist` enter as what they decide.
         let Tape {
             ssa,
             code,
@@ -101,8 +82,11 @@ impl Tape {
             promises: _,
             axes: _,
             levels: _,
+            seams: _,
             apart: _,
             remainders: _,
+            work: _,
+            spatial_minmax: _,
         } = self;
         for list in [ssa, code] {
             fp.word(list.len() as u64);
@@ -138,8 +122,6 @@ impl Tape {
         opaque.iter().for_each(|&t| _ = fp.word(names.tag(t) as u64));
         fp.word(fixed.len() as u64);
         fixed.iter().for_each(|f| _ = fp.word(*f as u64));
-        // Which fixed instructions read a ranged param, exactly
-        // (Tape::pread): those it takes in real numbers.
         for i in (0..fixed.len()).filter(|&i| fixed[i]) {
             fp.word(self.params_of(i).iter().any(|k| names.ranged.binary_search(k).is_ok()) as u64);
         }
@@ -149,9 +131,7 @@ impl Tape {
         forms.iter().for_each(|f| f.fingerprint(fp, names));
     }
 
-    /// An instruction's op as two words: its kind and what it carries (a
-    /// constant to the bit).
-    fn op_words(op: Op) -> (u64, u64) {
+    pub fn op_words(op: Op) -> (u64, u64) {
         match op {
             Op::Const(v) => (0, v.to_bits()),
             Op::Var(v) => (
@@ -179,15 +159,12 @@ impl Tape {
         }
     }
 
-    /// A hash of the lists `same` compares, for this process alone (its
-    /// grids and forms by address).
+    /// For this process alone: grids and forms by address.
     pub fn content(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = rustc_hash::FxHasher::default();
         let Tape { ssa, grids, opaque, fixed, pmask, pread, plist, slopes, forms, .. } = self;
         h.write_usize(ssa.len());
-        // Three words an instruction (its kind is small, and its out its
-        // own index).
         for &Ins { op, out: _, a, b, c } in ssa {
             let (k, v) = Tape::op_words(op);
             [v, k << 32 | a as u64, (b as u64) << 32 | c as u64].into_iter().for_each(|w| h.write_u64(w));
@@ -198,12 +175,10 @@ impl Tape {
         h.finish()
     }
 
-    /// Whether two tapes are one field, evaluated alike: every list equal,
-    /// each constant to the bit, the same grids and forms.
     pub fn same(&self, other: &Tape) -> bool {
-        // Every field, named: one added must be compared too. `code`,
-        // `nslots`, `jumps`, `apart`, `remainders` and what is derived when
-        // first read follow from `ssa`.
+        // Every field destructured: one added must be compared too. `code`, `nslots`,
+        // `jumps`, `apart`, `remainders` and what is derived when first read follow from
+        // `ssa`.
         let Tape {
             ssa,
             code: _,
@@ -221,8 +196,11 @@ impl Tape {
             promises: _,
             axes: _,
             levels: _,
+            seams: _,
             apart: _,
             remainders: _,
+            work: _,
+            spatial_minmax: _,
         } = self;
         let ins = |i: &Ins| (Tape::op_words(i.op), i.out, i.a, i.b, i.c);
         fn arcs<T>(a: &[std::sync::Arc<T>], b: &[std::sync::Arc<T>]) -> bool {

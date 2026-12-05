@@ -1,33 +1,36 @@
-//! The call's time limit (`ink mcp` tells a command its limit:
-//! INK_DEADLINE). Past it every search stops, its cells left undecided
-//! (query::Ended::Stopped), and no answer is cached: it would hold what the
-//! stop left undecided.
+//! Past the deadline every search stops and no answer is cached: it would hold what the stop left undecided.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// When searches stop, Unix seconds as f64 bits (0: never).
 static AT: AtomicU64 = AtomicU64::new(0);
-/// The time limit has passed (kept: every search after it stops too).
 static PASSED: AtomicBool = AtomicBool::new(false);
+/// A search already in flight must still observe the stop, even if it returns after the scope ends.
+static CLEARED: AtomicU64 = AtomicU64::new(0);
 
-/// Stop the searches at `at`, Unix seconds.
+#[derive(Clone, Copy)]
+pub struct Limit(Option<u64>);
+
+impl Limit {
+    pub const NEVER: Self = Self(None);
+
+    pub fn current() -> Self {
+        Self(Some(CLEARED.load(Ordering::Acquire)))
+    }
+
+    pub fn reached(self) -> bool {
+        self.0.is_some_and(|started| reached() || CLEARED.load(Ordering::Acquire) != started)
+    }
+}
+
 pub fn at(at: f64) {
     AT.store(at.to_bits(), Ordering::Relaxed);
 }
 
-/// Whether the call has a time limit: searches may stop.
-pub fn limited() -> bool {
-    f64::from_bits(AT.load(Ordering::Relaxed)) > 0.0
-}
-
-/// What a search the time limit stopped answers: nothing, as it did not
-/// finish.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Stopped;
 
-/// Whether the searches are to stop: the time limit has passed.
 pub fn reached() -> bool {
-    if PASSED.load(Ordering::Relaxed) {
+    if PASSED.load(Ordering::Acquire) {
         return true;
     }
     let at = f64::from_bits(AT.load(Ordering::Relaxed));
@@ -38,12 +41,6 @@ pub fn reached() -> bool {
     passed
 }
 
-/// `f` with the searches stopped once `share` of the call's time left has
-/// passed (none: no time limit, so none sooner), and whether that earlier
-/// stop is what stopped them: past it, the call's own limit has not passed,
-/// so later searches go on (a claim over a motion leaves the rest of its
-/// time to measuring what the search left: ink-lang's motion::ranged).
-/// Searches beside `f` stop with it.
 pub fn within<T>(share: f64, f: impl FnOnce() -> T) -> (T, bool) {
     let limit = f64::from_bits(AT.load(Ordering::Relaxed));
     let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
@@ -55,7 +52,8 @@ pub fn within<T>(share: f64, f: impl FnOnce() -> T) -> (T, bool) {
     AT.store(limit.to_bits(), Ordering::Relaxed);
     let own = PASSED.load(Ordering::Relaxed) && now() < limit;
     if own {
-        PASSED.store(false, Ordering::Relaxed);
+        CLEARED.fetch_add(1, Ordering::Release);
+        PASSED.store(false, Ordering::Release);
     }
     (out, own)
 }

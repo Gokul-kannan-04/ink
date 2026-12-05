@@ -1,17 +1,11 @@
-//! Load-time calls into kernel services: bounds, grid baking,
-//! redistancing, STL import.
-
 use super::*;
 use ink_core::interval::{self, I};
 
-/// What a closed mesh's samples are (import-stl).
 const SIGNED: &str = "the distance to the mesh's triangles, negative inside the solid they enclose (a point is inside when a line from it \
     to far away crosses the mesh an odd number of times: whichever way its facets face; where it crosses itself, overlaps cancel): the solid's \
     signed distance unless triangles overlap in one plane (as where touching bodies share a face: parity cancels them, the distance still counts \
     them); sampled in floating point, with no error bound: measured_error is the deviation measured";
 
-/// A sampled grid as cached: its points, values and what is known of its
-/// source.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Snap {
     origin: V3,
@@ -21,15 +15,10 @@ struct Snap {
     band: Option<(f64, Option<f64>)>,
     measured: Option<(f64, usize)>,
     note: Option<String>,
-    /// The box a region import is cut to (sampled_grid).
     cut: Option<(V3, V3)>,
-    /// A mesh that bounds no solid (said at load).
     open: bool,
 }
 
-/// The grids this process has sampled or read, by key (Doc::grid_key), up
-/// to KEPT_BYTES of values: a load again (at a case) or a form asking for
-/// one again (a letter met twice) takes it here, the disk cache on or off.
 static KEPT: std::sync::Mutex<(usize, Vec<(u128, std::sync::Arc<Snap>)>)> = std::sync::Mutex::new((0, Vec::new()));
 const KEPT_BYTES: usize = 1 << 29;
 
@@ -48,14 +37,19 @@ impl Snap {
     }
 }
 
+struct LoadBounds {
+    tape: std::sync::Arc<Tape>,
+    found: Option<(V3, V3, f64)>,
+}
+
+pub(super) fn profile_slab(g: &mut Graph, f: NodeId) -> NodeId {
+    let (z, one) = (g.var(Var::Z), g.constant(1.0));
+    let z = g.un(UnOp::Abs, z);
+    let slab = g.sub(z, one);
+    g.max(f, slab)
+}
+
 impl Doc {
-    /// The names (tag ids) body `body` (its shape `shape`) is built from,
-    /// each of which should form some of its surface (a name
-    /// feature::surface_names proves forms none is hidden inside another
-    /// shape or cut away). Another body used in this one (its
-    /// `shape-of`) counts as one construction, under its own name: the
-    /// names inside it are its own, checked on it, and a cut by a whole
-    /// part need not touch every feature of that part.
     pub fn named_parts(&self, body: &str, shape: NodeId) -> Vec<u32> {
         use crate::graph::Node;
         let g = &self.g;
@@ -86,11 +80,10 @@ impl Doc {
         named
     }
 
-    /// `f` clipped to its reach, which must hold all of it: a service
-    /// that needs the whole shape (its box, a grid over it) errors on one
-    /// that is not proven bounded.
-    fn clip_bounded(&mut self, e: &Sexp, name: &str, f: NodeId, ctx: &Ctx) -> R<(NodeId, Reach)> {
-        let (c, reach) = self.clip_reach(f, ctx);
+    fn bounded_at_load(&mut self, e: &Sexp, name: &str, f: NodeId, ctx: &Ctx) -> R<LoadBounds> {
+        use ink_kernel::stop::Limit;
+        let field = std::sync::Arc::new(Tape::new(&self.g, f));
+        let reach = crate::reach::reach_with_limit(&field, self.domain(), ctx, Limit::NEVER);
         if !reach.whole {
             return Err(self.err_hint(
                 e,
@@ -98,21 +91,14 @@ impl Doc {
                 Some("intersect it with a containing shape first, e.g. (max (box 40 40 40) f)".into()),
             ));
         }
-        Ok((c, reach))
+        let c = self.clip(f, reach.lo, reach.hi);
+        let tape = std::sync::Arc::new(Tape::new(&self.g, c));
+        let found = crate::query::bounds_with_limit(&tape, ctx, reach.lo, reach.hi, Limit::NEVER).expect("unlimited bounds");
+        Ok(LoadBounds { tape, found })
     }
 
-    /// The cache key of a sampled grid: its content, the source (a field as a function, or an STL file's bytes)
-    /// and the resolution. A field's fingerprint folds in every value it
-    /// reads, a package's result (`study-field`) included, so a changed
-    /// solver changes the key through the values it gives: the key need
-    /// not name the package.
-    /// `inner`: the sampled data the field rests on (its own bound does not
-    /// reach that), which the field's fingerprint need not show (a param a
-    /// solve over samples sets).
     pub(super) fn grid_key(&self, name: &str, res: Option<f64>, region: Option<(V3, V3)>, field: Option<NodeId>, stl: &[u8], params: &[f64], inner: &[String]) -> u128 {
         let mut fp = crate::graph::Fingerprint::default();
-        // Each part counted or tagged, so no two differ only in where one
-        // ends and the next begins.
         fp.str(name).f64(res.unwrap_or(-1.0)).word(inner.len() as u64);
         inner.iter().for_each(|w| _ = fp.str(w));
         fp.word(region.is_some() as u64);
@@ -125,13 +111,9 @@ impl Doc {
                 fp.word(0).word(stl.len() as u64).raw(stl);
             }
         }
-        crate::cache::key(fp.value())
+        crate::cache::key(crate::code(), fp.value())
     }
 
-    /// `(grid-bake f)`, `(redistance f)`, `(import-stl "file.stl")`: a
-    /// sampled field, cached on disk, saying what it was sampled from and,
-    /// where that can be bounded soundly, how far it may be from it
-    /// (grid::Source; docs/IR.md, Load-time programming, Sampled fields).
     fn sampled_grid(&mut self, name: &str, e: &Sexp, args: &[Sexp], env: &mut Env) -> R<Value> {
         use rayon::prelude::*;
         let usage = "usage: (grid-bake field [(res mm)]), (redistance field [(res mm)]) or (import-stl \"file.stl\" [(res mm)] [(region (x0 y0 z0) (x1 y1 z1))])";
@@ -150,13 +132,8 @@ impl Doc {
                 _ => return Err(self.err_hint(o, "bad option", Some(usage.into()))),
             }
         }
-        // The grid's step over a box of largest extent ext: (res ...), else
-        // ext / 128, and never under ext 1e-4.
         let step = |ext: f64| res.unwrap_or(ext / 128.0).max(ext * 1e-4);
         let at_form = format!("{}:{}", self.file, e.line);
-        // The source: a field, or the bytes of an STL file.
-        // The sampled data a field reads (directly, or through a solve
-        // setting a param it reads), which its own bound does not reach.
         let mut inner: Vec<String> = Vec::new();
         let mut from: Vec<std::sync::Arc<crate::grid::Source>> = Vec::new();
         let (field, stl, what) = if name == "import-stl" {
@@ -182,29 +159,22 @@ impl Doc {
             }
             (Some(f), Vec::new(), text)
         };
-        let ctx = self.load_ctx_for(&field.into_iter().collect::<Vec<_>>());
+        let ctx = self.load_ctx_for(field.as_slice());
         let kind = match name {
             "import-stl" => "mesh",
             "grid-bake" => "bake",
             _ => "redistance",
         };
-        // Sampled grids are cached on disk, so every command that loads the
-        // file does not redo them; with what is known of their source.
         let key = self.grid_key(name, res, region, field, &stl, &ctx.params, &inner);
         let finish = |d: &mut Doc, c: Snap| -> Value {
-            // The res asked, under the grid's floor (step), was coarsened.
             if let Some(r) = res.filter(|&r| c.h > r) {
                 let smaller = if name == "import-stl" { "sample a smaller (region ...)" } else { "sample a smaller field" };
                 let w = format!("{name} '{what}' ({at_form}): (res {r}) is under 1e-4 of the grid's largest extent, so it is sampled at {}; {smaller} to sample finer", c.h);
-                if !d.load_warnings.contains(&w) {
-                    d.load_warnings.push(w);
-                }
+                d.warn_once(w);
             }
             if c.open {
                 let w = format!("import-stl '{what}' ({at_form}): {}", c.note.as_deref().unwrap_or_default());
-                if !d.load_warnings.contains(&w) {
-                    d.load_warnings.push(w);
-                }
+                d.warn_once(w);
             }
             let source = crate::grid::Source {
                 what: what.clone(),
@@ -217,18 +187,14 @@ impl Doc {
                 unit: "",
                 span: None,
                 component: None,
-                // (a refusal of what it was sampled from is its own)
                 undecided: crate::inexact::undecided_from(&from),
             };
             let data = std::sync::Arc::new(crate::grid::GridData::new(c.origin, c.h, c.dims, c.values).with_source(source));
-            // what it was sampled from, as `(bounds f)` keeps it
             if let Some(s) = data.source().filter(|_| !from.is_empty()) {
                 d.found_from.push((s.clone(), from.clone()));
             }
             let at = [d.g.var(Var::X), d.g.var(Var::Y), d.g.var(Var::Z)];
             let mut f = d.g.grid(data, at);
-            // A region import is the mesh's solid inside the box it was cut
-            // to: positive beyond it (the box's own field, 1-Lipschitz).
             if let Some((lo, hi)) = c.cut {
                 for k in 0..3 {
                     let (l, h) = (d.g.constant(lo[k]), d.g.constant(hi[k]));
@@ -245,8 +211,6 @@ impl Doc {
             Snap::keep(key, &c);
             return Ok(finish(self, c));
         }
-        // Sampling a field needs it bounded (clip_bounded), and a grid of
-        // sane size: checked before any meshing or sampling.
         let sized = |d: &Doc, lo: V3, hi: V3| -> R<()> {
             let ext = crate::query::max_extent(lo, hi);
             let h = step(ext);
@@ -259,36 +223,27 @@ impl Doc {
             }
             Ok(())
         };
-        // What to sample, and where.
         enum Src {
             Field(std::sync::Arc<Tape>),
             Mesh(crate::grid::MeshDistance),
-            /// Distance to a mesh of the field's surface, signed by the field.
             Surface(crate::grid::MeshDistance, std::sync::Arc<Tape>),
         }
-        let (source, lo, hi) = if name == "redistance" {
-            let f = field.unwrap();
-            let clipped = self.clip_bounded(e, name, f, &ctx)?;
-            let tape = std::sync::Arc::new(Tape::new(&self.g, clipped.0));
-            let (lo, hi, _) = crate::query::bounds(&tape, &ctx, clipped.1.lo, clipped.1.hi).ok_or_else(|| self.err(e, "redistance of an empty field"))?;
+        let (source, lo, hi) = if let Some(f) = field {
+            let LoadBounds { tape, found } = self.bounded_at_load(e, name, f, &ctx)?;
+            let (lo, hi, _) = found.ok_or_else(|| self.err(e, format!("{name} of an empty field")))?;
             sized(self, lo, hi)?;
-            let ext = crate::query::max_extent(lo, hi);
-            // Mesh twice as fine as the grid, so the surface is
-            // captured well below the grid's own interpolation error.
-            let hm = 0.5 * step(ext);
-            let m = crate::mesh::mesh_in_time(&tape, &ctx, lo, hi, hm).ok_or_else(|| self.stopped(e))?;
-            if m.tris.is_empty() {
-                return Err(self.err(e, "redistance: the field has no surface"));
+            if name == "grid-bake" {
+                (Src::Field(std::sync::Arc::new(Tape::new(&self.g, f))), lo, hi)
+            } else {
+                let ext = crate::query::max_extent(lo, hi);
+                let hm = 0.5 * step(ext);
+                let m = crate::mesh::mesh_in_time(&tape, &ctx, lo, hi, hm).ok_or_else(|| self.stopped(e))?;
+                if m.tris.is_empty() {
+                    return Err(self.err(e, "redistance: the field has no surface"));
+                }
+                let tris: Vec<[V3; 3]> = m.tris.iter().map(|t| t.map(|i| m.verts[i as usize])).collect();
+                (Src::Surface(crate::grid::MeshDistance::in_time(&tris).ok_or_else(|| self.stopped(e))?, tape), lo, hi)
             }
-            let tris: Vec<[V3; 3]> = m.tris.iter().map(|t| t.map(|i| m.verts[i as usize])).collect();
-            (Src::Surface(crate::grid::MeshDistance::in_time(&tris).ok_or_else(|| self.stopped(e))?, tape), lo, hi)
-        } else if name == "grid-bake" {
-            let f = field.unwrap();
-            let clipped = self.clip_bounded(e, name, f, &ctx)?;
-            let tape = std::sync::Arc::new(Tape::new(&self.g, clipped.0));
-            let (lo, hi, _) = crate::query::bounds(&tape, &ctx, clipped.1.lo, clipped.1.hi).ok_or_else(|| self.err(e, "grid-bake of an empty field"))?;
-            sized(self, lo, hi)?;
-            (Src::Field(std::sync::Arc::new(Tape::new(&self.g, f))), lo, hi)
         } else {
             let tris = crate::grid::read_stl(&stl).map_err(|m| self.err(src, m))?;
             if tris.is_empty() {
@@ -299,7 +254,6 @@ impl Doc {
                 return Err(self.err(src, format!("STL has no triangles of nonzero area ({} degenerate facet{})", tris.len(), if tris.len() == 1 { "" } else { "s" })));
             }
             let (mut lo, mut hi) = md.bounds();
-            // A region samples only the part of the mesh's box inside it.
             if let Some((rlo, rhi)) = region {
                 lo = std::array::from_fn(|k| lo[k].max(rlo[k]));
                 hi = std::array::from_fn(|k| hi[k].min(rhi[k]));
@@ -313,9 +267,7 @@ impl Doc {
         let ext = crate::query::max_extent(lo, hi);
         let h = step(ext);
         let pad = 3.0 * h;
-        // A mesh's grid is offset by an irrational-looking fraction of a
-        // step, so its lines miss the mesh's edges and vertices at round
-        // coordinates (where its side is unclear: MeshDistance::sample).
+        // Offset mesh grids by an irrational-looking fraction of a step so lines miss edges and vertices at round coordinates.
         let shift = if matches!(source, Src::Mesh(_)) { 0.381_966_011_250_105_1 * h } else { 0.0 };
         let origin: V3 = std::array::from_fn(|a| lo[a] - pad - shift);
         let dims: [usize; 3] = std::array::from_fn(|a| (((hi[a] + pad - origin[a]) / h).ceil() as usize + 1).max(2));
@@ -328,11 +280,7 @@ impl Doc {
             [origin[0] + h * i as f64, origin[1] + h * j as f64, origin[2] + h * k as f64]
         };
         let pts: Vec<V3> = (0..total).map(point).collect();
-        // A mesh's lines signed by its facets' normals, not by parity
-        // (MeshDistance::sample).
         let mut unclear = 0;
-        // Each run of points taken only while the call's time limit has not
-        // passed (`stop`): past it, the load stops here.
         let in_time = |each: &(dyn Fn(usize, &[V3]) -> Vec<f64> + Sync)| -> Option<Vec<f64>> {
             let runs: Vec<Option<Vec<f64>>> = pts.par_chunks(4096).enumerate().map(|(k, c)| (!ink_kernel::stop::reached()).then(|| each(4096 * k, c))).collect();
             runs.into_iter().collect::<Option<Vec<_>>>().map(|r| r.concat())
@@ -350,8 +298,6 @@ impl Doc {
             }
             Src::Surface(md, t) => ink_kernel::octree::grid_inside(t, &ctx, origin, h, dims).and_then(|(inside, _)| {
                 in_time(&|at, c| {
-                    // The mesh lies within a point's neighbour's distance
-                    // plus the step between them (and a hair, for rounding).
                     let mut last: Option<(V3, f64)> = None;
                     c.iter()
                         .zip(&inside[at..])
@@ -367,22 +313,13 @@ impl Doc {
         }
         .filter(|_| !ink_kernel::stop::reached())
         .ok_or_else(|| self.stopped(e))?;
-        // A grid keeps f32s: a finite sample past their range would be
-        // infinite, and the shape lost.
+        // Grids keep f32s: a finite sample past their range would become infinite.
         if let Some(v) = samples.iter().find(|v| v.is_finite() && !(**v as f32).is_finite()) {
             return Err(self.err_hint(e, format!("{name}: a sample is {v:e}, past the range of the grid's numbers (about 3.4e38)"), Some("scale the field down".into())));
         }
         let values: Vec<f32> = samples.into_iter().map(|v| v as f32).collect();
-        // How far the source may be from the samples: of a field, each
-        // sample's distance from the field's real value (an interval at
-        // the point) plus L times how far a grid point computed in floats
-        // may be from where the interpolant puts it (generously: 1e-9
-        // (1 + the largest coordinate)).
         let scale = (0..3).map(|a| origin[a].abs().max((origin[a] + h * (dims[a] - 1) as f64).abs())).fold(0.0, f64::max);
         let geometry_round = 1e-9 * (1.0 + scale);
-        // Probes for the deviation actually measured: the centres of the
-        // cells the surface may cross (a corner within a cell diagonal of
-        // 0), where interpolation errs most, at most 250 000 of them, evenly.
         let cells: [usize; 3] = std::array::from_fn(|a| dims[a] - 1);
         let at = |i: usize, j: usize, k: usize| values[crate::grid::index([i, j, k], dims)] as f64;
         let near: Vec<([usize; 3], V3, f64)> = (0..cells[0] * cells[1] * cells[2])
@@ -397,8 +334,6 @@ impl Doc {
             .collect();
         let stride = near.len().div_ceil(250_000).max(1);
         let probes: Vec<([usize; 3], V3, f64)> = near.into_iter().step_by(stride).collect();
-        // The largest |samples - truth| over the probes the truth is known
-        // at (given each probe's cell and point), and how many those are.
         let deviation = |truth: &(dyn Fn([usize; 3], V3) -> Option<f64> + Sync)| -> Option<(f64, usize)> {
             let (m, k) = probes
                 .par_iter()
@@ -407,9 +342,6 @@ impl Doc {
                 .reduce(|| (0.0, 0), |a, b| (a.0.max(b.0), a.1 + b.1));
             (k > 0).then_some((m, k))
         };
-        // The samples read at points of a mesh (where its distance is 0):
-        // its vertices, where sharp features are, and centroids, at most
-        // 250 000, evenly.
         let interpolant = |p: V3| -> f64 {
             let mut idx = [0usize; 3];
             let mut t = [0.0; 3];
@@ -427,14 +359,11 @@ impl Doc {
                 .sum()
         };
         let on_mesh = |md: &crate::grid::MeshDistance| -> (f64, usize) {
-            // Those in the part of the mesh's box sampled.
             let pts: Vec<V3> = md.surface_points().into_iter().filter(|p| (0..3).all(|a| lo[a] <= p[a] && p[a] <= hi[a])).collect();
             let stride = pts.len().div_ceil(250_000).max(1);
             let pts: Vec<V3> = pts.into_iter().step_by(stride).collect();
             (pts.par_iter().map(|p| interpolant(*p).abs()).reduce(|| 0.0, f64::max), pts.len())
         };
-        // A field that reads sampled data stands for what that was sampled
-        // from, which its own bound does not reach (`inner`).
         let (band, measured, note, cut) = match &source {
             Src::Field(t) if !inner.is_empty() => (
                 None,
@@ -453,16 +382,10 @@ impl Doc {
                     (0, k) => format!("{SIGNED}; {k} lines of the grid meet an edge or vertex of the mesh: their points are signed by its facets' normals"),
                     _ => format!("the mesh is not closed ({odd} edges with an odd number of triangles), so it bounds no solid: sampled as its facets face"),
                 };
-                // A region import is cut to the region, kept inside the
-                // grid by half its margin so the cut never reaches the
-                // grid's ends (where a source not whole is unknown).
                 let cut = (!whole).then(|| {
                     let (rlo, rhi) = region.unwrap();
                     (std::array::from_fn(|k| rlo[k].max(lo[k] - 0.5 * pad)), std::array::from_fn(|k| rhi[k].min(hi[k] + 0.5 * pad)))
                 });
-                // The deviation measured: at cell centres near the surface,
-                // the samples against the source (MeshDistance::signed); at
-                // points of the mesh, against 0.
                 let measured = deviation(&|_, p| Some(md.signed(p))).map(|(m, k)| {
                     let (s, j) = on_mesh(md);
                     (m.max(s), k + j)
@@ -470,11 +393,6 @@ impl Doc {
                 (None, measured, Some(note), cut)
             }
             Src::Field(t) => {
-                // A field with a slope bound L over the grid box: the
-                // interpolation bound, plus how far each sample is from the
-                // real-number value of the field (its interval at the point),
-                // plus L times how far a grid point, computed in floats, may
-                // be from where the interpolant puts it (generously).
                 let top: V3 = std::array::from_fn(|a| origin[a] + h * (dims[a] - 1) as f64);
                 let gb: [I; 3] = std::array::from_fn(|a| I::new(origin[a], top[a]));
                 let g = crate::eval::eval_interval_grad(t, &ctx, gb);
@@ -507,8 +425,6 @@ impl Doc {
                 None,
             ),
         };
-        // Past the time limit a pass above stopped short (what it measured
-        // is not the grid's): the load stops here, the grid not kept.
         if ink_kernel::stop::reached() {
             return Err(self.stopped(e));
         }
@@ -527,14 +443,6 @@ impl Doc {
         Ok(())
     }
 
-    /// The context a load-time service finds what it finds of `f` over (a
-    /// box, a reach), so that holds wherever `f` is asked: the load's, with
-    /// t over the motion of the file whose form it is (not std's, inside a
-    /// call) and 0, where load reads it, if `f` reads t, and each ranged
-    /// param it reads over its band and its value. What it finds is a
-    /// number of the model, so the load holds over these alone: a run
-    /// beyond them is refused (`load_t`, `covered`); a param with no range
-    /// is pinned (`bake`). Err: `f` reads t and no motion is stated before.
     fn load_scope(&mut self, e: &Sexp, f: NodeId, what: &str) -> R<Ctx> {
         self.check_materialized_speed(e, f)?;
         let mut ctx = self.load_ctx_for(&[f]);
@@ -552,11 +460,17 @@ impl Doc {
             self.load_t.push((span, self.form_at.clone()));
         }
         let ks = self.params_read(&[f]);
-        let ranged: Vec<(usize, (f64, f64))> = ks.iter().filter_map(|&k| Some((k, self.load_band(k, &ctx)?))).collect();
+        let ranged: Vec<(usize, (f64, f64))> = ks
+            .iter()
+            .filter_map(|&k| {
+                let v = ctx.params[k];
+                let (lo, hi) = self.ranged.iter().find(|r| r.0 == k).map(|r| r.1).or_else(|| self.params[k].band(v))?;
+                Some((k, (lo.min(v), hi.max(v))))
+            })
+            .collect();
         self.pin(&ks.iter().copied().filter(|k| !ranged.iter().any(|r| r.0 == *k)).collect::<Vec<_>>());
         for &(k, band) in &ranged {
             self.covered.push((k, band, self.form_at.clone()));
-            // Point evaluation inside the span, as a proof keeps it.
             ctx.params[k] = ink_core::eval::span_mid(band);
         }
         self.baked.borrow_mut().extend(ranged.iter().map(|r| r.0));
@@ -564,19 +478,9 @@ impl Doc {
         Ok(ctx)
     }
 
-    /// The values of param k in `ctx` a run may use, where it has a band:
-    /// its value and its tolerance's band (which may exclude it), or its
-    /// (ranged lo hi).
-    fn load_band(&self, k: usize, ctx: &Ctx) -> Option<(f64, f64)> {
-        let v = ctx.params[k];
-        let (lo, hi) = self.ranged.iter().find(|r| r.0 == k).map(|r| r.1).or_else(|| self.params[k].band(v))?;
-        Some((lo.min(v), hi.max(v)))
-    }
-
-    /// `eval` forms that call kernel services at load time.
     pub(super) fn eval_services(&mut self, name: &str, e: &Sexp, args: &[Sexp], env: &mut Env) -> R<Value> {
         match name {
-            "grid-bake" | "import-stl" | "redistance" => return self.sampled_grid(name, e, args, env),
+            "grid-bake" | "import-stl" | "redistance" => self.sampled_grid(name, e, args, env),
             "bounds" => {
                 let usage = "usage: (bounds field [default]) gives (vec (vec x0 y0 z0) (vec x1 y1 z1)); default (evaluated only then) where field is empty";
                 let (f, default) = match args {
@@ -586,22 +490,14 @@ impl Doc {
                 };
                 let fe = f;
                 let f = self.field(f, env)?;
-                // Its numbers would hide a solved value; of sampled data they
-                // are measured (measured_box).
                 let sampled = self.inexact(&[f], &[]);
                 if !sampled.solved.is_empty() {
                     self.exact_at_load(fe, f)?;
                 }
                 let ctx = self.load_scope(fe, f, "bounds of a field that reads t")?;
-                let (clipped, reach) = self.clip_bounded(e, "bounds", f, &ctx)?;
-                let tape = std::sync::Arc::new(Tape::new(&self.g, clipped));
-                // Every answer, decided here once: what was found of sampled
-                // data is measured, so a box of it is (measured_box), and so
-                // is finding it empty, which a default (a value of any kind)
-                // cannot say: refused.
-                let found = crate::query::bounds(&tape, &ctx, reach.lo, reach.hi);
+                let found = self.bounded_at_load(e, "bounds", f, &ctx)?.found;
                 let v3 = |d: &mut Doc, p: V3| Value::list(p.iter().map(|c| Value::Field(d.g.constant(*c), None)).collect());
-                return match (found, sampled.samples.is_empty(), default) {
+                match (found, sampled.samples.is_empty(), default) {
                     (Some((lo, hi, _)), true, _) => Ok(Value::list(vec![v3(self, lo), v3(self, hi)])),
                     (Some((lo, hi, _)), false, _) => Ok(self.measured_box(e, fe, lo, hi, &sampled.samples)),
                     (None, true, Some(d)) => self.eval(d, env),
@@ -614,7 +510,7 @@ impl Doc {
                         ),
                         Some("bound the shape it was sampled from, or claim it empty: (require none (empty f))".into()),
                     )),
-                };
+                }
             }
             "profile-reach" => {
                 let usage = "usage: (profile-reach profile): how far a 2D profile (a field in x, y) reaches from its origin, proven; \
@@ -625,29 +521,19 @@ impl Doc {
                 self.exact_at_load(fe, f)?;
                 let ctx = self.load_scope(fe, f, "profile-reach of a profile that reads t")?;
                 let reads_z = self.g.value_depends_on(f, |v| matches!(v, Var::Z));
-                // Bounded in z: the profile over z in [-1, 1].
-                let (z, one) = (self.g.var(Var::Z), self.g.constant(1.0));
-                let az = self.g.un(UnOp::Abs, z);
-                let slab = self.g.bin(BinOp::Sub, az, one);
-                let f = self.g.bin(BinOp::Max, f, slab);
-                let (clipped, reach) = self.clip_bounded(e, "profile-reach", f, &ctx)?;
-                let tape = std::sync::Arc::new(Tape::new(&self.g, clipped));
-                let Some((mut lo, mut hi, _)) = crate::query::bounds(&tape, &ctx, reach.lo, reach.hi) else {
+                let f = profile_slab(&mut self.g, f);
+                let LoadBounds { tape, found } = self.bounded_at_load(e, "profile-reach", f, &ctx)?;
+                let Some((mut lo, mut hi, _)) = found else {
                     return Err(self.err_hint(e, "profile-reach of an empty profile", Some(usage.into())));
                 };
-                // A profile that does not read z is the same at every z: one
-                // is enough.
                 if !reads_z {
                     (lo[2], hi[2]) = (0.0, 0.0);
                 }
-                // To a thousandth of its size: far below what a reach is for
-                // (where a section's farthest point is, to bound a sweep).
                 let size = (hi[0] - lo[0]).max(hi[1] - lo[1]);
-                let r = crate::query::radial_extent(&tape, &ctx, lo, hi, reads_z, 1e-3 * size, 1 << 16).map_or(0.0, |e| e.1);
-                return Ok(Value::Field(self.g.constant(r), None));
+                let r = crate::query::radial_extent_with_limit(&tape, &ctx, (lo, hi), reads_z, 1e-3 * size, 1 << 16, ink_kernel::stop::Limit::NEVER).map_or(0.0, |e| e.1);
+                Ok(Value::Field(self.g.constant(r), None))
             }
-            _ => {}
+            _ => unreachable!(),
         }
-        unreachable!()
     }
 }

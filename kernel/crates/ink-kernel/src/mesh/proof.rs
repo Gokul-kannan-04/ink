@@ -2,29 +2,19 @@ use super::brick::{B, Brick, N, cell_of, vidx};
 use super::report::Ran;
 use crate::octree::Grid;
 use ink_core::V3;
-use ink_core::eval::{Ctx, eval_grads, eval_interval};
+use ink_core::eval::{Ctx, eval_grads, eval_interval, eval_interval_grad_live};
 use ink_core::interval::I;
 use ink_core::sign::inside;
-use ink_core::tape::{Pass, Sheet, Tape};
+use ink_core::tape::{Pass, PointValues, Sheet, SheetScratch, Tape};
 use ink_core::v3::norm;
 use rayon::prelude::*;
 
-/// An open cell's corners are inside; the search showed it holds nothing
-/// the mesh does not (each part of it keeps one sign, or lies in the box of
-/// a crossed cell shown drawn); a sample in it has the other sign; its
-/// corners do not agree (the surface crosses it, drawn, but may hold more).
-/// Else it is undecided.
 pub(super) const INSIDE: u8 = 1;
 pub(super) const PROVEN: u8 = 2;
 pub(super) const FOUND: u8 = 4;
 pub(super) const CROSSED: u8 = 8;
-/// A crossed cell whose box holds a seam (Tape::switches).
 pub(super) const SEAM: u8 = 16;
 
-/// Whether the field's range over `lo..hi` (within the grid's region)
-/// proves it drawn on side `inside_` throughout: solid, or air
-/// (ink_core::sign: split where pieces meet flush; a region outside the
-/// grid's is: nothing there is meshed).
 pub(super) fn proven(tape: &Tape, ctx: &Ctx, grid: &Grid, lo: V3, hi: V3, inside_: bool) -> bool {
     let b: [I; 3] = std::array::from_fn(|a| I::new(lo[a].max(grid.clip.0[a]), hi[a].min(grid.clip.1[a])));
     if b.iter().any(|i| !(i.lo <= i.hi)) {
@@ -33,54 +23,33 @@ pub(super) fn proven(tape: &Tape, ctx: &Ctx, grid: &Grid, lo: V3, hi: V3, inside
     if inside_ { ink_core::sign::solid(tape, ctx, b) } else { ink_core::sign::air(tape, ctx, b) }
 }
 
-/// The cells of the block of n^3 at `c` of a brick (`pts` its corners,
-/// `vals` the field there, `meshed` the cells meshed, the others' corners
-/// not sampled, `crossed` those meshed whose corners do not agree), of
-/// those meshed, not shown to hold nothing the mesh does not draw, added to `open` with
-/// how thick what a crossed one may hide is (0 for the others):
-///
-/// - A cell whose corners agree, where the field's range does not prove it
-///   keeps their sign throughout, nor split where pieces meet flush
-///   (`proven`'s solid or air).
-/// - A cell the surface crosses (CROSSED, and SEAM where a select may
-///   switch there), where the surface is not one sheet over the box its
-///   vertex may be placed in, the cell grown by half a cell (`sheet`). Not
-///   where only each part of it is: that would not rule out a closed piece
-///   across parts, each part one sheet along its own way (argued; no such
-///   piece was found to pass).
-///
-/// Each is shown over a block at once (its box; for crossed cells their
-/// boxes together: one sheet over it is one over each), else each eighth
-/// is tried, down to a cell (`drawn`: the block's crossed cells are shown
-/// already). Each block's tape is its parent's focused on its box, so a
-/// proof reads only what can reach it (a sweep's nearest segments, not all
-/// of them); a cell reads its block's (2 cells across). `read` counts the
-/// instructions run.
-/// What a brick's proofs found and ran (`unshown`): its open cells (each
-/// cell's index in the brick, state and how thick what a crossed one may
-/// hide is), the instructions run (`read`) and tapes made; whether a cell
-/// of it is reported with what may hide there as thick as a crossed
-/// cell's box (2 h, the most any cell reports): then its region's
-/// `thinner_than` is settled (`settled`), and a crossed cell is left
-/// untried (`untried`, and whether its blocks were tried), as no proof of
-/// it can change the report but its counts; so is every crossed cell of a
-/// block, untried as a block. `only`: trying again
-/// just these cells (beside a cell the search reads, whose box their
-/// proofs may cover), each block of theirs tried that was not.
 #[derive(Default)]
 pub(super) struct Proofs<'a> {
     pub(super) open: Vec<(u16, u8, f64)>,
     pub(super) read: usize,
     pub(super) tapes: usize,
     pub(super) settled: bool,
-    pub(super) untried: Vec<(u16, bool)>,
-    pub(super) only: Option<(&'a [bool], &'a [bool])>,
-    /// The cells meshed, the others' corners not sampled (all: none).
+    pub(super) untried: Vec<(u16, u8)>,
+    pub(super) only: Option<(&'a [bool], &'a [u8])>,
     pub(super) meshed: Option<&'a [bool]>,
+    pub(super) root_focused: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn unshown(tape: &Tape, ctx: &Ctx, grid: &Grid, pts: &[V3], vals: &[f64], crossed: &[bool], c: [usize; 3], n: usize, drawn: bool, untry: bool, p: &mut Proofs) {
+pub(super) fn unshown(
+    tape: &Tape,
+    ctx: &Ctx,
+    grid: &Grid,
+    pts: &[V3],
+    vals: &[f64],
+    crossed: &[bool],
+    c: [usize; 3],
+    n: usize,
+    drawn: bool,
+    untry: bool,
+    tried_n: u8,
+    p: &mut Proofs,
+) {
     let (b, h) = (B as usize, grid.h);
     let cell = (c[0] + b * (c[1] + b * c[2])) as u16;
     let (lo, hi) = (pts[vidx(c[0], c[1], c[2])], pts[vidx(c[0] + n, c[1] + n, c[2] + n)]);
@@ -88,34 +57,38 @@ pub(super) fn unshown(tape: &Tape, ctx: &Ctx, grid: &Grid, pts: &[V3], vals: &[f
     if p.only.is_some_and(|(only, _)| !(0..n * n * n).any(|q| only[block(q)])) {
         return;
     }
-    // Only the cells meshed are shown (Proofs::meshed): none here, nothing
-    // to show.
     let Some(first) = (0..n * n * n).map(block).find(|&k| p.meshed.is_none_or(|m| m[k])) else { return };
     let any_crossed = (0..n * n * n).any(|q| crossed[block(q)]);
+    let mut next_tried = tried_n;
     let (focused, drawn) = match (any_crossed, drawn) {
         (false, _) => {
-            // The side of a corner sampled.
             let side = inside(vals[vidx(first % b, first / b % b, first / (b * b))]);
-            // Within the grid's region: past it nothing is meshed.
             let bx: [I; 3] = std::array::from_fn(|a| I::new(lo[a].max(grid.clip.0[a]), hi[a].min(grid.clip.1[a])));
             if bx.iter().any(|i| !(i.lo <= i.hi)) {
                 return;
             }
-            // A cell's proof reads its block's tape: a tape of its own costs
-            // more to make than reading it saves.
-            let (r, focused) = match n {
+            let focused = match n {
                 1 => {
                     p.read += tape.work(Pass::Box);
-                    (eval_interval(tape, ctx, bx, None), None)
+                    let r = eval_interval(tape, ctx, bx, None);
+                    if if side { r.all_inside() } else { r.none_inside() } {
+                        return;
+                    }
+                    None
                 }
-                _ => focus(tape, ctx, bx, &mut p.read),
+                _ => {
+                    p.read += tape.work(Pass::Box);
+                    let mut ch = vec![ink_core::tape::BOTH; tape.len()];
+                    let r = eval_interval(tape, ctx, bx, Some(&mut ch));
+                    if if side { r.all_inside() } else { r.none_inside() } {
+                        return;
+                    }
+                    let simple = ch.iter().any(|&x| x != ink_core::tape::BOTH).then(|| tape.simplify(&ch));
+                    p.read += simple.as_ref().map_or(0, |s| tape.simplify_work(s));
+                    simple
+                }
             };
             p.tapes += focused.is_some() as usize;
-            if if side { r.all_inside() } else { r.none_inside() } {
-                return;
-            }
-            // Else split where pieces meet flush (ink_core::sign): solid
-            // (a join inside the material) or air (a flush mouth).
             let t = focused.as_ref().unwrap_or(tape);
             p.read += 4 * t.work(Pass::Box);
             if if side { ink_core::sign::solid(t, ctx, bx) } else { ink_core::sign::air(t, ctx, bx) } {
@@ -129,33 +102,58 @@ pub(super) fn unshown(tape: &Tape, ctx: &Ctx, grid: &Grid, pts: &[V3], vals: &[f
         }
         (true, true) => (None, true),
         (true, false) => {
-            let (lo, hi) = (lo.map(|x| x - 0.5 * h), hi.map(|x| x + 0.5 * h));
-            let bx: [I; 3] = std::array::from_fn(|a| I::new(lo[a], hi[a]));
-            let focused = (n > 1).then(|| focus(tape, ctx, bx, &mut p.read).1).flatten();
-            p.tapes += focused.is_some() as usize;
-            let t = focused.as_ref().unwrap_or(tape);
-            // Trying cells again: a block tried before was not shown drawn.
-            let blocks_untried = |q: usize| p.only.is_some_and(|(only, tried)| only[block(q)] && !tried[block(q)]);
-            if untry && n == 1 {
-                p.untried.push((cell, false));
+            let settling = untry || (p.settled && p.only.is_none());
+            if settling && n == 1 {
+                p.untried.push((cell, tried_n));
                 return;
             }
-            if untry || n > 1 && p.only.is_some() && !(0..n * n * n).any(blocks_untried) {
+            if settling
+                && (0..n * n * n).all(|q| {
+                    let k = block(q);
+                    crossed[k] || p.meshed.is_some_and(|m| !m[k])
+                })
+            {
+                for q in 0..n * n * n {
+                    let k = block(q);
+                    if crossed[k] && p.meshed.is_none_or(|m| m[k]) {
+                        p.untried.push((k as u16, tried_n));
+                    }
+                }
+                return;
+            }
+            if settling {
+                let focused = if n > 1 && !(n == b && p.root_focused) {
+                    let bx: [I; 3] = std::array::from_fn(|a| I::new(lo[a], hi[a]));
+                    focus(tape, ctx, bx, &mut p.read).1
+                } else {
+                    None
+                };
+                p.tapes += focused.is_some() as usize;
+                let (t, m) = (focused.as_ref().unwrap_or(tape), n / 2);
+                for k in 0..8 {
+                    unshown(t, ctx, grid, pts, vals, crossed, [c[0] + (k & 1) * m, c[1] + (k >> 1 & 1) * m, c[2] + (k >> 2 & 1) * m], m, false, true, tried_n, p);
+                }
+                return;
+            }
+            let (lo, hi) = (lo.map(|x| x - 0.5 * h), hi.map(|x| x + 0.5 * h));
+            let bx: [I; 3] = std::array::from_fn(|a| I::new(lo[a], hi[a]));
+            let only_count = p.only.map_or(usize::MAX, |(only, _)| (0..n * n * n).filter(|&q| only[block(q)]).count());
+            let do_focus = n > 1 && !(n == b && p.root_focused);
+            let (focused, all_both) = if do_focus {
+                let f = focus(tape, ctx, bx, &mut p.read).1;
+                let ab = f.is_none();
+                (f, ab)
+            } else {
+                (None, n == b && p.root_focused)
+            };
+            p.tapes += focused.is_some() as usize;
+            let t = focused.as_ref().unwrap_or(tape);
+            let blocks_untried = |q: usize| p.only.is_some_and(|(only, tried)| only[block(q)] && tried[block(q)] > n as u8);
+            if n > 1 && p.only.is_some() && (only_count <= 1 || !(0..n * n * n).any(blocks_untried)) {
                 (focused, false)
             } else {
-                // Settled, a cell or block is left untried.
-                if p.settled && p.only.is_none() {
-                    if n == 1 {
-                        p.untried.push((cell, true));
-                        return;
-                    }
-                    let (t, m) = (focused.as_ref().unwrap_or(tape), n / 2);
-                    for k in 0..8 {
-                        unshown(t, ctx, grid, pts, vals, crossed, [c[0] + (k & 1) * m, c[1] + (k >> 1 & 1) * m, c[2] + (k >> 2 & 1) * m], m, false, true, p);
-                    }
-                    return;
-                }
-                let (held, seam) = sheet(t, ctx, lo, hi, &mut p.read);
+                let need_thin = n == 1 && p.only.is_none();
+                let (held, seam) = sheet_in(t, ctx, lo, hi, need_thin, all_both, n > 1, &mut p.read);
                 if n == 1 && held != Sheet::One {
                     let thin = match held {
                         Sheet::Thin(t) => t.min(2.0 * h),
@@ -163,6 +161,9 @@ pub(super) fn unshown(tape: &Tape, ctx: &Ctx, grid: &Grid, pts: &[V3], vals: &[f
                     };
                     p.settled |= thin >= 2.0 * h;
                     p.open.push((cell, CROSSED | if seam { SEAM } else { 0 }, thin));
+                }
+                if n > 1 && held != Sheet::One {
+                    next_tried = next_tried.min(n as u8);
                 }
                 (focused, held == Sheet::One)
             }
@@ -173,14 +174,10 @@ pub(super) fn unshown(tape: &Tape, ctx: &Ctx, grid: &Grid, pts: &[V3], vals: &[f
     }
     let (t, m) = (focused.as_ref().unwrap_or(tape), n / 2);
     for k in 0..8 {
-        unshown(t, ctx, grid, pts, vals, crossed, [c[0] + (k & 1) * m, c[1] + (k >> 1 & 1) * m, c[2] + (k >> 2 & 1) * m], m, drawn, untry, p);
+        unshown(t, ctx, grid, pts, vals, crossed, [c[0] + (k & 1) * m, c[1] + (k >> 1 & 1) * m, c[2] + (k >> 2 & 1) * m], m, drawn, untry, next_tried, p);
     }
 }
 
-/// `tape`'s range over the box `b`, and `tape` with each min, max and
-/// select whose side it decides there taken (None: it decides none): the
-/// same field within `b` (`read` counts the instructions run, its
-/// simplifying's too).
 fn focus(tape: &Tape, ctx: &Ctx, b: [I; 3], read: &mut usize) -> (I, Option<Tape>) {
     *read += tape.work(Pass::Box);
     let mut ch = vec![ink_core::tape::BOTH; tape.len()];
@@ -190,69 +187,74 @@ fn focus(tape: &Tape, ctx: &Ctx, b: [I; 3], read: &mut usize) -> (I, Option<Tape
     (r, simple)
 }
 
-/// What the field over `lo..hi`, round a cell the surface crosses (the box
-/// its vertex may be placed in, the cell grown by half a cell), holds besides what the mesh draws
-/// there (Tape::sheet). One sheet: it changes sign at most once along one
-/// direction, so no piece lies wholly inside, and that sheet and the
-/// cell's vertex both lie in the box, within its diagonal (2 sqrt 3 h) of
-/// each other: drawn. Else how thick what it may hide is, where a seam's
-/// reach bounds it. In a cell the surface does not cross no vertex is
-/// placed: a sheet there (a spike between samples) is left out, so this is
-/// no proof there. Checked along each axis (a face square to one is
-/// constant along the others), then along the middle of the field's
-/// gradient's bounds (between the faces at an edge) and along its
-/// gradient at the box's middle (any direction would do): where a select
-/// may switch (a seam), as its reach; elsewhere over the box, and else
-/// over it split where pieces meet (`split`). The best found, and whether
-/// there is a seam. `read` counts the instructions run.
+/// One sheet changes sign at most once along a direction, so it and the vertex lie within 2 sqrt 3 h.
+#[cfg(test)]
 pub(super) fn sheet(tape: &Tape, ctx: &Ctx, lo: V3, hi: V3, read: &mut usize) -> (Sheet, bool) {
-    *read += 4 * tape.work(Pass::Box);
+    sheet_in(tape, ctx, lo, hi, true, false, false, read)
+}
+
+fn sheet_in(tape: &Tape, ctx: &Ctx, lo: V3, hi: V3, need_thin: bool, all_both: bool, skip_seam: bool, read: &mut usize) -> (Sheet, bool) {
     let b: [I; 3] = std::array::from_fn(|a| I::new(lo[a], hi[a]));
     let mut ch = vec![ink_core::tape::BOTH; tape.len()];
-    eval_interval(tape, ctx, b, Some(&mut ch));
-    let g = ink_core::eval::eval_interval_grad_every(tape, ctx, b);
-    let mid: V3 = std::array::from_fn(|a| {
-        let i = g[g.len() - 1].d[a];
-        0.5 * (i.lo + i.hi)
-    });
-    let centre: V3 = std::array::from_fn(|a| 0.5 * (lo[a] + hi[a]));
-    let at = eval_grads(tape, ctx, &[centre])[0];
+    if !all_both {
+        *read += tape.work(Pass::Box);
+        eval_interval(tape, ctx, b, Some(&mut ch));
+    }
+    let live = tape.live(&ch);
+    if skip_seam && tape.has_seam(&ch, &live) {
+        return (Sheet::Unknown, true);
+    }
+    *read += 3 * tape.work(Pass::Box);
+    let g = eval_interval_grad_live(tape, ctx, b, &ch, &live);
+    let g_root = g[g.len() - 1].d;
+    if g_root.iter().any(|i| i.lo > 0.0 || i.hi < 0.0) {
+        return (Sheet::One, false);
+    }
+    let mid: V3 = std::array::from_fn(|a| 0.5 * (g_root[a].lo + g_root[a].hi));
     let unit = |v: V3| {
         let n = norm(v);
         (n > 0.0 && n.is_finite()).then(|| v.map(|x| x / n))
     };
-    let sheets = tape.sheets(&ch, &g);
+    let u_mid = unit(mid);
+    if let Some(u) = u_mid {
+        let dot = ink_core::interval::add_o(
+            ink_core::interval::add_o(ink_core::interval::mul_o(g_root[0], I::point(u[0])), ink_core::interval::mul_o(g_root[1], I::point(u[1]))),
+            ink_core::interval::mul_o(g_root[2], I::point(u[2])),
+        );
+        if dot.lo > 0.0 || dot.hi < 0.0 {
+            return (Sheet::One, false);
+        }
+    }
+    let sheets = tape.sheets_live(&ch, &g, live);
     let seam = sheets.switches();
-    let dirs = [unit(mid), unit([at[1], at[2], at[3]])];
+    let mut scratch = SheetScratch::default();
     let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     *read += 3 * sheets.reads();
-    if axes.iter().any(|&d| sheets.sheet(None, d) == Sheet::One) {
+    if axes.iter().any(|&d| sheets.way_in(d, &mut scratch).0 == Sheet::One) {
         return (Sheet::One, seam);
     }
+    let centre: V3 = std::array::from_fn(|a| b[a].mid());
+    let at = eval_grads(tape, ctx, &[centre])[0];
+    let dirs = [u_mid, unit([at[1], at[2], at[3]])];
     if seam {
-        // A seam's reach over the box, from its bounds there and the
-        // field's at its centre. (Over its eighths too, one direction for
-        // all, it proved a third of a duct's seam cells drawn, 3% of a
-        // sample's cells, for a fifth more time.)
-        *read += 3 * tape.work(Pass::Box);
-        let point = ink_core::eval::eval_interval_grad_every(tape, ctx, centre.map(I::point));
-        let half: V3 = std::array::from_fn(|a| 0.5 * (hi[a] - lo[a]));
+        let mut pv = PointValues::new(tape, ctx, centre, &ch, sheets.live());
+        let half: V3 = std::array::from_fn(|a| ink_core::interval::mag(ink_core::interval::sub_o(b[a], I::point(centre[a]))));
         let mut best = Sheet::Unknown;
         for d in dirs.into_iter().flatten() {
             *read += sheets.reads();
-            let held = sheets.sheet(Some((&point, half)), d);
+            let held = sheets.sheet_lazy(&mut pv, half, need_thin, d, &mut scratch);
             if held == Sheet::One {
+                *read += pv.read;
                 return (Sheet::One, seam);
             }
             best = least(best, held);
         }
+        *read += pv.read;
         return (best, seam);
     }
     let dirs: Vec<V3> = dirs.into_iter().flatten().chain(axes).collect();
     *read += 2 * sheets.reads();
-    if dirs[..dirs.len() - 3].iter().any(|&d| sheets.sheet(None, d) == Sheet::One) || {
-        // Split where pieces meet as the field simplified over the box
-        // would be (its levels, not those of pieces decided away there).
+    if dirs[..dirs.len() - 3].iter().any(|&d| sheets.way_in(d, &mut scratch).0 == Sheet::One) || {
         let ls = ink_core::sign::levels_in(tape, &ch);
         split(tape, ctx, b, &dirs, ink_core::sign::SPLITS, &ls, read).iter().any(|&w| w != 0)
     } {
@@ -261,7 +263,6 @@ pub(super) fn sheet(tape: &Tape, ctx: &Ctx, lo: V3, hi: V3, read: &mut usize) ->
     (Sheet::Unknown, seam)
 }
 
-/// Of two sound accounts of a region (Tape::sheet), the stronger.
 fn least(a: Sheet, b: Sheet) -> Sheet {
     match (a, b) {
         (Sheet::One, _) | (_, Sheet::One) => Sheet::One,
@@ -270,22 +271,19 @@ fn least(a: Sheet, b: Sheet) -> Sheet {
     }
 }
 
-/// The field's way of changing sign along each unit d of `dirs` over box b
-/// where it is one sheet there (Tape::sheet_way: 1, -1, 2; else 0,
-/// unknown), or where that is unknown, over b split by a plane where
-/// pieces meet (`split`), up to `depth` splits. The box's bounds are found
-/// once for every direction.
 fn ways(tape: &Tape, ctx: &Ctx, b: [I; 3], dirs: &[V3], depth: usize, ls: &[(u32, f64)], read: &mut usize) -> Vec<i8> {
     *read += 4 * tape.work(Pass::Box);
     let mut ch = vec![ink_core::tape::BOTH; tape.len()];
     eval_interval(tape, ctx, b, Some(&mut ch));
-    let g = ink_core::eval::eval_interval_grad_every(tape, ctx, b);
-    let sheets = tape.sheets(&ch, &g);
+    let live = tape.live(&ch);
+    let g = eval_interval_grad_live(tape, ctx, b, &ch, &live);
+    let sheets = tape.sheets_live(&ch, &g, live);
+    let mut scratch = SheetScratch::default();
     let mut w: Vec<i8> = dirs
         .iter()
         .map(|&d| {
             *read += sheets.reads();
-            match sheets.way(None, d) {
+            match sheets.way_in(d, &mut scratch) {
                 (Sheet::One, w) => w,
                 _ => 0,
             }
@@ -299,31 +297,19 @@ fn ways(tape: &Tape, ctx: &Ctx, b: [I; 3], dirs: &[V3], depth: usize, ls: &[(u32
     w
 }
 
-/// Along each unit d of `dirs`, the field's way over box b split by a
-/// plane where pieces meet (`ls`: ink_core::sign::levels of the field
-/// there, the first a coordinate's that crosses b; 0 where none does): one
-/// half air (ink_core::sign::air), the other changing sign once along d,
-/// where each line along d leaves it into the air after going from inside
-/// to not, or enters it from the air before going from not to inside (the
-/// air adds no change of sign); or, d along the plane (no line crosses
-/// it), the halves changing sign the same way (or one keeping one sign).
-/// Each half's bounds are found once, for every direction.
 pub(super) fn split(tape: &Tape, ctx: &Ctx, b: [I; 3], dirs: &[V3], depth: usize, ls: &[(u32, f64)], read: &mut usize) -> Vec<i8> {
     let plane = ls.iter().find_map(|&(i, c)| ink_core::sign::axis(tape, i as usize).filter(|&k| b[k].lo < c && c < b[k].hi).map(|k| (k, c)));
     let Some((k, c)) = plane else { return vec![0; dirs.len()] };
     let (mut lower, mut upper) = (b, b);
     lower[k] = I::new(b[k].lo, c);
     upper[k] = I::new(c, b[k].hi);
-    // Each half's ways and whether it is air, found when first asked.
     let mut halves: [Option<Vec<i8>>; 2] = [None, None];
     let mut airs: [Option<bool>; 2] = [None, None];
+    let mut solids: [Option<bool>; 2] = [None, None];
     let mut half = |h: usize, read: &mut usize| -> Vec<i8> { halves[h].get_or_insert_with(|| ways(tape, ctx, [lower, upper][h], dirs, depth - 1, ls, read)).clone() };
     let mut out = vec![0; dirs.len()];
     for (q, d) in dirs.iter().enumerate() {
-        // d along the plane: each line along d stays in one half, so the
-        // halves need only agree (one changing sign throughout one way,
-        // the other too or keeping one sign: the plane between them is
-        // then a face of the sheet, as at an edge).
+        // d along the plane: each line along d stays in one half, so the halves need only agree.
         if d[k] == 0.0 {
             let (wl, wu) = (half(0, read)[q], half(1, read)[q]);
             let agreed = match (wl, wu) {
@@ -337,7 +323,6 @@ pub(super) fn split(tape: &Tape, ctx: &Ctx, b: [I; 3], dirs: &[V3], depth: usize
                 continue;
             }
         }
-        // s: the side of the plane the air is on.
         for (air, other, s) in [(0, 1, -1.0), (1, 0, 1.0)] {
             let is_air = *airs[air].get_or_insert_with(|| {
                 *read += 2 * tape.work(Pass::Box);
@@ -347,9 +332,29 @@ pub(super) fn split(tape: &Tape, ctx: &Ctx, b: [I; 3], dirs: &[V3], depth: usize
                 continue;
             }
             let toward = d[k] * s;
-            out[q] = match half(other, read)[q] {
+            let mut w = half(other, read)[q];
+            if w == 0
+                && *solids[other].get_or_insert_with(|| {
+                    let h = [lower, upper][other];
+                    let at = |c: usize, a: usize| match c {
+                        8 => h[a].mid(),
+                        _ if c >> a & 1 == 0 => h[a].lo,
+                        _ => h[a].hi,
+                    };
+                    let pts: Vec<V3> = (0..9).map(|c| std::array::from_fn(|a| at(c, a))).collect();
+                    let mut v = Vec::new();
+                    *read += 9 * tape.work(Pass::Point);
+                    ink_core::eval::eval_points(tape, ctx, &pts, &mut v);
+                    !v.iter().any(|&x| x > 0.0) && {
+                        *read += 4 * tape.work(Pass::Box);
+                        ink_core::sign::solid(tape, ctx, h)
+                    }
+                })
+            {
+                w = 2;
+            }
+            out[q] = match w {
                 w @ (1 | -1) if toward == 0.0 || f64::from(w) * toward > 0.0 => w,
-                // Inside or air throughout: its surface, if any, is the plane.
                 2 if toward == 0.0 => 2,
                 2 => {
                     if toward > 0.0 {
@@ -366,40 +371,40 @@ pub(super) fn split(tape: &Tape, ctx: &Ctx, b: [I; 3], dirs: &[V3], depth: usize
     out
 }
 
-/// The bricks' crossed cells left untried (`Proofs::untried`) beside an
-/// open cell the surface does not cross that the search reads (the
-/// `first` in brick order, `searched_cells`), tried: a box of theirs shown
-/// drawn may hold what it samples. Each brick's again from its tape, its
-/// blocks focused but not tried again.
-pub(super) fn try_untried(bricks: &mut [Brick], ctx: &Ctx, grid: &Grid, ran: &Ran, first: usize) {
-    let searched: std::collections::HashSet<[i64; 3]> =
-        bricks.iter().flat_map(|b| b.open.iter().filter(|o| o.1 & CROSSED == 0).map(move |o| cell_of(b.i0, o.0))).take(first).collect();
-    let read = |c: [i64; 3]| (0..27).any(|q| q != 13 && searched.contains(&[c[0] + q % 3 - 1, c[1] + q / 3 % 3 - 1, c[2] + q / 9 - 1]));
-    bricks.par_iter_mut().filter(|b| !b.untried.is_empty()).for_each(|b| {
-        let (mut only, mut blocks) = (vec![false; (B * B * B) as usize], vec![false; (B * B * B) as usize]);
-        let mut any = false;
-        for &(k, tried) in &b.untried {
-            if read(cell_of(b.i0, k)) {
-                (only[k as usize], blocks[k as usize], any) = (true, tried, true);
+pub(super) fn resolve_untried(bricks: &mut [Brick], by_brick: &std::collections::HashMap<usize, Vec<u16>>, ctx: &Ctx, grid: &Grid, ran: &Ran) -> Vec<[i64; 3]> {
+    bricks
+        .par_iter_mut()
+        .enumerate()
+        .filter_map(|(bi, b)| {
+            let ks = by_brick.get(&bi)?;
+            let (mut only, mut blocks) = (vec![false; (B * B * B) as usize], vec![0u8; (B * B * B) as usize]);
+            let mut any = false;
+            for &k in ks {
+                if let Some(&(_, tried)) = b.untried.iter().find(|&&(u, _)| u == k) {
+                    (only[k as usize], blocks[k as usize], any) = (true, tried, true);
+                }
             }
-        }
-        let Some(tape) = b.tape.clone().filter(|_| any) else { return };
-        let pts: Vec<V3> = (0..N * N * N).map(|q| grid.pos([b.i0[0] + (q % N) as i64, b.i0[1] + (q / N % N) as i64, b.i0[2] + (q / (N * N)) as i64])).collect();
-        let crossed: Vec<bool> = (0..(B * B * B) as usize)
-            .map(|k| {
-                let (i, j, l) = (k % B as usize, k / B as usize % B as usize, k / (B * B) as usize);
-                let at = |c: usize| b.vals[vidx(i + (c & 1), j + (c >> 1 & 1), l + (c >> 2 & 1))];
-                // A cell not meshed (in a region drawn whole) has corners not sampled.
-                (0..8).all(|c| !at(c).is_nan()) && (1..8).any(|c| inside(at(c)) != inside(at(0)))
-            })
-            .collect();
-        let mut p = Proofs { only: Some((&only, &blocks)), ..Default::default() };
-        unshown(&tape, ctx, grid, &pts, &b.vals, &crossed, [0; 3], B as usize, false, false, &mut p);
-        ran.tapes.fetch_add(p.tapes, std::sync::atomic::Ordering::Relaxed);
-        ran.boxes.fetch_add(p.read, std::sync::atomic::Ordering::Relaxed);
-        b.untried.retain(|&(k, _)| !only[k as usize]);
-        let mut all: Vec<((u16, u8), f64)> = b.open.drain(..).zip(b.thin.drain(..)).chain(p.open.into_iter().map(|(k, state, t)| ((k, state), t))).collect();
-        all.sort_unstable_by_key(|o| o.0.0);
-        (b.open, b.thin) = all.into_iter().unzip();
-    });
+            let tape = b.tape.clone().filter(|_| any)?;
+            let pts: Vec<V3> = (0..N * N * N).map(|q| grid.pos([b.i0[0] + (q % N) as i64, b.i0[1] + (q / N % N) as i64, b.i0[2] + (q / (N * N)) as i64])).collect();
+            let crossed: Vec<bool> = (0..(B * B * B) as usize)
+                .map(|k| {
+                    let (i, j, l) = (k % B as usize, k / B as usize % B as usize, k / (B * B) as usize);
+                    let at = |c: usize| b.vals[vidx(i + (c & 1), j + (c >> 1 & 1), l + (c >> 2 & 1))];
+                    (0..8).all(|c| !at(c).is_nan()) && (1..8).any(|c| inside(at(c)) != inside(at(0)))
+                })
+                .collect();
+            let mut p = Proofs { only: Some((&only, &blocks)), root_focused: true, ..Default::default() };
+            unshown(&tape, ctx, grid, &pts, &b.vals, &crossed, [0; 3], B as usize, false, false, 16, &mut p);
+            ran.tapes.fetch_add(p.tapes, std::sync::atomic::Ordering::Relaxed);
+            ran.boxes.fetch_add(p.read, std::sync::atomic::Ordering::Relaxed);
+            b.untried.retain(|&(k, _)| !only[k as usize]);
+            let failed: Vec<[i64; 3]> = p.open.iter().map(|&(k, _, _)| cell_of(b.i0, k)).collect();
+            for (k, state, t) in p.open {
+                b.open.push((k, state));
+                b.thin.push(t);
+            }
+            Some(failed)
+        })
+        .flatten()
+        .collect()
 }

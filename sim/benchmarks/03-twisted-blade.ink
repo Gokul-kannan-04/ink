@@ -6,9 +6,9 @@
 ; normal to the root chord (+y).
 ;
 ; Reference: Euler-Bernoulli on the same field (tools/blade_beam.py): tip
-; deflection 0.945 mm, peak stress 29.0 MPa.
+; deflection 0.860 mm at the tip's centroid, peak stress 26.6 MPa at z = 102
+; (a safety factor of 9.0).
 ;
-; expect-status: strong-enough unknown
 ; Pass criteria (ink require):
 ;   - tip deflection under 5 mm (holds numerically);
 ;   - the blade within its envelope; safety factor above 1.5.
@@ -75,12 +75,16 @@
 (require in-envelope (within (shape-of blade) (-20 -20 0) (45 20 150)) (res 0.05))
 ; With its trailing edge 1% of the chord thick (0.6 mm at the root, 0.3 at
 ; the tip: two or more of the solve's finest cells), every grid resolves
-; it. The tip, 0.877 mm, is decided within its grid error of the coarser
-; grids'. The factor, 8.751, rose 8.655 and 8.691 on the coarser two: grids
-; moving one way bound nothing, so it is not settled here; on cells of 0.45
-; (7 minutes) the three converge and it holds, 8.760. (Closed, the edge was a
-; wedge thinner than those cells for 0.5 mm back from it, which they may
-; hold too stiff: neither claim was decided. The beam reference's 0.945 mm
-; is a closed section's, a little softer at its tip.)
+; it. The tip, 0.879 mm at its far corner, is decided within its grid error
+; of the coarser grids' (0.881 and 0.887). The factor reads 8.605, 8.896 and
+; 8.935 as the cells halve, closing faster than their elements can, so its
+; error is three times that whole movement, 0.99: it holds. On cells of
+; 0.45 (15 minutes on four threads) it reads 8.928 +- 0.12, within 1% of
+; the beam's. (Read with the cut cells under 3% full dropped, their
+; material with them, it rose 8.655, 8.691 and 8.751, moving apart: not
+; settled. Closed, (param t-te 0), the edge is a wedge thinner than those
+; cells for 0.5 mm back from it, which they may hold too stiff: neither
+; claim is decided, the factor read 8.22 and the tip 0.968, against the
+; closed beam's 8.28 and 0.945.)
 (require strong-enough (min-safety-factor tip-load > 1.5))
 (require tip-deflection (max-displacement tip-load < 5))

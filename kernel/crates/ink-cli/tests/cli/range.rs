@@ -1,22 +1,13 @@
-//! ink's range (docs/CORE.md Answers): a number outside it is seen however it reaches the model (written,
-//! computed, read from JSON, a param's override or band), and every command
-//! that exports a guarantee answers unknown or refuses, saying why. Each
-//! beside an in-range twin that is still decided.
-
 use crate::common::*;
 use crate::mcp::Server;
 use serde_json::{Value, json};
 
-/// A square polygon of side s and its centre: its hull's cross products
-/// underflow at s = 1e-170 and the polygon read empty there (holds,
-/// guaranteed, for both claims), with a box of planes that says otherwise.
 const SQUARE: &str = "(def f (polygon (vec (vec 0 0) (vec s 0) (vec s s) (vec 0 s))))
 (def p (/ s 2))
 (require reported-outside (disjoint (probe p p 0) f))
 (require drawn-inside (subset (probe p p 0) (max (- 0 x) (- x s) (- 0 y) (- y s))))
 ";
 
-/// Every claim of `d` (an assert's answer) unknown, saying `what` is outside.
 fn outside(d: &Value, what: &str) {
     let all = d["requirements"].as_array().unwrap();
     assert!(
@@ -39,16 +30,12 @@ fn a_number_outside_the_range_is_seen_however_it_is_made() {
     ] {
         outside(&s.ink(["require", &square(name, def)]).any(), "e-17");
     }
-    // At 1 mm, from the same file's JSON: decided, the probe inside.
     let d = s.ink(["require", &square("one.ink", "(def s (get (read-json \"numbers.json\") \"one\"))")]).any();
     assert!(verdict(&d["requirements"][0]) == "fails" && verdict(&d["requirements"][1]) == "holds", "{}", pretty(&d));
-    // A param overridden on the command line, at a value or pinned.
     let param = s.model("param.ink", &format!("(import \"std\")\n(param s 1)\n{SQUARE}"));
     for v in ["s=1e-170", "s=1e-170:1e-170"] {
         outside(&s.ink(["require", &param, "--param", v]).any(), "e-170");
     }
-    // The square scaled back to 1 mm by 1/s: the scaled square lost its
-    // interior (a false holds and a false fails at accuracy 0).
     let scaled = s.model(
         "scaled.ink",
         "(import \"std\")
@@ -60,18 +47,14 @@ fn a_number_outside_the_range_is_seen_however_it_is_made() {
 (require empty (empty f))",
     );
     outside(&s.ink(["require", &scaled]).any(), "1e-170");
-    // A band computed past 1e100.
     let band = s.model("band.ink", "(param s 0 (tol (* 1e60 1e60) (* 2 1e60 1e60)))\n(require positive (value s > 0))");
     outside(&s.ink(["require", &band]).any(), "e119");
-    // A param no constructor reads, overridden to a value or a band.
     let plain = s.model("plain.ink", "(param s 1)\n(require positive (value s > 0))");
     outside(&s.ink(["require", &plain, "--param", "s=1e-170"]).any(), "param 's' is 1e-170");
     outside(&s.ink(["require", &plain, "--param", "s=1e-170:1"]).any(), "param 's' ranges to 1e-170");
     assert!(verdict(&s.ink(["require", &plain, "--param", "s=1e-90:2e-90"]).any()["requirements"][0]) == "holds");
-    // std's own constants (norm2-up's 2^1000 scaling) are not the model's.
     let norm = s.model("norm.ink", "(import \"std\")\n(require five (value (norm2-up 3 4) >= 5))");
     assert!(verdict(&s.ink(["require", &norm]).any()["requirements"][0]) == "holds");
-    // Through MCP, the override as the command line's.
     let mut srv = Server::start(ROOT, &s, &[]);
     let (err, c) = srv.answer(2, json!({"command": "require", "file": param, "options": {"param": ["s=1e-170"]}}));
     assert!(!err, "{}", pretty(&c));
@@ -79,12 +62,30 @@ fn a_number_outside_the_range_is_seen_however_it_is_made() {
 }
 
 #[test]
+fn a_tiny_or_huge_value_claim_is_decided_in_range_and_says_why_outside() {
+    let s = Scratch::new("range-value-claims");
+    let ask = |claim: &str| s.ink(["require", &s.model("claim.ink", &format!("(require x (value {claim}))"))]).any();
+    for claim in ["1e-100N > -1e9N", "-1e-100N < 1e100N", "1e100N > 1e-100N", "(* 1e-99N 1e-99 1e-99) > 0N", "(* 1e99N 1e99 1e99) > -1e-100N"] {
+        let d = ask(claim);
+        assert!(verdict(&d["requirements"][0]) == "holds", "{claim}: {}", pretty(&d));
+    }
+    for (claim, what) in [
+        ("1e-200N > -1e9N", "the number 1e-200"),
+        ("1e-300N > -1e9N", "the number 1e-300"),
+        ("5e-324N > -1e9N", "the number 5e-324"),
+        ("1e300N > -1e-9N", "the number 1e300"),
+        ("(* 1e-99N 1e-99 1e-99 1e-99) > -1e9N", "an underflow"),
+        ("(* 1e99N 1e99 1e99 1e99) > 0N", "an overflow"),
+    ] {
+        outside(&ask(claim), what);
+    }
+}
+
+#[test]
 fn every_command_that_proves_refuses_outside_the_range() {
     let s = Scratch::new("range-commands");
     let far = |name: &str, at: &str| s.model(name, &format!("(import \"std\")\n(body a (shape (sphere 1)))\n(body b (shape (move (sphere 1) {at} 0 0)))"));
     let (f, near) = (far("far.ink", "1e12"), far("near.ink", "100"));
-    // A proven lower bound 2 mm above the real gap, and a box excluding
-    // its interior, at 1e12.
     for cmd in [vec!["distance", f.as_str(), "--a", "a", "--b", "b"], vec!["bounds", f.as_str()]] {
         let d = s.ink(&cmd).err();
         assert!(d["error"]["message"].as_str().is_some_and(|m| m.contains("a coordinate 1")), "{cmd:?}: {}", pretty(&d));
@@ -95,7 +96,6 @@ fn every_command_that_proves_refuses_outside_the_range() {
     let b = s.ink(["bounds", &near]).ok();
     let t = b["targets"].as_array().unwrap().iter().find(|t| t["target"] == "b").unwrap();
     assert!(t["min"][0].as_f64().unwrap() <= 99.0 && t["max"][0].as_f64().unwrap() >= 101.0, "{}", pretty(&b));
-    // Interference's box shortcut: pairs apart by boxes are answered too.
     let pair = |name: &str, head: &str, at: &str| {
         s.model(
             name,
@@ -111,20 +111,12 @@ fn every_command_that_proves_refuses_outside_the_range() {
     let apart = pair("apart.ink", "", "0");
     let d = s.ink(["interfere", &apart, "--res", "0.001"]).ok();
     assert!(d["pairs_apart_by_bounding_boxes"] == 1, "{}", pretty(&d));
-    // The box shortcut asked at a resolution under a nanometre.
     let d = s.ink(["interfere", &apart, "--res", "1e-7"]).err();
     assert!(d["error"]["message"].as_str().is_some_and(|e| e.contains("a length of 1e-7")), "{}", pretty(&d));
-    // A range claim asked at a resolution under a nanometre.
     let r = s.model("range.ink", "(import \"std\")\n(require r (range x -2 2 (box 2 2 2)))");
     outside(&s.ink(["require", &r, "--res", "1e-7"]).any(), "a length of 1e-7");
 }
 
-/// Values computed from numbers in the range, alike however they are
-/// written (a def folds, a param is read in floats): judged where floats
-/// lose them (1e-85 to the fourth is 0), not for their size (1e-85 squared,
-/// 1e-170, is a float like any other). Over a band or a span values are
-/// bounded outward, sound at every scale: their ends are judged. What Rust
-/// builds from (an axis it normalizes) is judged for its size.
 #[test]
 fn a_value_computed_from_params_or_t_is_judged_where_floats_lose_it() {
     let s = Scratch::new("range-computed");
@@ -146,36 +138,38 @@ fn a_value_computed_from_params_or_t_is_judged_where_floats_lose_it() {
     }
     outside(&ask("t-tiny.ink", "(t-span 1e-170s 2e-170s)\n(require positive (value t > 0s))", &[]), "1e-170");
     outside(&ask("moment.ink", "(require positive (value t > 0s))", &["--t", "1e-170"]), "the moment 1e-170");
-    // std's arithmetic on a number written or a param: alike.
     for p in ["1e85", "p"] {
         let d = ask("std.ink", &format!("(import \"std\")\n(param p 1e85)\n(require positive (value (distance (vec {p} 0) (vec 0 0)) > 0))"), &[]);
         assert!(holds(&d), "{p}: {}", pretty(&d));
     }
-    // An axis-aligned direction needs only its absolute component to normalize.
-    // The computed value is representable, although squaring it would underflow.
     let axis = "(import \"std\")\n(param axis 1e-81)\n(t-span 0 1s)\n(body a (shape (move (sphere 1) 100 0 0)))\n(body b (shape (move (sphere 1) 123.5 0 0)))
 (assembly root (instance a a (at (axes (origin 0 0 0) (x (* 1.8 axis axis) 0 0) (z 0 0 1)) (move (* 0.1 (/ t 1s)) 0 0))) (instance b b))
 (require apart (disjoint (shape-of root/a) (shape-of root/b)))";
     assert!(holds(&ask("axis.ink", axis, &[])));
 }
 
-/// A failing value's witness shows what is proven there: at p = 1.7,
-/// (mod p 0.1) lies anywhere in [0, 0.1] as floats can tell it (1.7 / 0.1
-/// rounds onto the step of its floor), so its value is never the float
-/// evaluation's -2e-16 outside that, and its bounds are shown.
 #[test]
 fn a_witness_shows_its_value_within_what_is_proven_there() {
     let s = Scratch::new("range-witness");
-    let m = s.model("mod.ink", "(import \"std\")\n(param p 1.7 (tol -0.125 0.125))\n(require neg (value (mod p 0.1) < 0))\n");
-    let d = s.ink(["require", m.as_str()]).any();
+    let ask = |name: &str, claim: &str| {
+        let m = s.model(name, &format!("(import \"std\")\n(param p 1.7 (tol -0.125 0.125))\n(require c (value (mod p 0.1) {claim}))\n"));
+        s.ink(["require", m.as_str()]).any()
+    };
+    let d = ask("big.ink", "> 0.2");
     let r = &d["requirements"][0];
     let (v, b) = (r["value"].as_f64().unwrap(), r["value_bounds"].as_array().unwrap());
     let (lo, hi) = (b[0].as_f64().unwrap(), b[1].as_f64().unwrap());
-    assert!(r["status"] == "fails" && r["params"]["p"] == 1.7 && lo == 0.0 && hi > 0.0999 && (lo..=hi).contains(&v), "{}", pretty(&d));
+    assert!(
+        r["status"] == "fails" && r["params"]["p"] == 1.7 && v == -2.220446049250313e-16 && lo > -1e-15 && hi > 0.0999 && hi <= 0.2 && (lo..=hi).contains(&v),
+        "{}",
+        pretty(&d)
+    );
+    let d = ask("neg.ink", "< 0");
+    let r = &d["requirements"][0];
+    let v = r["value"].as_f64().unwrap();
+    assert!(r["status"] == "fails" && r["params"]["p"] != 1.7 && v > 0.0, "{}", pretty(&d));
 }
 
-/// std's exemption covers its own constants, not a model's arithmetic on
-/// what std returns: (norm2-up 0 0) is std's smallest float, 5e-324.
 #[test]
 fn stds_own_numbers_lend_no_exemption() {
     let s = Scratch::new("range-owned");
@@ -192,18 +186,11 @@ fn stds_own_numbers_lend_no_exemption() {
     outside(&s.ink(["require", &m]).any(), "outside ink's range");
 }
 
-/// A moving probe's field reads the coordinates that do not move as
-/// spatial values (real-number bounds), never as the numbers they are,
-/// folded in floats: (1e16 + y) - 1e16 - 0.25 at y = 0.5 would read -0.25
-/// (a false holds and fails, 0.25 mm out, over a span on a 10 mm part), and
-/// the twins underflow or overflow only in the substituted field. None
-/// decides falsely.
 #[test]
 fn a_moving_probe_reads_its_fixed_coordinates_as_space() {
     let s = Scratch::new("range-probe");
     let ask = |name: &str, src: &str| statuses(&s.ink(["require", &s.model(name, src)]).any());
     let claims = "(require inside (subset (probe t p 0) f))\n(require outside (disjoint (probe t p 0) f))";
-    // (real sign of f at the probe, the model)
     for (name, outside, src) in [
         ("cancel.ink", true, "(param p 0.5)\n(def f (- (- (+ 1e16 y) 1e16) 0.25))"),
         ("tiny.ink", true, "(param p 2)\n(def s (* 1e-100 1e-100))\n(def f (- (/ (sqrt (square (* s y))) s) 1))"),
@@ -216,21 +203,42 @@ fn a_moving_probe_reads_its_fixed_coordinates_as_space() {
         let (wrong_in, wrong_out) = if outside { ("holds", "fails") } else { ("fails", "holds") };
         assert!(v["inside"] != wrong_in && v["outside"] != wrong_out, "{name}: {v:?}");
     }
-    // Written, 1e200 is outside ink's range.
     let v = ask("literal-cancel.ink", &format!("(import \"std\")\n(t-span 0 1s)\n(param p 0.5)\n(def f (max (- (- (+ 1e200 y) 1e200) 0.25) (box 10 10 10)))\n{claims}"));
     assert!(v["inside"] == "unknown" && v["outside"] == "unknown", "{v:?}");
-    // An ordinary probe moving through the same box is decided.
     let v = ask("ordinary.ink", &format!("(import \"std\")\n(t-span 0 1s)\n(param p 0.5)\n(def f (max (- y 0.25) (box 10 10 10)))\n{claims}"));
     assert!(v["inside"] == "fails" && v["outside"] == "holds", "{v:?}");
-    // A product of params floats overflow (p^4 at 1e100) is a number
-    // floats lost.
     outside(&s.ink(["require", &s.model("overflow.ink", "(param p 1e100)\n(require positive (value (/ (* p p p p) (* p p p p)) > 0))")]).any(), "outside ink's range");
 }
 
-/// Guaranteed numbers are written exactly (command::n; only `measured`
-/// rounds): an accuracy of 1.00000000004 read 1.0, below the violation it
-/// passed (1.00000000002), and a sampled field's error bound read
-/// 0.1732051429, below 0.17320514290073.
+#[test]
+fn a_value_floats_cannot_carry_says_why_however_it_is_reached() {
+    let s = Scratch::new("range-nonfinite");
+    let ask = |name: &str, src: &str, extra: &[&str]| {
+        let m = s.model(name, src);
+        s.ink(["require", m.as_str()].into_iter().chain(extra.iter().copied())).any()
+    };
+    let gap = "(value (- (exp (+ 1000 (/ t 1s))) (exp (+ 1001 (/ t 1s)))) > 0)";
+    for (name, src, extra, what) in [
+        ("moment.ink", format!("(require x {gap})"), vec!["--t", "1"], "an overflow"),
+        ("before.ink", format!("(require x {gap})"), vec!["--t", "-2000"], "an underflow"),
+        ("span.ink", format!("(t-span 0s 1s)\n(require x {gap})"), vec![], "an overflow"),
+        ("band.ink", "(param p 1e-99 (tol -1e-100 1e-100))\n(require x (value (* p p p p) > 0))".into(), vec![], "a step of this value reaches"),
+        ("cancel.ink", "(require x (value (- (* 1e99 1e99 1e99) (* 1e99 1e99 1e99)) > -1))".into(), vec![], "floats carry this value only to"),
+    ] {
+        outside(&ask(name, &src, &extra), what);
+    }
+    for (name, src, t) in [
+        ("fine.ink", "(require x (value (- (exp (* 2 (/ t 1s))) (exp (* 3 (/ t 1s)))) < 0))", "1"),
+        // At t = 0 the select takes the second branch: its untaken overflowing branch is no reason to refuse,
+        // even when the chosen branch reads a ranged parameter.
+        ("dead.ink", "(require x (value (select (/ t 1s) (exp (+ 1000 (/ t 1s))) 1) > 0))", "0"),
+        ("dead-ranged.ink", "(param p 1 (tol -0.1 0.1))\n(require x (value (select (/ t 1s) (exp (+ 1000 (/ t 1s))) p) > 0))", "0"),
+    ] {
+        let d = ask(name, src, &["--t", t]);
+        assert!(verdict(&d["requirements"][0]) == "holds", "{name}: {}", pretty(&d));
+    }
+}
+
 #[test]
 fn guaranteed_numbers_are_written_exactly() {
     let s = Scratch::new("range-exact");
@@ -255,14 +263,9 @@ fn guaranteed_numbers_are_written_exactly() {
     assert!(!bounds.is_empty() && bounds.iter().all(|&b| b > 0.1732051429), "{bounds:?}: {}", pretty(&c));
 }
 
-/// interfere's guard judges the span the
-/// run asks, its ends included, and the arithmetic of the target's contact
-/// zones as of its parts: refused, CLI and MCP alike, beside the in-range
-/// twin that is still decided.
 #[test]
 fn interfere_judges_the_span_asked_and_its_contact_zones() {
     let s = Scratch::new("range-interfere-guard");
-    // A ball moving 1e-100 mm/s: 10 mm over 1e101 s, its coordinates safe.
     let slow = s.model(
         "time-range-guard.ink",
         "(import \"std\")\n(body ball (shape (sphere 1)))\n(assembly root (instance a ball) (instance b ball (at (move (+ 5 (* 1e-100mm/s t)) 0 0))))\n",
@@ -290,7 +293,6 @@ fn interfere_judges_the_span_asked_and_its_contact_zones() {
         let t = c[0]["text"].as_str().unwrap_or_default();
         assert!(err && t.contains(why), "{what}, over MCP: {t}");
     }
-    // In range: the same ball over (0, 1), and the zone computed in range.
     let d = s.ink(["interfere", &slow, "--t-span", "0:1"]).ok();
     assert!(d["pairs_apart_by_bounding_boxes"] == 1, "{}", pretty(&d));
     let d = s.ink(["interfere", &in_range]).ok();

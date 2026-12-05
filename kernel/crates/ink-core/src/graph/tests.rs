@@ -2,9 +2,6 @@ use super::{BinOp, Fingerprint, Graph, Node, NodeId, UnOp, Var, bin_f64, dun, un
 
 #[test]
 fn a_number_known_within_bounds_is_read_over_them() {
-    // Ranges read all of its bounds, through arithmetic on constants
-    // too (never folded to its value); a point reads its value; it is
-    // constant in space.
     use crate::eval::{Ctx, eval_interval, eval_point};
     use crate::interval::I;
     let mut g = Graph::new();
@@ -25,9 +22,6 @@ fn a_number_known_within_bounds_is_read_over_them() {
 
 #[test]
 fn numbers_known_within_the_same_bounds_are_two_numbers() {
-    // Two exact numbers can round to the same bounds: two identities,
-    // their difference bounded, never folded to 0; one identity is one
-    // number, less itself 0.
     use crate::eval::{Ctx, eval_interval};
     use crate::interval::I;
     let mut g = Graph::new();
@@ -45,9 +39,6 @@ fn numbers_known_within_the_same_bounds_are_two_numbers() {
 
 #[test]
 fn sealed_names_change_the_fingerprint() {
-    // A sealed name (provenance stops there: a fillet's face reports the
-    // fillet) means different face names, so results keyed by content
-    // must not be shared with the same expression under a plain name.
     let print = |sealed: bool| {
         let mut g = Graph::new();
         let x = g.var(Var::X);
@@ -59,10 +50,6 @@ fn sealed_names_change_the_fingerprint() {
     assert_ne!(print(true), print(false));
 }
 
-/// Two operands of a sum that differ only in which param they read
-/// are ordered by where the question first reads each, not by where
-/// the graph made them: a model that declares or imports its params in
-/// another order asks the same question.
 #[test]
 fn a_sum_of_two_params_has_one_key_whatever_their_order() {
     let key = |q_first: bool| {
@@ -93,14 +80,10 @@ fn a_sum_of_two_params_has_one_key_whatever_their_order() {
     assert_eq!(key(false), key(true));
 }
 
-/// Neither read before, two params' terms are ordered by the params'
-/// names, not by which the model declared or the graph made first: the
-/// question, its values included, has one key.
 #[test]
 fn a_sum_of_two_unread_params_has_one_key_whatever_their_order() {
     let key = |q_first: bool| {
         let mut g = Graph::new();
-        // q_first: q is param 0, declared and built first.
         let (kp, kq) = if q_first { (1, 0) } else { (0, 1) };
         g.name_param(kp, "p");
         g.name_param(kq, "q");
@@ -129,10 +112,6 @@ fn a_sum_of_two_unread_params_has_one_key_whatever_their_order() {
     assert_eq!(key(false), key(true));
 }
 
-/// Terms alike but for their params are ordered by their own terms in
-/// order, inner ties first: x - (sin (p + zz) + sin (q + r)) has one
-/// key whichever of p and zz the graph made first (an unrelated
-/// `(def unused zz)` makes zz first).
 #[test]
 fn nested_ties_are_ordered_from_the_inside_out() {
     let key = |zz_first: bool| {
@@ -165,11 +144,8 @@ fn nested_ties_are_ordered_from_the_inside_out() {
     assert_eq!(key(false), key(true));
 }
 
-/// Library functions give musl's bits, which no CPU dispatch changes.
-/// glibc's differ in the last bit at these inputs (by CPU: sin at p,
-/// where 1e16 (sin p + 0.3775604968083285) is 0 or -0.56, so a model
-/// would be proven empty on one machine and disproven on another, and
-/// the result cache would hand one's answer to the other).
+/// glibc's libm differs in the last bit here by CPU: 1e16 (sin p + 0.3775...)
+/// would be 0 or -0.56, proving a model empty on one machine only.
 #[test]
 fn library_functions_are_the_same_on_every_machine() {
     let p = -21.60398819379739;
@@ -180,8 +156,6 @@ fn library_functions_are_the_same_on_every_machine() {
     assert_eq!(bin_f64(BinOp::Atan2, -1499.548242, 1.0), -1.5701294593852633);
     assert_eq!(un_f64(UnOp::Exp, -2.142849832857143), 0.11732002370048947);
     assert_eq!(un_f64(UnOp::Ln, 1499.959064), 7.313193096051238);
-    // The derivatives' values, the constants a graph folds and the
-    // range rules' ends are the same functions.
     assert_eq!(dun(UnOp::Sin, -1499.931286).0, 0.9839855162426463);
     let mut g = Graph::default();
     let c = g.constant(-1499.931286);
@@ -193,9 +167,6 @@ fn library_functions_are_the_same_on_every_machine() {
 
 #[test]
 fn a_rewrite_keeps_a_promise_only_where_it_still_holds() {
-    // (lipschitz 1 (- x p)) holds for every p; with p warped to 1000 x
-    // it is -999 x: kept, the promise would prove a clearance of 2
-    // across a 0.9 gap.
     use crate::eval::{Ctx, eval_interval_grad};
     use crate::interval::{I, lipschitz};
     let slope = |g: &Graph, f: NodeId| {
@@ -211,8 +182,6 @@ fn a_rewrite_keeps_a_promise_only_where_it_still_holds() {
     let warped = g.subst(f, &[(Var::Param(0), kx)]);
     let replaced = g.replace(f, &[(p, kx)].into());
     assert!(slope(&g, warped) >= 999.0 && slope(&g, replaced) >= 999.0);
-    // x (cos^2 p + sin^2 p) is x; with cos^2 p replaced by 1000, a
-    // non-spatial node, it is not 1-Lipschitz.
     let (c, s) = (g.un(UnOp::Cos, p), g.un(UnOp::Sin, p));
     let (c2, s2) = (g.un(UnOp::Square, c), g.un(UnOp::Square, s));
     let sum = g.add(c2, s2);
@@ -220,8 +189,6 @@ fn a_rewrite_keeps_a_promise_only_where_it_still_holds() {
     let f2 = g.lipschitz(e, one);
     let swapped = g.replace(f2, &[(c2, k)].into());
     assert!(slope(&g, swapped) >= 1000.0);
-    // Kept: x warped (the frame stretches with it), p to an expression
-    // of t.
     let two = g.constant(2.0);
     let (x2, t2) = (g.mul(two, x), g.mul(two, t));
     for w in [g.subst(f, &[(Var::X, x2)]), g.subst(f, &[(Var::Param(0), t2)]), g.replace(f, &[(x, x2)].into())] {

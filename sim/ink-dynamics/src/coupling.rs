@@ -1,7 +1,3 @@
-//! `(couple LINES T0 [E [EB]])` in a relation: the clause this package owns
-//! there (Package::relation_clauses), kept with the relation's kind and
-//! placed with each relation under a target (`related`).
-
 use ink_core::graph::{BinOp, NodeId, Var};
 use ink_lang::sexp::Sexp;
 use ink_lang::{Doc, InkError, Kind, Quantity, Reader, Value, Xf};
@@ -17,33 +13,15 @@ const USAGE: &str = "(couple LINES T0 [E [EB]]): what A and B exert on each othe
                      them std's (tensile-stiffness EA), EA a force (16903N) the tension that would stretch a line by its length, makes each line a \
                      spring of EA / L";
 
-/// `(couple LINES T0 [E [EB]])` in a relation: what A and B exert on each
-/// other. Each line pulls B along its direction and A the other way, its
-/// tension T >= 0 (a belt's span, a gear's line of action, a screw's axis
-/// either way), with a moment of its pitch times T about it (a screw's lead
-/// / 2 pi). A tension the parts' balance leaves free (a belt's spans
-/// tightened together) is set by T0, installed and locked: the belt keeps
-/// its length, its spans' tensions less T0, weighted by their lengths,
-/// summing to 0, and a span that would push slack at 0; `(held T0)`, a
-/// constant-force tensioner, holds its least line at T0. E is the share of
-/// the power A gives that B receives, EB of what B gives that A receives
-/// (None: not given, so unknown).
 #[derive(Clone, Debug)]
 pub struct Couple {
     pub lines: Vec<CoupleLine>,
     pub pretension: NodeId,
     pub held: bool,
     pub efficiency: Option<(NodeId, NodeId)>,
-    /// Where its relation is related (file:line): what states its lines'
-    /// stiffness.
     pub site: String,
 }
 
-/// A line of a coupling: a point on it and its direction (the relating
-/// assembly's coordinates as read, the world's where placed), its pitch
-/// (mm: the moment about it per N of its tension), its length (mm: a belt
-/// span's, weighing its stretch; None: alike), and its stiffness (N per mm
-/// its ends draw apart along it: a belt span's EA / L; None: rigid).
 #[derive(Clone, Copy, Debug)]
 pub struct CoupleLine {
     pub at: [NodeId; 3],
@@ -59,14 +37,11 @@ impl Couple {
         lines.chain([self.pretension]).chain(self.efficiency.iter().flat_map(|e| [e.0, e.1])).collect()
     }
 
-    /// A kind's coupling, as read (the relating assembly's coordinates).
     pub fn of(kind: &Kind) -> Option<&Couple> {
         kind.clauses.iter().find(|c| c.package == "dynamics" && c.head == "couple").and_then(|c| c.kept.downcast_ref::<Couple>())
     }
 }
 
-/// A relation under a target (Doc::relations_under): its ends as full paths,
-/// its kind, and its coupling's lines in the world, where it has one.
 pub struct Related {
     pub a: String,
     pub b: String,
@@ -74,8 +49,6 @@ pub struct Related {
     pub couple: Option<Couple>,
 }
 
-/// The relations under `target`, each coupling's lines placed in the world:
-/// a point by the relating assembly's placement, a direction turned.
 pub fn related(doc: &mut Doc, target: &str) -> Vec<Related> {
     let mut out = Vec::new();
     for r in doc.relations_under(target) {
@@ -103,11 +76,6 @@ fn turned(doc: &mut Doc, xf: &Xf, v: [NodeId; 3]) -> [NodeId; 3] {
     })
 }
 
-/// Read `(couple LINES T0 [E [EB]])` in a relation (Package::clause): LINES
-/// a vec of lines, each (vec P U [H [L [K]]]), P a point on it and U its
-/// direction (vecs of 3, in the relating assembly's coordinates), H its
-/// pitch (mm, default 0); T0 the pretension (N); E, EB the efficiencies
-/// forward and back (EB defaulting to E). Numbers of params, t and frames.
 pub fn read(r: &mut Reader, c: &Sexp, args: &[Sexp]) -> Result<Arc<dyn Any + Send + Sync>, InkError> {
     let [lines, t0, eff @ ..] = args else { return Err(r.err_hint(c, "bad couple", Some(USAGE.into()))) };
     if eff.len() > 2 {
@@ -120,8 +88,6 @@ pub fn read(r: &mut Reader, c: &Sexp, args: &[Sexp]) -> Result<Arc<dyn Any + Sen
         }
         Ok(*f)
     };
-    // EA is a force (N), said in its unit (16903N, 10kN, 3.8lbf): a bare number
-    // is refused, as a joint's (stiffness K) refuses one (Reader::field_of).
     let force = |r: &mut Reader, v: &Value, at: &Sexp| -> Result<NodeId, InkError> {
         const WHAT: &str = "a tensile stiffness (EA)";
         let f = number(r, v, at)?;
@@ -143,8 +109,6 @@ pub fn read(r: &mut Reader, c: &Sexp, args: &[Sexp]) -> Result<Arc<dyn Any + Sen
                 ));
             }
         };
-        // Known at load, it is at least 0 and finite (a mode and a
-        // simulation check one of params where they read it).
         match r.graph().as_const(n) {
             Some(k) if !(k >= 0.0 && k.is_finite()) => Err(r.err_hint(at, format!("{WHAT} is {k} N: a stiffness is at least 0 and finite"), Some(USAGE.into()))),
             _ => Ok(n),
@@ -177,22 +141,17 @@ pub fn read(r: &mut Reader, c: &Sexp, args: &[Sexp]) -> Result<Arc<dyn Any + Sen
     if out.is_empty() {
         return Err(r.err_hint(lines, "a coupling has a line", Some(USAGE.into())));
     }
-    // (held T0) is std's (vec "held" T0).
     let (pretension, held) = match r.value_of(t0, Quantity::Force, "a coupling's pretension")? {
         Value::Vec(v) if matches!(v.as_slice(), [Value::Str(h), _] if h == "held") => (number(r, &v[1], t0)?, true),
         v => (number(r, &v, t0)?, false),
     };
-    // E and EB, or a vec of them (a kind passing on its optional
-    // arguments: none, E, or E and EB); and among them std's
-    // (tensile-stiffness EA), (vec "tensile-stiffness" EA), which no
-    // number can be read as.
     let tagged = |v: &Value| matches!(v, Value::Vec(t) if matches!(t.as_slice(), [Value::Str(h), _] if h == "tensile-stiffness"));
     let mut given = Vec::new();
     let mut ea = None;
     for x in eff {
         let vs = match r.value(x)? {
             v if tagged(&v) => vec![v],
-            Value::Vec(vs) => std::rc::Rc::unwrap_or_clone(vs),
+            Value::Vec(vs) => Rc::unwrap_or_clone(vs),
             v => vec![v],
         };
         for v in vs {

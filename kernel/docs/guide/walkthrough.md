@@ -26,10 +26,10 @@ decide it). Each answer also has an **accuracy**: a number means proven
 everywhere to within that size; `null` means an estimate, measured or
 sampled, with no guaranteed bound.
 
-Ink proves fits, clearances, edge distances, and collisions over a
-motion where its search can decide them. It measures mass, volume and
-wall thickness, checks whether a part can be made, and writes meshes and
-cutting outlines.
+Ink proves fits, clearances, edge distances, mass and volume limits, and
+collisions over a motion where its search can decide them. It measures
+wall thickness and hole sizes, checks whether a part can be made, and
+writes meshes and cutting outlines.
 
 ## 2. Set it up
 
@@ -303,11 +303,12 @@ ink require swing.ink
 
 Read `motion.how` on every claim over a motion. `t ranged` means time was
 searched like any other dimension, so the claim is proven at every moment
-of the swing. `measured` means ink checked sampled moments and proves
-nothing between them, so the accuracy is `null`; a contact between parts
-moving against each other gets this, and its `hint` says why. The limit's
-accuracy `0` means exact: a claim on an angle or a ratio is exact unless
-it asks for an accuracy in its own units.
+of the swing. `measured` means ink checked sampled moments and searched
+each step between them before answering yes (or left it not settled where
+a step wasn't shown, as for a contact between moving parts); its accuracy
+is `null` and its `hint` says why. The limit's accuracy `0` means exact:
+a claim on an angle or a ratio is exact unless it asks for an accuracy in
+its own units.
 
 The other check for an assembly is **interference**, no two parts
 overlapping anywhere:
@@ -403,7 +404,7 @@ ink require make.ink
 ```json
 {"ok": true, "all_yes": true, "all_proven": false,
  "requirements": [{"name": "setups-reach", "verdict": "yes", "accuracy": 0.05},
-             {"name": "walls", "verdict": "yes", "accuracy": null, "value": 5},
+             {"name": "walls", "verdict": "yes", "accuracy": null, "value": 5.0},
              {"name": "holes", "verdict": "yes", "accuracy": null, "value": 5.5}]}
 ```
 
@@ -486,9 +487,9 @@ Beyond [the guide's list](../GUIDE.md#what-ink-cant-do-yet):
 
 - **No faces or edges** to point at. Agents name the pieces they build
   (`tag`) and the frames parts meet at.
-- **Measured, not proven:** masses, volumes, wall thickness, hole sizes,
-  claims against an imported mesh, and claims over a motion the search
-  couldn't decide.
+- **Measured, not proven:** wall thickness, hole sizes, integrals over a
+  tolerance band, claims against an imported mesh, and claims over a
+  motion the search couldn't decide.
 - **Freeform surfaces** are limited to what formulas and the standard
   library's curves and sweeps describe.
 - **Materials** state sources and conditions in `std/materials.ink`.

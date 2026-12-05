@@ -1,13 +1,9 @@
-//! `ink effort`: the effort each actuator supplies along the written motion,
-//! at a moment or over the span.
-
 use crate::{self as dynamics, Model, Moment};
 use ink_lang::InkError;
 use ink_lang::command::{Args, Command, Opt, bounds, n, t_span};
 use ink_lang::view::ModelView;
 use serde_json::{Value as J, json};
 
-/// The package's commands.
 pub(crate) static COMMANDS: [Command; 1] = [Command {
     name: "effort",
     options: &[Opt::reads("target"), Opt::reads("t-span"), Opt::reads("least-time"), Opt::reads("modes")],
@@ -23,7 +19,6 @@ pub(crate) static COMMANDS: [Command; 1] = [Command {
 }];
 
 fn cmd_effort(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
-    // An option this release holds back, read so it is refused by name, not as one ink effort lacks.
     if a.get("least-time").is_some() {
         return Err(InkError::msg(
             "--least-time is not in this release of ink: the least time to run a path within its actuators' limits is held back until it is ready to rely on",
@@ -36,21 +31,14 @@ fn cmd_effort(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
     }
     let gravity = dynamics::gravity(&s.doc);
     let span = t_span(a)?.or(s.doc.t_span.filter(|_| a.get("t").is_none()));
-    // Each number from the least it needs, as the claims' plug gives them (ink-effort): the motion (a rate,
-    // a coordinate's value) whatever the masses and the gravity; an effort, a reaction or a tension where
-    // the moving bodies it rests on have a mass and a gravity is declared, and otherwise null, saying why.
     let Read { model, steps, at, gaps, method, weightless, .. } = read_kinematic(s, target, span)?;
     let mut out = json!({"target": target, "gravity": gravity.map(|g| g.map(n))});
     let moments = at.clone();
     let (mut actuators, mut coordinates, mut unpowered, mut reactions, mut couplings) = match (span, steps) {
         (Some(span), Some(mut steps)) => {
-            // An actuator's rating gaps are loose steps of the answer's.
             steps.loose.extend(gaps.into_iter().flatten());
             steps.loose.sort_by(|a, b| a.0.total_cmp(&b.0));
             let spans = |v: &[(f64, f64)]| J::Array(joined(v).into_iter().map(|(a, b)| bounds(a, b)).collect());
-            // Where a step is unchecked the peaks, margins and RMS below are
-            // the rest's, and where one is loose they read it coarser than
-            // the rule: either way partial.
             let middles = at.iter().filter(|(width, _)| *width > 0.0).count();
             out["motion"] = json!({"span": bounds(span.0, span.1), "steps": middles, "basis": steps.basis, "unchecked": spans(&steps.unchecked),
                 "loose": spans(&steps.loose), "partial": !(steps.unchecked.is_empty() && steps.loose.is_empty())});
@@ -80,17 +68,12 @@ fn cmd_effort(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
     out["deforming"] = J::Array(model.deforming.iter().map(|(t, m)| json!({"target": t, "mass": m.map(n)})).collect());
     out["method"] = json!(method);
     out["accuracy"] = J::Null;
-    // A motion not written but simulated says so: how far it was stepped
-    // and why it stopped short, if it did, and how each joint its springs
-    // hold followed what the written motion commands.
     let simulation = dynamics::simulation(&s.doc);
     let sprung = dynamics::with_springs(simulation.clone()).and_then(Result::ok);
     supplied(&mut out["actuators"], &model, sprung.as_deref(), span.ok_or(s.ctx.t));
     if !model.simulated.is_empty() || simulation.is_some() {
         let names: Vec<&str> = model.simulated.iter().map(|&(k, _)| model.coords[k].name.as_str()).collect();
         out["simulated"] = json!({"coordinates": names});
-        // The efforts above stand however the simulation goes: where it
-        // does not start, it says why here.
         match simulation {
             Some(Ok(sim)) => {
                 let r = sim.stepped();
@@ -114,11 +97,6 @@ fn cmd_effort(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
     Ok(out)
 }
 
-/// Takes out of `ink effort`'s rows (actuators, coordinates, unpowered, reactions, couplings, as `at_moment`
-/// or `over_span` made them) every number the model does not have: with no gravity declared every effort,
-/// reaction and tension; with moving bodies left out for having no mass (`Model::massless`), those of the
-/// actuators, coordinates, reactions and couplings one of them would change. Each row says why (`lacks`),
-/// and keeps its motion: an actuator's rate, at the moment or its fastest over the span.
 fn withhold(model: &Model, weightless: bool, at: &[(f64, std::sync::Arc<Moment>)], rows: [&mut Vec<J>; 5]) {
     let why = |without: Vec<&str>| match (weightless, without.is_empty()) {
         (true, _) => Some(dynamics::no_gravity().message),
@@ -156,44 +134,21 @@ fn withhold(model: &Model, weightless: bool, at: &[(f64, std::sync::Arc<Moment>)
     }
 }
 
-/// What `ink effort FILE --target TARGET` reads before it prints: the rigid
-/// model, and its moments, each with its step's width. Over a span (the
-/// file's, or the one asked): the span's two ends (no share of its time)
-/// and each step's middle, every step but an unchecked one (nothing is read
-/// there; a loose one is read at its middle, coarser than the rule), with
-/// the steps as chosen and each actuator's own loose steps besides (where
-/// its rating may cross its effort inside one). With no span: the one
-/// moment the view is at.
 pub struct Read {
     pub model: Model,
     pub span: Option<(f64, f64)>,
     pub steps: Option<ink_lang::Steps>,
     pub at: Vec<(f64, std::sync::Arc<Moment>)>,
     pub gaps: Vec<Vec<(f64, f64)>>,
-    /// Each actuator: whether the file's simulation releases its joint for
-    /// its springs (its effort is then its spring's, not the rigid model's:
-    /// `ink effort`'s basis `spring`), or why it is refused there.
     pub sprung: Vec<Result<bool, String>>,
-    /// Read with no gravity declared (`read_kinematic`): its motion is the motion's, and none of its
-    /// efforts or reactions is one.
     pub weightless: bool,
-    /// How the efforts are found, in words (`ink effort`'s `method`).
     pub method: &'static str,
 }
 
-/// `ink effort`'s reading of `target` (an assembly or instance path) of a
-/// loaded design, at the view's moment or over `span`: the command's own
-/// entry, for a caller that wants the moments and not its words. Err: no
-/// gravity, a model that cannot be built, or with no span a moment the
-/// solves do not solve at.
 pub fn read(s: &mut ModelView, target: &str, span: Option<(f64, f64)>) -> Result<Read, InkError> {
     read_as(s, target, span, false)
 }
 
-/// `read`, of the motion whatever the masses and the gravity (`build_kinematic`): the moments and each
-/// coordinate's value and rate at them are the motion's own; with no gravity declared none is taken (the
-/// model's is zero, and `Read::weightless` says so: no effort or reaction of it is one), and the moving bodies
-/// with no mass are left out and named (`Model::massless`: what each would change is refused).
 pub fn read_kinematic(s: &mut ModelView, target: &str, span: Option<(f64, f64)>) -> Result<Read, InkError> {
     read_as(s, target, span, true)
 }
@@ -209,9 +164,10 @@ fn read_as(s: &mut ModelView, target: &str, span: Option<(f64, f64)>, kinematic:
     let held: Vec<(String, Vec<String>)> = dynamics::divided(&s.doc).into_iter().map(|d| (d.path, d.supports)).collect();
     dynamics::supports_near(s, target, &held)?;
     let paths = dynamics::joints(&mut s.doc, target)?;
-    let model = match kinematic {
-        true => dynamics::build_kinematic(&reload, target, gravity, span.map_or(s.ctx.t, |s| s.0), &paths)?,
-        false => dynamics::build(&reload, target, gravity, span.map_or(s.ctx.t, |s| s.0), &paths, false)?,
+    let model = if kinematic {
+        dynamics::build_kinematic(&reload, target, gravity, span.map_or(s.ctx.t, |s| s.0), &paths)?
+    } else {
+        dynamics::build(&reload, target, gravity, span.map_or(s.ctx.t, |s| s.0), &paths, false)?
     };
     let (steps, at, gaps) = match span {
         None => {
@@ -223,10 +179,9 @@ fn read_as(s: &mut ModelView, target: &str, span: Option<(f64, f64)>, kinematic:
         }
         Some(span) => {
             let steps = model.steps(span);
-            let gaps: Vec<Vec<(f64, f64)>> = (0..model.actuators.len()).map(|a| model.rating_gaps(a, span, &steps)).collect();
+            let gaps: Vec<Vec<(f64, f64)>> = (0..model.actuators.len()).map(|a| model.rating_gaps(a, span, &steps, 0.0)).collect();
             let skipped = |w: &[f64]| steps.unchecked.contains(&(w[0], w[1]));
             let middles = steps.ends.windows(2).filter(|w| !skipped(w)).map(|w| (w[1] - w[0], ink_core::eval::span_mid((w[0], w[1]))));
-            // An end where the solves do not solve is unchecked, as a step.
             let ends = |t: f64| (!steps.unchecked.contains(&(t, t))).then_some((0.0, t));
             let at = ends(span.0).into_iter().chain(middles).chain(ends(span.1)).map(|(w, t)| (w, model.over(span, t))).collect();
             (Some(steps), at, gaps)
@@ -242,8 +197,6 @@ fn read_as(s: &mut ModelView, target: &str, span: Option<(f64, f64)>, kinematic:
     Ok(Read { model, span, steps, at, gaps, sprung, weightless: declared.is_none(), method: if span.is_some() { EFFORT_SPAN } else { EFFORT_MOMENT } })
 }
 
-/// How each answer is found, in its JSON (`method`): every one an estimate,
-/// `accuracy` null.
 const EFFORT_MOMENT: &str = "inverse dynamics of the rigid mechanism at moment t, from the written motion's position, speed and acceleration there \
     and the masses measured (masses): an estimate";
 const EFFORT_SPAN: &str = "inverse dynamics of the rigid mechanism at the span's ends and the middle of each step (motion.basis): each peak, margin \
@@ -256,10 +209,10 @@ const MODES: &str = "the mechanism linearised about its pose at t: its generaliz
 const SPRING: &str = "its spring's force against its following error in the file's simulation (simulated.method), as its claims read it, its \
     limits at the commanded speed; over a span at the efforts' steps and where the spring's force turns back (`loose` where a limit may jump \
     across it inside a step), the RMS by Gauss-Legendre over the simulation's steps; `band` its stiffness times the following error's band at \
-    the span's end, measured (band_kind), not a bound: an estimate";
+    the span's end and the masses' band: at a moment, the masses' there and, inside a step across a switch, that step's band too; over a span, \
+    the masses' largest and the widest switch the span meets (a pulse shorter than 1e-9 of the span can still fall between stages); measured \
+    (band_kind), not a bound: an estimate";
 
-/// The `springs` of `ink effort`'s `simulated`: each released joint's
-/// following error, the joints held, the lines' tensions.
 fn springs(r: &dynamics::simulate::Springs) -> J {
     let joints: Vec<J> = r
         .joints
@@ -277,13 +230,6 @@ fn springs(r: &dynamics::simulate::Springs) -> J {
     json!({"joints": joints, "held": r.held, "spans": spans, "still": r.still.map(n)})
 }
 
-/// Each actuator's basis: `rigid` (the rigid model's inverse dynamics),
-/// `command` (it moves simulated coordinates alone: its command), or, where
-/// the file's simulation releases its joint for its springs, `spring`: what
-/// it supplies is its spring's force against its deviation, as its claims
-/// read it (Sprung), at the moment t (Err) or over the span (Ok), its limits
-/// at the commanded speed; the rigid model's demand then under `rigid`. One
-/// whose coordinates move what the springs release is refused.
 fn supplied(actuators: &mut J, model: &Model, sim: Option<&dynamics::simulate::Simulation>, at: Result<(f64, f64), f64>) {
     let Some(list) = actuators.as_array_mut() else { return };
     for (a, entry) in list.iter_mut().enumerate() {
@@ -307,7 +253,6 @@ fn supplied(actuators: &mut J, model: &Model, sim: Option<&dynamics::simulate::S
         let mut rigid = entry.take();
         rigid.as_object_mut().map(|o| o.remove("path"));
         let mut j = json!({"path": model.actuators[a].path, "basis": "spring"});
-        // Its effort, rate, limits and margin at moment t, as the spring reads it.
         let read = |t: f64| -> Result<(f64, std::sync::Arc<Moment>), String> {
             let m = model.at(t);
             if let Some(why) = &m.unsolved {
@@ -323,11 +268,13 @@ fn supplied(actuators: &mut J, model: &Model, sim: Option<&dynamics::simulate::S
                     for (key, v) in row(e, &m).as_object().unwrap() {
                         j[key] = v.clone();
                     }
+                    j["band"] = n(k * sim.point_band(i, t));
+                    j["band_kind"] = json!("measured");
                 }
                 Err(why) => j["refused"] = json!(why),
             },
             Ok(span) => {
-                let steps = dynamics::spring_steps(model, a, sim, i, k, span);
+                let steps = dynamics::spring_steps(model, a, sim, i, k, span, 0.0);
                 let mids = steps.ends.windows(2).map(|w| ink_core::eval::span_mid((w[0], w[1])));
                 let moments: Result<Vec<(f64, std::sync::Arc<Moment>)>, (f64, String)> =
                     [span.0].into_iter().chain(mids).chain([span.1]).map(|t| read(t).map_err(|why| (t, why))).collect();
@@ -345,10 +292,7 @@ fn supplied(actuators: &mut J, model: &Model, sim: Option<&dynamics::simulate::S
                             j["margin"] = row(*e, m);
                         }
                         j["rms"] = sim.rms(i, span).map_or(J::Null, |r| n(k * r));
-                        // Known either way to within its stiffness times its
-                        // following error's band at the span's end (measured)
-                        // and the most the masses move it over the span.
-                        j["band"] = n(k * sim.widest(i, span.1));
+                        j["band"] = n(k * sim.widest(i, span));
                         j["band_kind"] = json!("measured");
                         j["loose"] = J::Array(joined(&steps.loose).into_iter().map(|(a, b)| bounds(a, b)).collect());
                         j["partial"] = json!(!steps.loose.is_empty());
@@ -362,8 +306,6 @@ fn supplied(actuators: &mut J, model: &Model, sim: Option<&dynamics::simulate::S
     }
 }
 
-/// Intervals sorted, those meeting or overlapping joined: a run of
-/// adjacent steps is one interval.
 fn joined(v: &[(f64, f64)]) -> Vec<(f64, f64)> {
     let mut v = v.to_vec();
     v.sort_by(|x, y| x.0.total_cmp(&y.0));
@@ -377,12 +319,8 @@ fn joined(v: &[(f64, f64)]) -> Vec<(f64, f64)> {
     out
 }
 
-/// `ink effort --modes [--t T]`: the mechanism's natural frequencies at the
-/// pose at moment t (dynamics::modes), lowest first, each with what moves.
-fn modes(s: &mut ModelView, reload: &ink_lang::Reload, target: &str) -> Result<J, InkError> {
+fn modes(s: &ModelView, reload: &ink_lang::Reload, target: &str) -> Result<J, InkError> {
     let m = dynamics::modes::modes(reload, target, s.ctx.t)?;
-    // Each entry's own unit: a turn's motion in degrees, a slide's in mm; a
-    // turn's stiffness a torque per radian, a slide's N/mm.
     let modes: Vec<J> = m
         .modes
         .iter()
@@ -424,9 +362,6 @@ fn modes(s: &mut ModelView, reload: &ink_lang::Reload, target: &str) -> Result<J
     }))
 }
 
-/// Over a span where groups are read with their spin at rest, round
-/// (motion.basis): the most their departure from round moves this effort,
-/// at any angle of their spins.
 fn bound(j: &mut J, over: impl Iterator<Item = f64>) {
     let b = over.fold(0.0, f64::max);
     if b > 0.0 {
@@ -434,24 +369,18 @@ fn bound(j: &mut J, over: impl Iterator<Item = f64>) {
     }
 }
 
-/// What an actuator's effort leaves out (deforming bodies moving with its
-/// coordinates, whose inertia is not counted): its claim is refused.
 fn leaves_out(j: &mut J, a: &dynamics::Actuator) {
     if !a.leaves_out.is_empty() {
         j["leaves_out"] = json!(a.leaves_out);
     }
 }
 
-/// The couplings passing power for an actuator that give no efficiency:
-/// its effort leaves their loss out, and its claim is refused.
 fn loss_unknown(j: &mut J, couplings: Vec<&str>) {
     if !couplings.is_empty() {
         j["loss_unknown"] = json!(couplings);
     }
 }
 
-/// A reaction's path, what it is not found for or leaves out, what moves
-/// with it unseparated.
 fn reaction(model: &Model, r: usize) -> J {
     let re = &model.reactions[r];
     let mut j = json!({"path": re.path});
@@ -463,33 +392,27 @@ fn reaction(model: &Model, r: usize) -> J {
     j
 }
 
-/// A coupling's lines' tensions at moment m, or why they are not found;
-/// whether its loss is unknown there.
-fn coupling(model: &Model, m: &Moment, k: usize, lines: &std::ops::Range<usize>) -> J {
+fn coupling(model: &Model, m: &Moment, k: usize, name: &str, lines: &std::ops::Range<usize>) -> J {
     let mut j = match model.tension_refusal(m, k) {
         Some(why) => json!({"refused": why}),
         None => json!({"tensions": m.tensions[lines.clone()].iter().copied().map(n).collect::<Vec<_>>()}),
     };
     if m.lossless.contains(&k) {
-        j["loss"] = json!(if model.gives_efficiency(model.couplings()[k].0) {
-            "unknown: its parts ride a carrier that moves, and its loss in that frame is not found"
-        } else {
-            "unknown: no efficiency given"
-        });
+        j["loss"] = json!(coupling_loss(model, name));
     }
     j
 }
 
-/// What the couplings' tensions leave out: bodies moving with the joints
-/// whose balances give them that no actuated or balancing joint carries.
+fn coupling_loss(model: &Model, name: &str) -> &'static str {
+    if model.gives_efficiency(name) { "unknown: its parts move apart in no one carrier's frame, where its loss would be found" } else { "unknown: no efficiency given" }
+}
+
 fn unseparated(j: &mut J, model: &Model) {
     if !model.unseparated.is_empty() {
         j["unseparated"] = json!(model.unseparated);
     }
 }
 
-/// Per actuator, per coordinate, the coordinates with unpowered effort,
-/// each reaction and each coupling, at one moment.
 fn at_moment(model: &Model, m: &Moment) -> (Vec<J>, Vec<J>, Vec<J>, Vec<J>, Vec<J>) {
     let acts = model
         .actuators
@@ -535,7 +458,7 @@ fn at_moment(model: &Model, m: &Moment) -> (Vec<J>, Vec<J>, Vec<J>, Vec<J>, Vec<
         .into_iter()
         .enumerate()
         .map(|(k, (name, lines))| {
-            let mut j = coupling(model, m, k, &lines);
+            let mut j = coupling(model, m, k, name, &lines);
             j["relation"] = json!(name);
             unseparated(&mut j, model);
             j
@@ -544,9 +467,6 @@ fn at_moment(model: &Model, m: &Moment) -> (Vec<J>, Vec<J>, Vec<J>, Vec<J>, Vec<
     (acts, coords, unpowered, reactions, couplings)
 }
 
-/// The moment of moments in time order where `size` is largest: the
-/// earliest of those equal within their rounding, so which of two equal
-/// peaks (a swing's, mirrored) is shown does not turn on their last bits.
 fn peak<T>(moments: impl Iterator<Item = T>, size: impl Fn(&T) -> f64) -> Option<T> {
     moments
         .fold(None, |best: Option<(f64, T)>, x| {
@@ -559,13 +479,6 @@ fn peak<T>(moments: impl Iterator<Item = T>, size: impl Fn(&T) -> f64) -> Option
         .map(|(_, x)| x)
 }
 
-/// The same over a span's steps (each its width and the moment at its
-/// middle): each actuator's peak effort (with its moment and rate), its
-/// RMS, its least margin; each coordinate's peak effort; the peak of
-/// each unpowered effort; each reaction where its force, and where its
-/// moment, is largest, as the steps read it (Model::shaken), with the most
-/// the groups read at rest there can move it, or the first moment it is
-/// refused at.
 fn over_span(model: &Model, span: (f64, f64), at: &[(f64, std::sync::Arc<Moment>)]) -> (Vec<J>, Vec<J>, Vec<J>, Vec<J>, Vec<J>) {
     let peak_of = |v: &dyn Fn(&Moment) -> Option<f64>| peak(at.iter().filter_map(|(_, m)| Some((v(m)?, m.clone()))), |x| x.0.abs());
     let acts = model
@@ -592,13 +505,9 @@ fn over_span(model: &Model, span: (f64, f64), at: &[(f64, std::sync::Arc<Moment>
             if let Some((e, m)) = peak_of(&|m: &Moment| Some(m.effort[k])) {
                 j["peak"] = json!({"effort": n(e), "t": n(m.t), "rate": n(m.rate[k]), "reflected_inertia": n(m.reflected[k])});
             }
-            // The RMS of the same moments, each weighing its step's width: a
-            // mean needs the whole span, so none where a step is unchecked (a
-            // peak over the rest is still at least that much).
             let (sum, time) = at.iter().fold((0.0, 0.0), |(s, w), (dt, m)| (s + dt * m.effort[k] * m.effort[k], w + dt));
             let whole = time >= (span.1 - span.0) * (1.0 - 1e-12);
             j["rms"] = if refused || !whole { J::Null } else { n((sum / time).sqrt()) };
-            // Where its limits cross it has no margin (refused, saying so), nor where it states none (`(actuator)`).
             if !refused
                 && let Some((_, m)) =
                     at.iter().filter(|(_, m)| m.lo[k] <= m.hi[k] && (m.lo[k].is_finite() || m.hi[k].is_finite())).map(|(_, m)| (m.margin(k), m)).min_by(|x, y| x.0.total_cmp(&y.0))
@@ -636,11 +545,11 @@ fn over_span(model: &Model, span: (f64, f64), at: &[(f64, std::sync::Arc<Moment>
     let reactions = (0..model.reactions.len())
         .map(|r| {
             let mut j = reaction(model, r);
-            if let Some((t, why)) = at.iter().find_map(|(_, m)| Some((m.t, model.reaction_refusal(r, &model.at(m.t))?))) {
+            let refused = |t: f64| model.reaction_refusal(r, &model.at(t)).or_else(|| model.reaction_loss_unknown(r, &model.shaken(span, None, r, t).0));
+            if let Some((t, why)) = at.iter().find_map(|(_, m)| Some((m.t, refused(m.t)?))) {
                 j["refused"] = json!({"t": n(t), "why": why});
                 return j;
             }
-            // Each moment's wrench in its path's frame, and its bound there.
             let read: Vec<(f64, [f64; 3], [f64; 3], f64, f64)> = at
                 .iter()
                 .map(|(_, m)| {
@@ -648,8 +557,7 @@ fn over_span(model: &Model, span: (f64, f64), at: &[(f64, std::sync::Arc<Moment>
                     let w = &w.reactions[r];
                     let (f, mo) = w.local();
                     let o = [w.frame[9], w.frame[10], w.frame[11]];
-                    let bf: f64 = shakes.iter().map(|s| s.0).sum();
-                    let bm: f64 = shakes.iter().map(|&(f, mo, p)| mo + f * ink_core::v3::norm([p[0] - o[0], p[1] - o[1], p[2] - o[2]])).sum();
+                    let (bf, bm) = crate::reactions::shaken_band(&shakes, o);
                     (m.t, f, mo, bf, bm)
                 })
                 .collect();
@@ -666,8 +574,6 @@ fn over_span(model: &Model, span: (f64, f64), at: &[(f64, std::sync::Arc<Moment>
             j
         })
         .collect();
-    // Each coupling where its tightest line is tightest, or where it is
-    // first refused.
     let couplings = model
         .couplings()
         .into_iter()
@@ -682,12 +588,9 @@ fn over_span(model: &Model, span: (f64, f64), at: &[(f64, std::sync::Arc<Moment>
             if let Some((_, m)) = peak(at.iter(), |x| tightest(&x.1)) {
                 j["peak"] = json!({"t": n(m.t), "tensions": m.tensions[lines.clone()].iter().copied().map(n).collect::<Vec<_>>()});
             }
+            bound(&mut j, at.iter().flat_map(|(_, m)| model.tension_band(k, m.t, Some(span)).map_or(Vec::new(), |b| b.0)));
             if at.iter().any(|(_, m)| m.lossless.contains(&k)) {
-                j["loss"] = json!(if model.gives_efficiency(model.couplings()[k].0) {
-                    "unknown: its parts ride a carrier that moves, and its loss in that frame is not found"
-                } else {
-                    "unknown: no efficiency given"
-                });
+                j["loss"] = json!(coupling_loss(model, name));
             }
             unseparated(&mut j, model);
             j

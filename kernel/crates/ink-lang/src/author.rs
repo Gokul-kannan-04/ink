@@ -1,13 +1,7 @@
-//! Load-time programming: functions, lists, `for`, conditionals, JSON,
-//! derivatives.
-
 use super::*;
 
 use sexp::LoopBinding;
 
-/// Read the original text once: a value containing a dollar sign is data.
-/// Match the longest complete variable in scope (`$i2`), allowing suffixes
-/// such as `bolt-$i-head`. The innermost binding wins ties.
 fn interpolate(s: &str, bindings: &[LoopBinding]) -> String {
     let mut out = String::new();
     let mut rest = s;
@@ -36,9 +30,6 @@ fn substitute(e: &Sexp, bindings: &[LoopBinding]) -> Sexp {
         },
         SK::Str(s) if s.contains('$') => SK::Str(interpolate(s, bindings)),
         SK::List(items) if for_parts(e).is_some() => {
-            // Its list is in the outer scope. Its binder and body are left
-            // intact until the inner value is known, even inside a body or
-            // assembly whose clauses will be expanded later.
             let mut items = items.to_vec();
             items[0].k = SK::For(bindings.into());
             items[2] = substitute(&items[2], bindings);
@@ -50,7 +41,6 @@ fn substitute(e: &Sexp, bindings: &[LoopBinding]) -> Sexp {
     Sexp { k, line: e.line, col: e.col }
 }
 
-/// The parts of `(for var list form ...)` and any enclosing loop bindings.
 pub(super) fn for_parts(it: &Sexp) -> Option<(&[LoopBinding], &Sexp, &Sexp, &[Sexp])> {
     match it.list()? {
         [head, var, list, body @ ..] if head.sym() == Some("for") => {
@@ -71,19 +61,10 @@ pub(super) fn for_made(body: &[Sexp], outer: &[LoopBinding], var: &str, value: S
 }
 
 impl Doc {
-    /// Expand `(for var list form ...)` in a sequence of clauses: the list
-    /// is evaluated at load time, and for each element the forms are
-    /// repeated with `var` replaced by the element and `$var` inside
-    /// symbols replaced by its text (for names: `bolt-$i`). Works inside
-    /// study, assembly, body, relation and optimize clauses (any package form's);
-    /// nests (a file's
-    /// top-level forms are expanded as they are reached: Doc::run_forms).
     pub(super) fn expand_for(&mut self, items: &[Sexp]) -> R<Vec<Sexp>> {
         self.expand_for_in(items, &mut self.arg_env())
     }
 
-    /// `expand_for` with the lists read in `env`: inside an expression (an
-    /// `except`'s paths), where a function's arguments and `let` names are.
     pub(super) fn expand_for_in(&mut self, items: &[Sexp], env: &mut Env) -> R<Vec<Sexp>> {
         let mut out = Vec::with_capacity(items.len());
         for it in items {
@@ -100,13 +81,7 @@ impl Doc {
         Ok(out)
     }
 
-    /// A `for`'s variable, and its list's elements as source text and
-    /// display.
-    pub(super) fn for_values(&mut self, var: &Sexp, list: &Sexp) -> R<(String, Vec<(Sexp, String)>)> {
-        self.for_values_in(var, list, &mut self.arg_env())
-    }
-
-    fn for_values_in(&mut self, var: &Sexp, list: &Sexp, env: &mut Env) -> R<(String, Vec<(Sexp, String)>)> {
+    pub(super) fn for_values_in(&mut self, var: &Sexp, list: &Sexp, env: &mut Env) -> R<(String, Vec<(Sexp, String)>)> {
         let usage = "usage: (for var list form ...): repeats the forms for each element, with var and $var in names replaced";
         let var = var.sym().ok_or_else(|| self.err_hint(var, "for needs a variable name", Some(usage.into())))?.to_string();
         let values = match self.eval(list, env)? {
@@ -117,7 +92,6 @@ impl Doc {
         Ok((var, literals))
     }
 
-    /// A load-time value as source text (for `for`), and its display.
     fn literal(&self, v: &Value, at: &Sexp) -> R<(Sexp, String)> {
         let mk = |k: SK| Sexp { k, line: at.line, col: at.col };
         Ok(match v {
@@ -127,7 +101,6 @@ impl Doc {
                     None => self.load_number(at, *f)?.ok_or_else(|| self.err(at, "for values must be known at load time"))?,
                 };
                 let text = if x.fract() == 0.0 && x.abs() < 1e15 { format!("{}", x as i64) } else { format!("{x}") };
-                // The number keeps the unit its value was said in.
                 (mk(SK::Num(x, said.as_ref().map(|s| crate::sexp::Written::From(Box::new((**s).clone()))), None)), text)
             }
             Value::Str(t) => (mk(SK::Str(t.clone())), t.clone()),
@@ -145,17 +118,14 @@ impl Doc {
         })
     }
 
-    /// Balanced-tree reduction (shallow graphs; interval pruning works per branch).
     fn reduce_values(&mut self, f: &Callable, items: &[Value], at: &Sexp) -> R<Value> {
         if items.len() == 1 {
             return Ok(items[0].clone());
         }
-        // Fast path: an associative kernel op over plain fields.
         if let Callable::Builtin(name) = f
             && let Some(Builtin::Variadic(_)) = builtin(name)
         {
             let ids: Option<Vec<NodeId>> = items.iter().map(|v| if let Value::Field(n, _) = v { Some(*n) } else { None }).collect();
-            // The builtin itself, over all of them: one arithmetic, units and all (apply_builtin).
             if ids.is_some() {
                 return self.apply_builtin(name, items.to_vec(), at);
             }
@@ -166,7 +136,6 @@ impl Doc {
         self.call(f, vec![a, b], at)
     }
 
-    /// Load-time programming forms of `eval`.
     pub(super) fn eval_author(&mut self, name: &str, e: &Sexp, args: &[Sexp], env: &mut Env) -> R<Value> {
         match name {
             "lambda" => {
@@ -239,8 +208,6 @@ impl Doc {
                     return Err(self.err(e, format!("{name} needs finite arguments")));
                 }
                 let usage = "usage: (range n) (range a b) (range a b step), constant arguments";
-                // Counts are whole numbers (none is rounded), and are
-                // checked against the limit before anything is allocated.
                 if let Some(&v) = match (name, nums.as_slice()) {
                     ("range", [_] | [_, _]) => nums.iter().find(|v| v.fract() != 0.0),
                     _ => None,
@@ -268,7 +235,6 @@ impl Doc {
                 return Ok(Value::Field(self.g.constant(n as f64), None));
             }
             "concat" => {
-                // Lists end to end, or strings (names for (tag ...)).
                 let vals = args.iter().map(|a| self.eval(a, env)).collect::<R<Vec<_>>>()?;
                 if !vals.is_empty() && vals.iter().all(|v| matches!(v, Value::Str(_))) {
                     return Ok(Value::Str(vals.iter().map(|v| if let Value::Str(s) = v { s.as_str() } else { "" }).collect()));
@@ -283,8 +249,6 @@ impl Doc {
                 return Ok(Value::list(out));
             }
             "char-codes" => {
-                // A string's characters as numbers (Unicode code points), so
-                // load-time code can read text: index tables, decode data.
                 let [a] = args else { return Err(self.err(e, "usage: (char-codes \"text\")")) };
                 let Value::Str(s) = self.eval(a, env)? else { return Err(self.err(a, "char-codes takes a string")) };
                 return Ok(Value::list(s.chars().map(|c| Value::Field(self.g.constant(c as u32 as f64), None)).collect()));
@@ -331,7 +295,6 @@ impl Doc {
                         self.read_again(&path);
                         d
                     }
-                    // A member's record (family::member_of): a file of its name too is an error.
                     None if let Some(record) = self.member_record(&path).map_err(|m| self.err(p, m))? => {
                         let d = crate::Data::new(record);
                         self.json.insert(key, d.clone());
@@ -348,6 +311,12 @@ impl Doc {
                         d
                     }
                 };
+                if let Some(loc) = path.file_name().map(|n| {
+                    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+                    dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()).join(n)
+                }) {
+                    self.json_by_loc.entry(loc).or_insert_with(|| data.clone());
+                }
                 return self.json_value(&data).map_err(|m| self.err(p, m));
             }
             "get" => {
@@ -386,9 +355,6 @@ impl Doc {
             "diff" => {
                 let usage = "usage: (diff f var): the derivative of a field with respect to x, y, z, t or a param";
                 let [f, v] = args else { return Err(self.err_hint(e, "bad diff", Some(usage.into()))) };
-                // A rate over t is the quantity over a time (an angle's a turning rate, a length's a speed), as a
-                // quotient makes it; a bare number's stays bare (a pose's in degrees a second, a length's in mm/s).
-                // Over anything else it is a quantity ink does not follow: marked none, not a pure number.
                 let of = self.eval(f, env)?;
                 let lost = match &of {
                     Value::Field(g, Some(_)) if v.sym() == Some("t") => {
@@ -407,7 +373,6 @@ impl Doc {
                     "y" => Var::Y,
                     "z" => Var::Z,
                     "t" => Var::T,
-                    // A param by name, or a value that is a param itself (a (ranged lo hi)).
                     p => match self.param_index(p).map(|k| k as u32).or_else(|| match self.eval(v, env) {
                         Ok(Value::Field(g, _)) => match self.g.nodes[g as usize] {
                             crate::graph::Node::Var(Var::Param(k)) => Some(k),
@@ -433,8 +398,6 @@ impl Doc {
 }
 
 impl Doc {
-    /// A whole number known at load time (`what` it is, for the error):
-    /// an index or a count is never rounded.
     pub(super) fn whole(&mut self, e: &Sexp, env: &mut Env, what: &str) -> R<f64> {
         let v = self.const_num(e, env)?;
         if v.fract() != 0.0 {

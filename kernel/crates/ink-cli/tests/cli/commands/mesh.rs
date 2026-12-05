@@ -1,6 +1,3 @@
-//! `ink mesh`: STL, 3MF and GLB files, read here from their formats, and
-//! what the answer says of each mesh (its res, deviation).
-
 use super::*;
 use serde_json::json;
 use std::collections::HashMap;
@@ -8,7 +5,6 @@ use std::f64::consts::PI;
 
 const BALL: f64 = 4.0 / 3.0 * PI * 8000.0;
 
-/// A float field of a JSON object, by key.
 fn f(v: &Value, k: &str) -> f64 {
     num(&v[k])
 }
@@ -25,8 +21,6 @@ fn an_stl_is_closed_says_how_it_was_made_and_matches_the_answer() {
     assert!((vol - BALL).abs() / BALL < 5e-3, "STL volume {vol} vs {BALL}: its coordinates are the model's");
     let head = String::from_utf8_lossy(&std::fs::read(&stl).unwrap()[..80]).into_owned();
     assert!(head.starts_with("ink ball: res 1 dev ") && head.contains("(sampled)"), "header: {head}");
-    // Simplified within res / 30 by default: fewer triangles than at res,
-    // its deviation sampled and stated, and what simplification moved.
     let dev = &o["deviation"];
     assert!((f(dev, "simplified_within") - 1.0 / 30.0).abs() < 1e-9 && f(o, "triangles") * 2.0 < f(o, "uniform_triangles"), "{}", pretty(o));
     assert!(f(dev, "simplification") <= f(dev, "simplified_within") && 0.0 < f(dev, "max") && f(dev, "max") < 0.1 && dev["beyond"] == 0, "{}", pretty(dev));
@@ -35,7 +29,6 @@ fn an_stl_is_closed_says_how_it_was_made_and_matches_the_answer() {
 
 #[test]
 fn accuracy_0_meshes_uniformly() {
-    // (Its deviation's bound is kernel.rs mesh_deviation_bounds_its_samples'.)
     let s = Scratch::new("stl-uniform");
     let stl = s.path("sphere.stl");
     let d = ink(["mesh", &sphere(), "--res", "1", "--accuracy", "0", "--out", &stl]);
@@ -45,10 +38,6 @@ fn accuracy_0_meshes_uniformly() {
 
 #[test]
 fn a_deviation_past_the_accuracy_asked_is_warned_of_and_the_answer_claims_no_accuracy() {
-    // A phone's camera plateau ends 0.44 mm short of its rounded side, under
-    // a cell at res 0.6: the mesh at res cuts that step's edge, 0.12 mm off
-    // the surface. --accuracy bounds only simplifying, so the answer states
-    // no accuracy of its own, and warns that the one asked for is missed.
     let s = Scratch::new("phone");
     let phone = s.model(
         "phone.ink",
@@ -67,8 +56,6 @@ fn a_deviation_past_the_accuracy_asked_is_warned_of_and_the_answer_claims_no_acc
 
 #[test]
 fn a_smooth_union_is_meshed_whole() {
-    // Its blend meets min(a, b) continuously where a and b are k apart:
-    // no cell there is left undecided.
     let s = Scratch::new("smooth-union");
     let coin = s.model("coin.ink", "(import \"std\")\n(body coin (shape (extrude-z (smooth-union (circle-2d 20) (move (circle-2d 6) 0 22 0) 3) 0 3)))\n");
     let d = ink(["mesh", &coin, "--out", &s.path("coin.stl")]);
@@ -78,9 +65,6 @@ fn a_smooth_union_is_meshed_whole() {
 
 #[test]
 fn a_smooth_union_is_its_polynomial_with_its_slopes() {
-    // As written with a switch at |a - b| = k (h clamped, mixed): its
-    // value, gradient and rates over t and a param, where the blend meets
-    // min(a, b), where a = b, and at points about.
     let s = Scratch::new("smooth-union-slopes");
     let m = s.model(
         "both.ink",
@@ -104,8 +88,6 @@ fn a_smooth_union_is_its_polynomial_with_its_slopes() {
     for (i, (a, b)) in new.as_array().unwrap().iter().zip(old.as_array().unwrap()).enumerate() {
         let (a, b) = (leaves(a), leaves(b));
         assert!(a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-12), "point {i}: {a:?} vs {b:?}");
-        // No steeper than its steepest input (b's 1.05 at t = 0.5): its
-        // gradient is a mix of a's and b's.
         let g = (a[1] * a[1] + a[2] * a[2] + a[3] * a[3]).sqrt();
         assert!(g <= 1.05 + 1e-12, "point {i}: |grad| {g}");
     }
@@ -121,7 +103,6 @@ fn mesh_warns_of_an_empty_target_it_leaves_out() {
     assert!(d["objects"].as_array().unwrap().len() == 1 && warned, "{}", pretty(&d));
 }
 
-/// Each `<NAME ...>` start tag in `xml`: its attributes.
 fn tags<'a>(xml: &'a str, name: &str) -> Vec<HashMap<&'a str, &'a str>> {
     let open = format!("<{name}");
     let mut out = vec![];
@@ -146,7 +127,6 @@ fn tags<'a>(xml: &'a str, name: &str) -> Vec<HashMap<&'a str, &'a str>> {
     out
 }
 
-/// The text between `<NAME ...>` and `</NAME>` for each such element.
 fn bodies<'a>(xml: &'a str, name: &str) -> Vec<(&'a str, &'a str)> {
     let (open, close) = (format!("<{name} "), format!("</{name}>"));
     let mut out = vec![];
@@ -162,7 +142,6 @@ fn bodies<'a>(xml: &'a str, name: &str) -> Vec<(&'a str, &'a str)> {
 
 #[test]
 fn a_3mf_has_a_mesh_per_distinct_body_and_an_item_per_instance() {
-    // The shelf has four distinct meshes and eleven instances.
     let s = Scratch::new("3mf");
     let tmf = s.path("shelf.3mf");
     let d = ink(["mesh", &shelf(), "--res", "1", "--accuracy", "0", "--out", &tmf]);
@@ -180,7 +159,6 @@ fn a_3mf_has_a_mesh_per_distinct_body_and_an_item_per_instance() {
         items.len(),
         pretty(&d)
     );
-    // Each object's indices are in range and it has a colour per vertex.
     let groups: HashMap<&str, usize> = bodies(model, "m:colorgroup").iter().map(|(tag, body)| (tags(tag, "m:colorgroup")[0]["id"], tags(body, "m:color").len())).collect();
     for (tag, body) in &objects {
         let pid = tags(tag, "object")[0]["pid"];
@@ -200,7 +178,6 @@ fn a_3mf_has_a_mesh_per_distinct_body_and_an_item_per_instance() {
     assert!(d["objects"].as_array().unwrap().iter().all(|o| o["watertight"] == true), "{}", pretty(&d["objects"]));
 }
 
-/// A GLB's animation channels: (node, path) -> sampler.
 fn tracks(g: &Glb) -> HashMap<(u64, String), Value> {
     let a = &g.json["animations"][0];
     a["channels"]
@@ -239,8 +216,6 @@ fn a_glb_moves_each_instance_over_the_span_and_is_made_again_from_the_cache() {
             assert!(ix.len().is_multiple_of(3) && ix.iter().all(|&i| i < nv), "{}: indices in range", m["name"]);
         }
     }
-    // The file's reference values: the slider pin at x = 90 (t = 0) and 50
-    // (t = 0.5); the crank turned a quarter at t = 0.25.
     let track = tracks(&g);
     let slider = &track[&(parts["root/slider"], "translation".to_string())];
     let times: Vec<f32> = g.floats(acc(&slider["input"])).iter().map(|t| t[0]).collect();
@@ -284,10 +259,8 @@ fn a_clear_body_is_a_transmission_material_and_an_opaque_one_has_no_extension() 
     };
     let opaque = glb("opaque", "");
     assert!(opaque.get("extensionsUsed").is_none() && tr(&opaque) == [0.0], "opaque: no extension: {}", opaque["materials"]);
-    // 0.8 to the nearest 1/16.
     let clear = glb("clear", "(attr transmission 0.8)");
     assert!(clear["extensionsUsed"] == serde_json::json!(["KHR_materials_transmission"]) && tr(&clear) == [0.8125], "clear: {} {}", clear["extensionsUsed"], clear["materials"]);
-    // Clear where x > 0, opaque elsewhere: two primitives, one clear.
     let half = glb("half", "(attr transmission (select x 0 0.8))");
     let mut t = tr(&half);
     t.sort_by(f64::total_cmp);
@@ -296,9 +269,6 @@ fn a_clear_body_is_a_transmission_material_and_an_opaque_one_has_no_extension() 
 
 #[test]
 fn max_res_meshes_each_part_no_coarser_and_a_small_one_at_its_own_finer_res() {
-    // The big plate is at --max-res (not halved for its thin fin, as with
-    // --res), the small ball at its own finer res. (--max-res 1, not 0.5:
-    // the plate's own res is 1.19, and at 0.5 it cost 14 CPU s.)
     let s = Scratch::new("glb-max-res");
     let sizes = s.model("sizes.ink", "(import \"std\")\n(body big (shape (min (box 200 200 20) (move (box 0.3 50 10) 0 0 15))))\n(body small (shape (move (sphere 2) 0 0 30)))\n(assembly root (instance a big) (instance b small))\n");
     let d = ink(["mesh", &sizes, "--out", &s.path("sizes.glb"), "--max-res", "1"]);
@@ -306,21 +276,13 @@ fn max_res_meshes_each_part_no_coarser_and_a_small_one_at_its_own_finer_res() {
     assert!(r["root/a"] == 1.0 && r["root/b"] < 0.1, "{r:?}");
 }
 
-/// The res ladder: powers of 2^(1/4).
 fn on_ladder(r: f64) -> bool {
     let l = 4.0 * r.log2();
     (l - l.round()).abs() < 1e-6
 }
 
-/// `ink ARGS` with XDG_CACHE_HOME at `cache`: its answer, which must be ok.
-fn ink_in<S: AsRef<std::ffi::OsStr>>(s: &Scratch, args: impl IntoIterator<Item = S>, cache: &str) -> Value {
-    s.ink(args).env("XDG_CACHE_HOME", cache).ok()
-}
-
 #[test]
 fn a_thin_sheet_far_from_a_speck_is_drawn_at_a_res_on_the_ladder() {
-    // A 40 x 30 x 0.5 mm sheet with a speck 500 mm off: its own res, by its
-    // box, is 2.83, where at 9 of 12 offsets it had no triangles.
     let s = Scratch::new("glb-sheet");
     for dz in ["0.3", "0.6", "1.1"] {
         let sheet = s.model(&format!("sheet{dz}.ink"), &format!("(import \"std\")\n(body s (shape (min (move (box 40 30 0.5) 0 0 {dz}) (move (sphere 1) 300 300 300))))\n"));
@@ -332,14 +294,10 @@ fn a_thin_sheet_far_from_a_speck_is_drawn_at_a_res_on_the_ladder() {
 
 #[test]
 fn a_face_of_no_thickness_or_a_gap_that_thins_to_nothing_is_not_drawn_finer() {
-    // Beside a cube, the shell of another (a subtract of it from itself: a
-    // face of no thickness, which no res draws): not made again for it.
     let s = Scratch::new("glb-shell");
     let shell = s.model("shell.ink", "(import \"std\")\n(def ghost (move (box 10 10 10) 30 0 0))\n(body b (shape (min (box 20 20 20) (subtract ghost ghost))))\n");
-    let d = ink_in(&s, ["mesh", &shell, "--out", &s.path("shell.glb")], &s.path("cache"));
+    let d = s.ink(["mesh", &shell, "--out", &s.path("shell.glb")]).env("XDG_CACHE_HOME", s.path("cache")).ok();
     assert!(d["meshes_made"] == 1 && on_ladder(f(&d["objects"][0], "res")), "{}", pretty(&d));
-    // A ball resting in a pocket 0.1 mm larger: the gap thins to nothing
-    // where they touch (a bearing's), and no res resolves it.
     let cup = s.model("cup.ink", "(import \"std\")\n(body cup (shape (min (subtract (box 10 10 6) (move (sphere 2.1) 0 0 0.1)) (sphere 2))))\n");
     let d = ink(["mesh", &cup, "--out", &s.path("cup.glb")]);
     let o = &d["objects"][0];
@@ -349,9 +307,6 @@ fn a_face_of_no_thickness_or_a_gap_that_thins_to_nothing_is_not_drawn_finer() {
 #[test]
 #[ignore = "slow: owed for a change to the mesher's bricks or budget"]
 fn a_toothed_belt_looped_round_a_large_box_is_drawn_whole() {
-    // A 0.63 mm back with 0.75 mm teeth, looped 300 mm across: by its box
-    // its res is 1.41, where its back falls between samples (it was drawn
-    // in 21 pieces, none reported). By its surface's area it is one piece.
     let s = Scratch::new("glb-belt");
     let belt = s.model(
         "belt.ink",
@@ -366,10 +321,6 @@ fn a_toothed_belt_looped_round_a_large_box_is_drawn_whole() {
 
 #[test]
 fn a_film_thinner_than_the_budget_affords_is_reported_and_its_glb_stays_within_the_budget() {
-    // A 0.02 mm film over a block, one body: drawing it takes res 0.02,
-    // which the budget cannot afford (making it finer and finer reached 8
-    // GB in 6 s). The GLB samples within the budget and says where the film
-    // may be.
     let s = Scratch::new("glb-film");
     let film = s.model("film.ink", "(import \"std\")\n(body b (shape (min (box 30 30 30) (move (box 40 40 0.02) 0 0 40))))\n");
     let d = ink(["mesh", &film, "--out", &s.path("film.glb")]);
@@ -382,10 +333,6 @@ fn a_film_thinner_than_the_budget_affords_is_reported_and_its_glb_stays_within_t
 #[test]
 #[ignore = "slow: owed for a change to how ink mesh sizes its grid and search to the budget"]
 fn a_res_finer_than_the_budget_pays_for_is_refused_and_reported() {
-    // A ball 0.2 across beside a field whose bounds cannot prove it
-    // positive, at --res 0.0001: every brick of its box would be sampled,
-    // its search sized for that res (it reached 5.4 GB). Made where its
-    // grid fits the budget, its search a quarter as large each time.
     let s = Scratch::new("glb-refused");
     let m = s.model("loose.ink", "(import \"std\")\n(body b (shape (min (sphere 0.1) (max (box 1 1 1) (+ 0.000001 (- (* 2 x) (+ x x)))))))\n");
     let d = ink(["mesh", &m, "--res", "0.0001", "--out", &s.path("loose.glb")]);
@@ -398,13 +345,10 @@ fn a_parts_mesh_made_in_one_model_is_found_in_another_and_progress_says_so() {
     let s = Scratch::new("glb-progress");
     s.model("ring.ink", "(import \"std\")\n(def band (subtract (cylinder-z 8 4) (cylinder-z 6 5)))\n(body ring (shape (min band (tag spoke (box 14 1 2)))))\n");
     let one = s.model("one.ink", "(import \"ring.ink\" as r)\n(assembly root (instance a r.ring))\n");
-    // Its own body and tag before the import: the ring's names are numbered after them.
     let two = s.model(
         "two.ink",
         "(import \"std\")\n(body own (shape (tag lump (sphere 3))))\n(import \"ring.ink\" as r)\n(assembly root (instance o own (at (move 20 0 0))) (instance a r.ring))\n",
     );
-    // A cache of its own: in the shared one, a mesh a failing run stored
-    // would be found by every run after it.
     let cache = s.path("cache");
     let mut lines = vec![];
     for m in [&one, &two] {
@@ -437,11 +381,6 @@ fn a_body_built_with_arguments_says_which_it_is_an_instance_of() {
 
 #[test]
 fn a_chain_on_a_path_is_a_node_per_link_moving_smoothly_round_its_sprockets() {
-    // Thirty-two simple links at path-link-at on a chordal pitch path,
-    // running 20 mm/s. Each link a node moving smoothly (no jump where it
-    // changes piece or crosses the loop's start); link 0 starts at A's top
-    // and after 1 s is 20 mm round A's pitch circle, at 16 x 6.35 / 2 pi mm
-    // of chain per radian.
     let s = Scratch::new("glb-chain");
     let glb = s.path("chain.glb");
     ink(["mesh", &fixture("chain.ink"), "--res", "0.5", "--out", &glb]);
@@ -477,7 +416,6 @@ fn the_window_cannot_cut_off_a_twisted_part_in_an_export() {
         r#"(import "std")
         (body part (shape (move (twist-z (box 20 20 40) 2) 495 0 0)))"#,
     );
-    // This point is inside the part beyond the window's +500 mm face.
     assert!(value_at(&model, "part", &json!([505, 0, 15]), &[]) < 0.0);
     for (cmd, ext) in [("mesh", "stl"), ("mesh", "3mf"), ("mesh", "glb"), ("render", "png"), ("slice", "dxf")] {
         let out = s.path(&format!("edge.{ext}"));
@@ -520,4 +458,34 @@ fn a_twisted_box_exports_whole_at_the_origin_and_after_a_move() {
         let (triangles, bad_edges, volume) = stl_edges(&out);
         assert!(triangles > 0 && bad_edges == 0 && (volume - 16000.0).abs() < 160.0, "{x}: {triangles}, {bad_edges}, {volume}");
     }
+}
+
+#[test]
+fn a_twisted_sphere_exports_and_counts_cavities_inside_the_window() {
+    let s = Scratch::new("twist-sphere-export");
+    let model = s.model(
+        "sphere.ink",
+        r#"(import "std")
+        (body solid (shape (move (twist-z (sphere 300) 1) 100 0 0)))
+        (body hollow (shape (move (twist-z (subtract (sphere 300) (sphere 100)) 1) 100 0 0)))
+        (body crossing (shape (move (twist-z (sphere 300) 1) 200.001 0 0)))"#,
+    );
+    let b = s.ink(["bounds", &model, "--target", "solid"]).ok();
+    assert!(b["targets"][0].get("unbounded").is_none(), "{b}");
+
+    let out = s.path("solid.stl");
+    s.ink(["mesh", &model, "--target", "solid", "--res", "20", "--out", &out]).ok();
+    let (triangles, bad_edges, volume) = stl_edges(&out);
+    let expected = 4.0 / 3.0 * std::f64::consts::PI * 300f64.powi(3);
+    assert!(triangles > 0 && bad_edges == 0 && (volume - expected).abs() < 0.01 * expected, "{triangles}, {bad_edges}, {volume}");
+
+    let c = s.ink(["components", &model, "--target", "hollow", "--res", "25"]).ok();
+    let proof = &c["targets"][0]["proven"]["cavities"];
+    assert!(proof["at_least"] == 1 && proof["at_most"] == 1, "{c}");
+
+    let bad = s.path("crossing.stl");
+    let err = s.ink(["mesh", &model, "--target", "crossing", "--res", "20", "--out", &bad]).err();
+    let why = err["error"]["message"].as_str().unwrap();
+    assert!(why.contains("crossing") && why.contains("not proven bounded") && why.contains("window"), "{err}");
+    assert!(!std::path::Path::new(&bad).exists());
 }

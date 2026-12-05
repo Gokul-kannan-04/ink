@@ -1,5 +1,5 @@
 use super::bounds::{Found, bounds_cells, extent_now, material_parts};
-use super::clearance::clearance_now;
+use super::clearance::{best, clearance_now, min_distance_now};
 use super::empty::{Empty, Kept, empty_now, lattice};
 use super::proof::WORK;
 use super::ray::segment_box;
@@ -13,8 +13,53 @@ use ink_core::interval::I;
 use ink_core::tape::{BOTH, Tape};
 use std::sync::Arc;
 
-/// How a nut sits on a screw in `seated`: turned about z by `turn`
-/// degrees, its thread of pitch `pitch`, left-hand where `left`.
+#[test]
+fn a_web_covers_the_ribs_steep_slope() {
+    let mut g = Graph::new();
+    let (y, z) = (g.var(Var::Y), g.var(Var::Z));
+    let (five, two, cap_height) = (g.constant(5.0), g.constant(2.0), g.constant(2.75));
+    let web = g.sub(y, five);
+    let web = g.sub(web, two);
+    let cap = g.sub(cap_height, z);
+    let (slope_lo, slope_hi, skin) = (g.constant(-0.7072), g.constant(1.01), g.constant(0.05));
+    let ctx = Ctx::new(0.0, vec![]);
+    let lo = [-0.05, 6.95, 2.7];
+    let hi = [0.05, 7.075, 2.8];
+    let query = |g: &mut Graph, p| {
+        let dp = g.derivative(p, Var::Z);
+        let below = g.bin_real(BinOp::Sub, dp, slope_lo);
+        let above = g.bin_real(BinOp::Sub, slope_hi, dp);
+        let bad = g.min(below, above);
+        let outside = g.neg(p);
+        let inside_skin = g.sub(p, skin);
+        let region = g.max(outside, inside_skin);
+        let f = g.max(region, bad);
+        Arc::new(Tape::new(g, f))
+    };
+    for protrusion in [0.0, 1e-3, 1e-5, 1e-7] {
+        let at = g.constant(7.0 + protrusion);
+        let face = g.sub(y, at);
+        let rib = g.bin(BinOp::Emax, face, cap);
+        let p = g.min(web, rib);
+        let tape = query(&mut g, p);
+        let proof = prove_empty(&tape, &ctx, lo, hi, None, 0.025, 0.0);
+        if protrusion == 0.0 {
+            assert_eq!(proof.verdict, Verdict::Proven);
+        } else {
+            let at = [0.0, 7.0 + protrusion * 0.5, 2.75 - protrusion * 0.25];
+            assert!(eval_interval(&tape, &ctx, at.map(I::point), None).hi < 0.0, "{protrusion}");
+            assert_ne!(proof.verdict, Verdict::Proven, "{protrusion}");
+        }
+    }
+    let slab = g.max(web, cap);
+    let rib = g.bin(BinOp::Emax, web, cap);
+    let p = g.min(slab, rib);
+    let tape = query(&mut g, p);
+    let at = [0.0, 6.975, 2.725];
+    assert!(eval_interval(&tape, &ctx, at.map(I::point), None).hi < 0.0);
+    assert_ne!(prove_empty(&tape, &ctx, lo, hi, None, 0.025, 0.0).verdict, Verdict::Proven);
+}
+
 #[derive(Clone, Copy)]
 struct Nut {
     turn: f64,
@@ -22,17 +67,10 @@ struct Nut {
     left: bool,
 }
 
-/// The overlap of an M3 screw (its thread clipped to 8 mm under its
-/// head) and a 4 mm nut whose tapped thread (std's thread-iso, both,
-/// as the catalog's: 2.94 and 3.08 across) is seated 5.5 mm down its
-/// axis (11 turns of 0.5: in phase), placed as `nut` says; its
-/// emptiness proven at accuracy `tol`, and the boxes that took.
 fn seated(nut: Nut, tol: f64) -> (Proof, usize) {
     seated_at(nut, tol, None, &Ctx::new(0.0, vec![]))
 }
 
-/// `seated`, the nut moved up its axis by `lift` (param 0 or t) more,
-/// asked in `ctx`.
 fn seated_at(nut: Nut, tol: f64, lift: Option<Var>, ctx: &Ctx) -> (Proof, usize) {
     let mut b = crate::test_fields::B::new();
     let (x, y, z) = (b.v(Var::X), b.v(Var::Y), b.v(Var::Z));
@@ -75,16 +113,8 @@ fn seated_at(nut: Nut, tol: f64, lift: Option<Var>, ctx: &Ctx) -> (Proof, usize)
     empty_now(&tape, None, ctx, [-6.0, -6.0, -9.0], [6.0, 6.0, 4.0], None, 0.0125, tol)
 }
 
-/// The camera slider's accuracy.
 const SLIDER: f64 = 0.02575;
 
-/// A screw seated in phase in its nut, 0.035 clear on its flanks, is
-/// proven clear outright on one cross-section of the engagement, one
-/// pitch tall (both threads are kept by every screw motion of the
-/// pitch, so the overlap's value anywhere is its value there): 49
-/// boxes, the cross-section's counted, where cells of four times the
-/// accuracy, each settled by its samples, took 18,009 and held it only
-/// to the accuracy.
 #[test]
 fn a_seated_thread_is_proven_on_its_cross_section() {
     let (p, tested) = seated(Nut { turn: 0.0, pitch: 0.5, left: false }, SLIDER);
@@ -93,11 +123,6 @@ fn a_seated_thread_is_proven_on_its_cross_section() {
     assert!(tested < 200, "{tested} boxes");
 }
 
-/// The cross-section never shows clear threads that meet. The nut
-/// turned off its phase by a quarter turn or more (0.125 mm along its
-/// axis or more, past the flanks' 0.040: 0.037 deep or more, by
-/// sampling), of another pitch, or left-hand, overlaps the screw
-/// deeper than the accuracy, and a witness is found.
 #[test]
 fn threads_out_of_phase_or_crossed_are_caught() {
     let nuts = [90.0, 120.0, 180.0, -90.0]
@@ -110,10 +135,6 @@ fn threads_out_of_phase_or_crossed_are_caught() {
     }
 }
 
-/// Turned 30 or 60 degrees off its phase (0.042 or 0.083 mm along its
-/// axis) the nut overlaps the screw on one flank, 0.0005 or 0.019 deep
-/// (by sampling), under the accuracy: never proven clear outright, only
-/// to the accuracy; and asked exactly, not at all.
 #[test]
 fn threads_that_barely_meet_are_not_proven_clear() {
     for turn in [30.0, 60.0] {
@@ -125,10 +146,6 @@ fn threads_that_barely_meet_are_not_proven_clear() {
     assert_ne!(p.verdict, Verdict::Proven);
 }
 
-/// A cross-section proven over one scope settles boxes of that scope
-/// alone: the same tape asked at another value of a param it reads
-/// (here a field at least 0.25 less p, p 0 then 0.4) is asked again,
-/// and fails, never taken as held.
 #[test]
 fn a_cross_section_holds_only_in_the_scope_it_was_proven_in() {
     let mut b = crate::test_fields::B::new();
@@ -154,12 +171,6 @@ fn a_cross_section_holds_only_in_the_scope_it_was_proven_in() {
     assert!(!q.by_section(&tape, &other, region), "held at p = 0.4 by the cross-section proven at p = 0");
 }
 
-/// A nut lifted up the screw's axis by a ranged param or over a span of
-/// time, through a quarter pitch (out of phase, overlapping 0.037 deep
-/// at its end): the search halves the span, and each half's boxes are
-/// settled only by cross-sections proven over that half, so it is
-/// never held (it is unknown, as a range's overlap may be); over a span
-/// of a hundredth of a pitch, still clear, it holds outright.
 #[test]
 fn a_seated_thread_moved_over_a_range_is_proven_over_each_value() {
     let nut = Nut { turn: 0.0, pitch: 0.5, left: false };
@@ -175,10 +186,6 @@ fn a_seated_thread_moved_over_a_range_is_proven_over_each_value() {
     }
 }
 
-/// A nut turned by a few degrees off its phase but still clear (2
-/// degrees: 0.003 mm along its axis) is proven clear outright too: the
-/// turn's float cosine and sine are a pair of forms that turn together,
-/// so the cross-section still holds them.
 #[test]
 fn a_nut_turned_within_its_clearance_is_proven_clear() {
     let (p, tested) = seated(Nut { turn: 2.0, pitch: 0.5, left: false }, SLIDER);
@@ -186,19 +193,14 @@ fn a_nut_turned_within_its_clearance_is_proven_clear() {
     assert!(p.exact && tested < 200, "{tested} boxes");
 }
 
-/// `extent_now`, the instructions it evaluated and the longest tape
-/// among them.
 fn extent_work(tape: &Tape) -> (Extent, (usize, usize)) {
     WORK.with(|w| w.set((0, 0)));
-    let e = extent_now(&Arc::new(tape.clone()), &Ctx::new(0.0, vec![]), ([-500.0; 3], [500.0; 3]));
+    let e = extent_now(&Arc::new(tape.clone()), &Ctx::new(0.0, vec![]), ([-500.0; 3], [500.0; 3]), crate::stop::Limit::NEVER);
     (e, WORK.with(|w| w.get()))
 }
 
 #[test]
 fn a_larger_extent_budget_resumes_both_covers() {
-    // A box well away from the window, too small to meet any of
-    // the probes for far material. Compare each new budget with a cold
-    // search at that same budget, including the first box that settles.
     let mut b = crate::test_fields::B::new();
     let part = b.cuboid([14.0, 9.0, 7.0], [1.0; 3]);
     let tape = Arc::new(b.tape(part));
@@ -224,10 +226,6 @@ fn a_larger_extent_budget_resumes_both_covers() {
     panic!("neither cover bounded the box");
 }
 
-/// A cover's walk is the same on any number of threads (its cells
-/// stepped ahead on the pool: ExtentWalk::walk): at each budget a resumed
-/// search answers alike and counts the same instructions on one thread
-/// and on four, through budgets that stop it and the one that settles it.
 #[test]
 fn an_extent_walk_is_the_same_on_any_number_of_threads() {
     let mut b = crate::test_fields::B::new();
@@ -250,10 +248,6 @@ fn an_extent_walk_is_the_same_on_any_number_of_threads() {
     assert_eq!(one, walk(4));
 }
 
-/// A field with material where no model reaches (a half-space, a
-/// hole's outside) is unbounded at once: a union with a half-space is
-/// unbounded after the tests of its members' far points, not searched
-/// at every budget up to the largest (32 thousand evaluations of x).
 #[test]
 fn material_where_no_model_reaches_is_unbounded_at_once() {
     let mut b = crate::test_fields::B::new();
@@ -263,7 +257,6 @@ fn material_where_no_model_reaches_is_unbounded_at_once() {
     let (e, (work, _)) = extent_work(&b.tape(u));
     assert_eq!(e, Extent::Unbounded);
     assert!(work <= 26 * b.tape(u).len(), "{work} instructions evaluated");
-    // Over a hole's outside a plate's box is the plate's.
     let plate = b.cuboid([100.0, 0.0, 0.0], [4.0, 4.0, 1.0]);
     let (yy, zz) = (b.un(UnOp::Square, y), b.un(UnOp::Square, z));
     let (r2, d) = (b.c(1.0), b.bin(BinOp::Add, yy, zz));
@@ -273,8 +266,6 @@ fn material_where_no_model_reaches_is_unbounded_at_once() {
     assert!(matches!(e, Extent::Bounded(lo, hi) if lo[0] <= 96.0 && hi[0] >= 104.0), "{e:?}");
 }
 
-/// An intersection of a union with itself under another name is the
-/// union: unbounded (a union with a half-space), not split.
 #[test]
 fn an_intersection_of_one_member_is_that_member() {
     let mut g = Graph::new();
@@ -285,12 +276,6 @@ fn an_intersection_of_one_member_is_that_member() {
     assert_eq!(extent_work(&Tape::new(&g, f)).0, Extent::Unbounded);
 }
 
-/// An assembly's box asked of a within claim (its parts' union, cut by
-/// the outside of the box asked) is its parts' boxes, each part's
-/// searched on its own tape, the box's outside with it, never the
-/// whole: one part far out, which only a larger budget bounds, leaves
-/// the whole undecided at the budgets below, where the whole was
-/// searched (its tape 41 parts long) at each.
 #[test]
 fn an_assemblys_extent_searches_its_parts_not_the_whole() {
     let mut b = crate::test_fields::B::new();
@@ -308,7 +293,6 @@ fn an_assemblys_extent_searches_its_parts_not_the_whole() {
         let hole = b.bin(BinOp::Sub, one, r);
         parts.push(b.bin(BinOp::Max, plate, hole));
     }
-    // A ball 2e7 out along x.
     let far = b.c(2e7);
     let dx = b.bin(BinOp::Sub, x, far);
     let (dx, dy, dz) = (b.un(UnOp::Square, dx), b.un(UnOp::Square, y), b.un(UnOp::Square, z));
@@ -332,12 +316,6 @@ fn an_assemblys_extent_searches_its_parts_not_the_whole() {
     assert!(longest <= part, "a tape {longest} long searched, a part with the box's outside {part}, the whole {}", tape.len());
 }
 
-/// "Inside an assembly and not inside a box" (a within claim) reads
-/// the assembly and the box as simplified over each box searched, as
-/// the question's own tape is: never the whole assembly at every box.
-/// 40 plates, each a hole cut, in a box holding them: a is read less
-/// than once whole a box searched, on average (ten times, read whole
-/// at each).
 #[test]
 fn a_subsets_search_reads_its_parts_near_each_box() {
     let mut b = crate::test_fields::B::new();
@@ -374,13 +352,6 @@ fn a_subsets_search_reads_its_parts_near_each_box() {
     assert!(read < tested * a.len(), "{read} instructions of a read over {tested} boxes; a plate's tape {plate}, the whole {}", a.len());
 }
 
-/// "Inside a and not inside b" where h reads at least 0 over a box is
-/// settled there by one bound of a and one pass over b's slopes, not by
-/// bounds over the box's parts: a pin 0.03 inside its bore's wall and
-/// flush with its ends, at accuracy 0.05, reads a and b, each as long,
-/// under four times a's length a box searched (where h's bound is 0 at
-/// its ends, reading them over each box's parts had read a about 50
-/// times a box, and left 12 times the boxes open).
 #[test]
 fn a_subset_flush_with_b_reads_a_and_b_seldom() {
     let mut b = crate::test_fields::B::new();
@@ -409,12 +380,8 @@ fn a_subset_flush_with_b_reads_a_and_b_seldom() {
     assert!(read < 4 * tested * a.len(), "{read} instructions of a and b read over {tested} boxes; a's tape {}", a.len());
 }
 
-/// A subset settled where a's points reading 0 on b lie on a 0 of no
-/// volume holds to the accuracy, not outright: those points are not in
-/// b. b reads 0 on a sphere and is below 0 off it, the sphere inside a
-/// cube: b holds the cube but for the sphere, a sheet of no depth.
 #[test]
-fn a_subset_across_a_sheet_of_0_in_b_holds_only_to_the_accuracy() {
+fn a_subset_across_a_sheet_of_0_in_b_holds_outright() {
     let mut b = crate::test_fields::B::new();
     let cube = b.cuboid([0.0; 3], [1.0; 3]);
     let (x, y, z) = (b.v(Var::X), b.v(Var::Y), b.v(Var::Z));
@@ -430,14 +397,28 @@ fn a_subset_across_a_sheet_of_0_in_b_holds_only_to_the_accuracy() {
     let except = Except { a: Arc::new(b.tape(cube)), b: Arc::new(b.tape(sheet)) };
     let p = prove_empty_except(&Arc::new(b.tape(f)), &except, &Ctx::new(0.0, vec![]), [-3.0; 3], [3.0; 3], None, 0.025, 0.05);
     assert_eq!(p.verdict, Verdict::Proven);
-    assert!(!p.exact && !p.loose.is_empty(), "held outright, with a's points on b's sheet of 0 outside b");
+    assert!(p.exact && p.loose.is_empty(), "{p:?}");
 }
 
-/// A subset's points on b's 0 at the edge of the region asked, whose
-/// outside of b beside them lies past it, are not shown absent: a cube
-/// about the origin and b = max(-x, -y), asked over x, y at least 0,
-/// reads 0 on b at (0, 0.5, 0) inside a. At accuracy 0.05 it holds to
-/// the accuracy, not outright; exactly, it is not proven.
+#[test]
+fn a_subset_on_a_sheet_of_a_at_the_edge_asked_does_not_hold_outright() {
+    let mut b = crate::test_fields::B::new();
+    let cube = b.cuboid([0.0; 3], [2.0; 3]);
+    let x = b.v(Var::X);
+    let ax = b.un(UnOp::Abs, x);
+    let sheet = b.un(UnOp::Neg, ax);
+    let a = b.bin(BinOp::Max, cube, sheet);
+    let xx = b.un(UnOp::Square, x);
+    let xxx = b.bin(BinOp::Mul, xx, x);
+    let inner = b.un(UnOp::Neg, xxx);
+    let out = b.un(UnOp::Neg, inner);
+    let f = b.bin(BinOp::Max, a, out);
+    let except = Except { a: Arc::new(b.tape(a)), b: Arc::new(b.tape(inner)) };
+    let p = prove_empty_except(&Arc::new(b.tape(f)), &except, &Ctx::new(0.0, vec![]), [0.0, -3.0, -3.0], [3.0; 3], None, 0.025, 0.05);
+    assert_eq!(p.verdict, Verdict::Proven);
+    assert!(!p.exact && !p.loose.is_empty(), "held outright, with the origin inside a and outside b: {p:?}");
+}
+
 #[test]
 fn a_subsets_0s_on_b_at_the_edge_asked_are_not_held_outright() {
     let mut b = crate::test_fields::B::new();
@@ -457,14 +438,6 @@ fn a_subsets_0s_on_b_at_the_edge_asked_are_not_held_outright() {
     assert_ne!(exactly.verdict, Verdict::Proven, "proven exactly, with a's points on b's 0 at the edge asked outside b");
 }
 
-/// A subset's points on b's 0 at the edge of the region asked, where
-/// b falls throughout, are not shown absent by any settling of a box: a
-/// cube about the origin and b = -x, asked over x at least 0, reads 0
-/// on b at (0, 0.5, 0) inside a, b's outside past the region; and b
-/// written with switches that cancel (-x + (y < 0 ? 1 : 2) + (y < 0 ?
-/// -1 : -2)), whose boxes settle by the switches' cases. At accuracy
-/// 0.05 each holds to the accuracy, not outright; exactly, neither is
-/// proven.
 #[test]
 fn a_subsets_0s_on_a_falling_b_at_the_edge_asked_are_not_held_outright() {
     for switched in [false, true] {
@@ -502,12 +475,6 @@ fn a_subsets_0s_on_a_falling_b_at_the_edge_asked_are_not_held_outright() {
     }
 }
 
-/// A field rewritten (x to p, y to
-/// a name of p) and then untagged is p - p = 0 and 1e16 + 0.5 above it
-/// in real numbers: +0.25 everywhere, the probe outside. Untagging is
-/// `Graph::rebuild`, like every rewrite: float folds of its own would
-/// fold the marked arithmetic to -0.25 and prove it inside (and its
-/// negation empty), exactly.
 #[test]
 fn an_untagged_rewrite_keeps_spatial_arithmetic_real() {
     let ctx = Ctx::new(0.0, vec![0.5]);
@@ -534,12 +501,8 @@ fn an_untagged_rewrite_keeps_spatial_arithmetic_real() {
     }
 }
 
-/// The same question with its param
-/// numbered 0 or 71 (a part imported after others) has one cache key,
-/// marked real or not.
 #[test]
 fn a_real_question_keeps_its_key_whatever_its_params_number() {
-    // A question has a key only where answers are kept (INK_NO_CACHE: nothing is, and nothing is asked here).
     if std::env::var_os("INK_NO_CACHE").is_some() {
         return;
     }
@@ -567,9 +530,6 @@ fn a_real_question_keeps_its_key_whatever_its_params_number() {
 
 #[test]
 fn a_density_varying_inside_full_cells_is_measured() {
-    // A 10 mm cube of 0.001 g/mm^3 with a 0.2 mm layer of 0.011 across
-    // x = 0: 1.2 g. Its full cells' 8 points each miss the layer at
-    // every cell size (1.084 g, settled); their bounds see it.
     use crate::test_fields::*;
     use ink_core::graph::{BinOp, UnOp};
     let ctx = at(0.0);
@@ -588,17 +548,12 @@ fn a_density_varying_inside_full_cells_is_measured() {
     let (lo, hi, _) = bounds(&tape, &ctx, LO, HI).unwrap();
     let m = measured(&tape, &[Some(&rho), None], true, &ctx, lo, hi, Until::Accuracy(ACCURACY));
     assert!(m.settled && m.lo[0] <= 1.2 && 1.2 <= m.hi[0] && m.error(0) <= ACCURACY * m.sums[0], "{m:?}");
-    // At a cell size asked for, the layer is resolved to it.
     let m = measured(&tape, &[Some(&rho), None], true, &ctx, lo, hi, Until::Res(0.025));
     assert!(m.lo[0] <= 1.2 && 1.2 <= m.hi[0] && (m.sums[0] / 1.2 - 1.0).abs() <= ACCURACY, "{m:?}");
 }
 
 #[test]
 fn sums_with_an_integrand_in_another_slot_are_another_question() {
-    // 65 integrands, one a tape and the rest None (1), the tape at slot
-    // 0 or at slot 64: the presence of each slot once hashed into one
-    // word, bit k % 64, so the two shared a key and one's cached sums
-    // answered the other.
     let mut g = Graph::new();
     let (inside, two) = (g.constant(-1.0), g.constant(2.0));
     let shape = Arc::new(Tape::new(&g, inside));
@@ -622,10 +577,8 @@ fn bounds_read_an_outside_cell_only_once() {
     let tape = Arc::new(Tape::new(&g, x));
     let ctx = Ctx::new(0.0, vec![]);
     let (grid, root) = try_root_for([-1.0; 3], [1.0; 3], 1.0, 1).unwrap();
-    let (found, reads, _) = bounds_cells(&material_parts(&tape), &ctx, &grid, root);
+    let (found, reads, _) = bounds_cells(&material_parts(&tape), &ctx, &grid, root, crate::stop::Limit::NEVER);
     assert_eq!(found, ([-1.0; 3], [0.0, 1.0, 1.0]));
-    // The root and seven children. Several slabs equal the whole
-    // child; neither a second slab nor the full-cell test may reread it.
     assert_eq!(reads, 8);
 }
 
@@ -634,17 +587,13 @@ fn bounds_visit_extrema_without_walking_the_whole_surface() {
     use ink_core::graph::BinOp;
     let mut b = crate::test_fields::B::new();
     let cube = b.cuboid([0.0; 3], [10.0; 3]);
-    // A disconnected component must still enlarge the box, even
-    // after the first component has supplied all six extrema.
     let remote = b.cuboid([30.0, 2.0, -1.0], [1.0; 3]);
     let both = b.bin(BinOp::Min, cube, remote);
     let ctx = Ctx::new(0.0, vec![]);
     for f in [cube, both] {
         let tape = Arc::new(b.tape(f));
         let (grid, root) = try_root_for([-40.0; 3], [40.0; 3], 0.25, 1).unwrap();
-        let (found, work, _) = bounds_cells(&material_parts(&tape), &ctx, &grid, root);
-        // The descent's leaves that may hold a point inside (it keeps
-        // those that only touch 0, for surface on a face).
+        let (found, work, _) = bounds_cells(&material_parts(&tape), &ctx, &grid, root, crate::stop::Limit::NEVER);
         let held = |t: &Arc<Tape>, c: Cell| eval_interval(t, &ctx, grid.cell_box(c), None).may_be_inside().then(|| grid.cell_bounds(c));
         let leaves: Vec<(V3, V3)> = crate::octree::descend(&tape, &ctx, &grid, root, 1, &held, &|_, c| Some(grid.cell_bounds(c)));
         assert_eq!(found, leaves.into_iter().fold(ink_core::v3::EMPTY_BOX, ink_core::v3::box_union));
@@ -652,17 +601,12 @@ fn bounds_visit_extrema_without_walking_the_whole_surface() {
     }
 }
 
-/// An assembly's box is bounded part by part, each part (clipped to
-/// the window, as a claim's field is) on its own tape into the one
-/// box: no cell reads the whole assembly, and the box is the full
-/// descent's.
 #[test]
 fn an_assemblys_bounds_read_each_part_on_its_own() {
     let mut b = crate::test_fields::B::new();
     let (x, y) = (b.v(Var::X), b.v(Var::Y));
     let mut parts = Vec::new();
     for i in 0..40 {
-        // A plate, four holes through it.
         let c = [-195.0 + 10.0 * i as f64, 7.0 * (i % 3) as f64, 3.0];
         let mut part = b.cuboid(c, [4.0, 4.0, 1.0]);
         for h in 0..4 {
@@ -684,7 +628,7 @@ fn an_assemblys_bounds_read_each_part_on_its_own() {
     let piece = material_parts(&tape).iter().map(|t| t.len()).max().unwrap();
     let ctx = Ctx::new(0.0, vec![]);
     let (grid, root) = try_root_for([-250.0; 3], [250.0; 3], 500.0 / 64.0, 1).unwrap();
-    let (found, _, longest) = bounds_cells(&material_parts(&tape), &ctx, &grid, root);
+    let (found, _, longest) = bounds_cells(&material_parts(&tape), &ctx, &grid, root, crate::stop::Limit::NEVER);
     let held = |t: &Arc<Tape>, c: Cell| eval_interval(t, &ctx, grid.cell_box(c), None).may_be_inside().then(|| grid.cell_bounds(c));
     let leaves: Vec<(V3, V3)> = crate::octree::descend(&tape, &ctx, &grid, root, 1, &held, &|_, c| Some(grid.cell_bounds(c)));
     assert_eq!(found, leaves.into_iter().fold(ink_core::v3::EMPTY_BOX, ink_core::v3::box_union));
@@ -693,13 +637,6 @@ fn an_assemblys_bounds_read_each_part_on_its_own() {
 
 #[test]
 fn a_witness_over_a_span_is_at_a_moment_of_its_own() {
-    // Two cubes of side 2, the second at x = 10 t: over t in [0.1, 0.4]
-    // they overlap until 0.2 and are apart after, at the span's middle
-    // (0.25) too. The search over the span halves its moments and finds
-    // the overlap at one before 0.2, which the witness carries (inside
-    // both there), through a proof's cached answer too. With time not
-    // halved it would be undecided over the span; one reported at the
-    // span's middle would be outside them.
     let mut b = crate::test_fields::B::new();
     let a = b.cuboid([0.0; 3], [1.0; 3]);
     let (x, y, z, t) = (b.v(Var::X), b.v(Var::Y), b.v(Var::Z), b.v(Var::T));
@@ -720,18 +657,6 @@ fn a_witness_over_a_span_is_at_a_moment_of_its_own() {
     assert!(matches!(p.verdict, crate::query::Verdict::Disproven { witness, t, .. } if inside(t, witness)), "{p:?}");
 }
 
-/// A witness at a corner of the params is found in a few thousand
-/// boxes: a block at the end of a stack of three lengths a, b, c (each
-/// 10 +-0.1) against a wall at g (30.2 +-0.1), which overlap by up to
-/// 0.2 only where all four reach their worst ends (a cube of side 0.1,
-/// twice the tolerance, fits only within 0.1 of that corner). Each box
-/// tries its samples with every param pushed to the end of its span
-/// that lowers the field there (scope::pushed), so the corner is found
-/// once a box's samples fall in the overlap, whatever order the
-/// params' halves are searched in. The passes this replaced halved the
-/// lower halves first and searched each to its finest splits before a
-/// witness after it could count (benchmark 35: 22 s, millions of
-/// cells). Nominal (no ranges), it holds.
 #[test]
 fn a_witness_at_a_corner_of_the_params_is_found_in_few_boxes() {
     use crate::test_fields::B;
@@ -759,22 +684,11 @@ fn a_witness_at_a_corner_of_the_params_is_found_in_few_boxes() {
     assert!(matches!(prove_empty(&tape, &nominal, lo, hi, None, 0.025, 0.05).verdict, Verdict::Proven));
 }
 
-/// Where each of several views settles a region apart, only the view
-/// nearest settling a box, by halving its reach, has it halved: a block
-/// with a round hole bored in from its +x face and one through it
-/// along z, a point of their air hidden where material lies ahead of it
-/// along each of +z, -z and +x, at some distance each searches (a
-/// ranged param per view, std's `hidden`). Only +x sees out of the
-/// bore, +z and -z out of the through hole. Halving every view's reach
-/// multiplied the boxes by each view's pieces.
 #[test]
 fn several_views_halve_only_the_one_nearest_settling() {
     use crate::test_fields::B;
     let mut b = B::new();
     let (x, y, z) = (b.v(Var::X), b.v(Var::Y), b.v(Var::Z));
-    // max(sqrt(u^2 + v^2) - r, slab of half width h about c along w): a
-    // round hole's field, or with r and h shrunk by 0.5, its air clear of
-    // the wall.
     let round = |b: &mut B, (u, v): (NodeId, NodeId), (cu, cv): (f64, f64), r: f64, (w, c, h): (NodeId, f64, f64)| {
         let (cu, cv) = (b.c(cu), b.c(cv));
         let (du, dv) = (b.bin(BinOp::Sub, u, cu), b.bin(BinOp::Sub, v, cv));
@@ -786,8 +700,6 @@ fn several_views_halve_only_the_one_nearest_settling() {
         let along = b.slab(w, c, h);
         b.bin(BinOp::Max, d, along)
     };
-    // The block less the bore (radius 1.6 about y = 0, z = 8, x 7 to
-    // 37) and the through hole (radius 2.2 about x = -15, y = 0).
     let part = |b: &mut B, x, y, z| {
         let stock = {
             let (a, c, d) = (b.slab(x, 0.0, 30.0), b.slab(y, 0.0, 20.0), b.slab(z, 8.0, 8.0));
@@ -799,13 +711,11 @@ fn several_views_halve_only_the_one_nearest_settling() {
         let out = b.un(UnOp::Neg, holes);
         b.bin(BinOp::Max, stock, out)
     };
-    // Their air 0.5 clear of the walls, inside the block.
     let band = {
         let bore = round(&mut b, (y, z), (0.0, 8.0), 1.1, (x, 18.5, 11.0));
         let hole = round(&mut b, (x, y), (-15.0, 0.0), 1.7, (z, 8.0, 8.0));
         b.bin(BinOp::Min, bore, hole)
     };
-    // The part read s ahead along each view: 16 up, 16 down, 60 along +x.
     let ahead = |b: &mut B, k: u32, axis: usize, by: f64| {
         let s = b.v(Var::Param(k));
         let d = b.c(by);
@@ -823,13 +733,6 @@ fn several_views_halve_only_the_one_nearest_settling() {
     assert!(matches!(s.verdict, Verdict::Proven) && n < 2_000, "{s:?} after {n} boxes");
 }
 
-/// Groups of terms that read their params alone, not space, are still
-/// halved where no halving of one settles a half: a unit cube where
-/// cos(p) + 0.5 and cos(q) + 0.5 are both below 0 (p, q from 0 to 12)
-/// holds a point at p = q = 3, and one where each of 10 (1.6 + cos(v) +
-/// sin(v)) (at least 1.8 everywhere) is below 0 is empty; one halving
-/// of either param settles neither half, and halving space narrows
-/// neither.
 #[test]
 fn groups_reading_params_alone_are_halved() {
     use crate::test_fields::B;
@@ -862,16 +765,6 @@ fn groups_reading_params_alone_are_halved() {
     assert!(matches!(s.verdict, Verdict::Proven), "{s:?}");
 }
 
-/// A search that would test far more boxes than it may ends in a few
-/// thousand: a ball exactly inside an envelope of its size written
-/// otherwise ((r^2 - 400) / 40, the same sphere), asked to 0.0001,
-/// whose curved faces a pair's first-order bound cancels only to the
-/// square of a box's size, so every box along them settles only at
-/// about 0.02 across: millions of boxes. The passes this replaced
-/// stopped at their pass limit in a second; the one search tested its
-/// four million boxes first (25 s), until it ends where the boxes it
-/// would test, at the rate each depth has opened them, pass four times
-/// its budget.
 #[test]
 fn a_search_that_will_not_fit_ends_early() {
     use crate::test_fields::B;
@@ -883,8 +776,6 @@ fn a_search_that_will_not_fit_ends_early() {
     let rr = b.bin(BinOp::Add, rr, sq[2]);
     let (r, size, area, scale) = (b.un(UnOp::Sqrt, rr), b.c(20.0), b.c(1600.0), b.c(160.0));
     let ball = b.bin(BinOp::Sub, r, size);
-    // The same sphere written apart, (2x)^2 + ... - 1600: shared, its
-    // squared radius would split the boxes where the faces meet.
     let two = b.c(2.0);
     let sq2 = [x, y, z].map(|v| {
         let v2 = b.bin(BinOp::Mul, two, v);
@@ -901,27 +792,12 @@ fn a_search_that_will_not_fit_ends_early() {
     assert!(matches!(s.verdict, Verdict::Unknown { ended: Ended::Limit, .. }) && n < 100_000, "{s:?} after {n} boxes");
 }
 
-/// Faces that touch are settled whatever their area: a plate on its
-/// envelope's floor, both faces at z = 0, is apart exactly, the boxes
-/// split there. Dipping a few ulps into the floor,
-/// whose bounds overlap the floor's by
-/// a few ulps across the face,
-/// settled box by box only by the tolerance's cover of its samples, at
-/// about four tolerances across (it ended unknown after 4.2 million
-/// boxes), is proven to 0.01 in one: a pair of faces facing each other
-/// along an axis leaves from any point of both within the tolerance,
-/// whatever the box's size. Moved 0.1 through the floor, it is a
-/// witness. Where two
-/// such faces meet (the plate as wide as its envelope: its edges on the
-/// envelope's), the envelope's walls are a choice, through which no
-/// exit is shown, and the edges are refined to the tolerance: boxes as
-/// their length, not as the faces' area (127 thousand here).
 #[test]
 fn faces_that_touch_are_covered_whatever_their_area() {
     use crate::test_fields::B;
     use ink_core::graph::{BinOp, UnOp};
     let dip = 1.9999999999999996;
-    for (side, lift, holds, most) in [(49.0, 2.0, true, 10), (49.0, dip, true, 5_000), (49.0, 1.9, false, 5_000), (50.0, dip, true, 200_000)] {
+    for (side, lift, holds, most) in [(49.0, 2.0, true, 10), (49.0, dip, true, 5_000), (49.0, 1.9, false, 5_000), (50.0, dip, true, 3_000)] {
         let mut b = B::new();
         let plate = b.cuboid([0.0, 0.0, lift], [side, side, 2.0]);
         let envelope = b.cuboid([0.0, 0.0, 15.0], [50.0, 50.0, 15.0]);
@@ -938,13 +814,6 @@ fn faces_that_touch_are_covered_whatever_their_area() {
     }
 }
 
-/// A ring's band 1.1 wide extruded 1 (z 3 to 4) inside its outer disc
-/// extruded 1.2 (2.9 to 4.1): the band's outer wall lies on the disc's
-/// all round, which the plane settles in one box (the walls facing). In
-/// space, a box inside both spans reads no z, and one at the band's top
-/// or bottom face (its slab at most 0 there) the band's sign alone,
-/// so the search is the plane's, never halved along z (it halved the
-/// walls' boxes as an octree's, along z too: 4,153 boxes).
 #[test]
 fn an_extrusion_is_searched_as_its_profile() {
     use crate::test_fields::B;
@@ -980,11 +849,6 @@ fn an_extrusion_is_searched_as_its_profile() {
     assert!(solid <= 4 * plane, "extruded {solid} boxes, the profile {plane}");
 }
 
-/// A block 1.5 x 4 x 4 about x = 1e16 + 1, which is no float: its
-/// narrowed box is [1e16, 1e16 + 2], whose float middle is a face. How
-/// deep a point can lie is the real half-width, 1, not the depth at
-/// that middle (0), so no search shows it empty to 0.1 (and none can
-/// show it full: no float point is inside).
 #[test]
 fn depth_is_half_the_width_not_the_float_middles() {
     use crate::test_fields::B;
@@ -1011,8 +875,6 @@ fn depth_is_half_the_width_not_the_float_middles() {
     }
 }
 
-/// The radii bound the real ones: squares that underflow (1e-200) or
-/// overflow (1e154) and a norm whose float rounds below the real one.
 #[test]
 fn radial_extent_bounds_the_real_radii() {
     let mut g = Graph::new();
@@ -1023,18 +885,12 @@ fn radial_extent_bounds_the_real_radii() {
     let (lower, upper) = at([1e-200, 0.0, 0.0], [2e-200, 0.0, 0.0]);
     assert!(lower > 0.0 && lower <= 2e-200 && upper >= 2e-200, "{lower} {upper}");
     let (lower, upper) = at([1e154, 1e154, 0.0], [1e154, 1e154, 0.0]);
-    // sqrt(2) 1e154 = 1.41421356237...e154, not (f64::MAX, inf).
     assert!(lower < 1.4142135624e154 && upper > 1.4142135623e154 && upper - lower < 1e140, "{lower} {upper}");
-    // sqrt(x^2 + y^2) in floats rounds to 1.5950777814546493, below the
-    // real radius (by an exact rational check), and its next float down.
     let p = [1.0506403964780062, 1.2001782726657002, 0.0];
     let (lower, upper) = at(p, p);
     assert!(lower < 1.5950777814546493 && upper > 1.5950777814546493 && upper - lower < 1e-14, "{lower} {upper}");
 }
 
-/// Faces whose slopes are so small that weight times slope underflows
-/// to 0 bound no distance: the slab 0 < x < 2 scaled by 1e-323 is not
-/// covered by its faces (their reach once came out negative).
 #[test]
 fn faces_of_a_field_scaled_to_subnormals_cover_nothing() {
     use crate::test_fields::B;
@@ -1051,14 +907,6 @@ fn faces_of_a_field_scaled_to_subnormals_cover_nothing() {
     assert!(!matches!(s.verdict, Verdict::Proven), "{s:?}");
 }
 
-/// A part outside a zone that is its own feature (a screw's thread, an
-/// overlap a contact leaves out: max(part, other, -feature)) is settled
-/// at any box size: the max holds the feature's value and its negation,
-/// whose mean is 0 at every point however the feature curves: one box
-/// (bounds of the two taken apart lose it, and the sphere's surface
-/// inside the block settled only by the tolerance, at about four
-/// tolerances across: 273 thousand boxes). An overlap outside the
-/// feature (the head) is still found.
 #[test]
 fn a_part_outside_its_own_feature_is_settled_at_any_size() {
     use crate::test_fields::B;
@@ -1088,18 +936,9 @@ fn a_part_outside_its_own_feature_is_settled_at_any_size() {
     }
 }
 
-/// A box waiting keeps the choices its test made, not a tape: the
-/// tapes the boxes left hold are their parents', each shared by its
-/// halves, so fewer than the boxes (681 boxes hold 304; kept each its
-/// own, 623: benchmark 02's mesh-sweep peaked at 386 MB, 135 MB so).
 #[test]
 fn boxes_waiting_share_their_parents_tapes() {
     use crate::test_fields::B;
-    // Sixty-four cubes in rows, each touching the next, under a plate
-    // pressed 0.015 into their tops (thinner than twice the tolerance,
-    // too thick for the faces' own cover), tilted 1e-4 along x (so no
-    // face of it reads one axis alone): the boxes along the contact
-    // keep narrowing the union to the cubes near them.
     use ink_core::graph::BinOp;
     let mut b = B::new();
     let cubes: Vec<_> = (0..64).map(|k| b.cuboid([(k % 8) as f64, (k / 8) as f64, 0.0], [0.5, 0.5, 0.5])).collect();
@@ -1126,7 +965,6 @@ fn boxes_waiting_share_their_parents_tapes() {
     assert!(left.len() > 500 && 3 * held.len() < 2 * left.len(), "{} boxes hold {} tapes", left.len(), held.len());
 }
 
-/// A box's tape is made when it is read, not when it is cloned.
 #[test]
 fn a_kept_tape_is_made_when_read() {
     use crate::test_fields::B;
@@ -1142,8 +980,6 @@ fn a_kept_tape_is_made_when_read() {
     assert!(c.tape().len() < tape.len() && std::ptr::eq(k.held(), Arc::as_ptr(&c.tape())), "made once, shared");
 }
 
-/// A ball about (cx, 0, 0) of radius r: its distance, or (squared) the
-/// square of it less r^2, a field with no slope bound of 1.
 fn ball(b: &mut crate::test_fields::B, cx: f64, r: f64, squared: bool) -> ink_core::graph::NodeId {
     use ink_core::graph::{BinOp, UnOp};
     let (x, y, z) = (b.v(Var::X), b.v(Var::Y), b.v(Var::Z));
@@ -1165,14 +1001,6 @@ fn ball(b: &mut crate::test_fields::B, cx: f64, r: f64, squared: bool) -> ink_co
     }
 }
 
-/// A field x + 10 y cos p - 10 y cos(p + 0.001) (plus a millionth of
-/// each of eight other params, all over [-2, 2]) moves with p only
-/// through its slope: a millionth's change in value, but over p's span
-/// its slope bound reaches 40, so a box 0.02 across beside it at 1 to 2
-/// along x is cleared by 0.5 only once p is halved. With p the ninth
-/// param, past the eight a first-order bound takes at once, its blur
-/// was not measured (taken as 0, then as what its span adds to the
-/// plain bound, which y's two reads swamp) and the search ended unknown.
 #[test]
 fn a_param_past_the_first_eight_is_halved_like_them() {
     use crate::test_fields::B;
@@ -1202,13 +1030,6 @@ fn a_param_past_the_first_eight_is_halved_like_them() {
     }
 }
 
-/// A box reaching infinity is tested whole, never halved, so its
-/// infinite spread does not stop a param from being halved: B the
-/// half-space x > 1 + sin p - sin(p + 0.001) (plus a millionth of each
-/// of eight other params over [-0.5, 0.5]), A x < 0, asked over all of
-/// space: proven once p is halved, first or ninth. Ranked with them,
-/// space's infinite smear would outrank every param, and the box would
-/// be stuck at once.
 #[test]
 fn a_box_over_all_of_space_halves_its_params() {
     use crate::test_fields::B;
@@ -1236,16 +1057,6 @@ fn a_box_over_all_of_space_halves_its_params() {
     }
 }
 
-/// The one search's cost, counted, both ways round. A pin of radius 5
-/// in a bore of 5.5 cleared by 0.49 (a margin of 0.01) is proven by the
-/// facing surfaces' first-order bound at boxes of about sqrt(margin x
-/// radius), not of the margin. A square of slabs turned 45 degrees,
-/// extruded, reads 30 beside its corner where the other is 42.4 away:
-/// claimed clear by 31, the box nearest a violation is refined first
-/// and, stuck at the finest cells, ends the search, which holds to the
-/// 30 its field proves. Two boxes of slabs as far apart are proven by
-/// the gaps between their sides (`Flat`). Counts far above those
-/// asserted mean it refines where it need not.
 #[test]
 fn the_one_search_decides_in_few_boxes() {
     use crate::test_fields::B;
@@ -1273,8 +1084,6 @@ fn the_one_search_decides_in_few_boxes() {
     ];
     let (v, _, _, n) = clearance_now(&ways, &Ctx::new(0.0, vec![]), 31.0, 0.025, BOXES);
     assert!(matches!(v, Verdict::Proven) && n < 10, "{v:?} after {n} boxes");
-    // Squares of half-side 50 turned 45 degrees, their corners along x
-    // 42.43 apart: each field reads 42.43 / sqrt 2 = 30 at the other's.
     let mut b = B::new();
     let diamond = |b: &mut B, cx: f64| {
         let (x, y, z) = (b.v(Var::X), b.v(Var::Y), b.v(Var::Z));
@@ -1299,13 +1108,6 @@ fn the_one_search_decides_in_few_boxes() {
     assert!((1.0..1.01).contains(&e) && n < 25_000, "holds to {e} after {n} boxes");
 }
 
-/// A plate with a bore, the pin in it, each a profile extruded (an
-/// emax of the profile and a span, as `extrude-z` writes them), the
-/// pin's span past the plate's at both ends. The question is the
-/// plane's at every height both spans hold, and the gap between the
-/// spans' ends where they part: the boxes stay the profiles' whole
-/// height, never halved along z, and cost what the profiles' do
-/// (halved as cubes: 36,282 boxes, 26 times the profiles' 1,414).
 #[test]
 fn an_extrusions_clearance_is_searched_as_its_profiles() {
     use crate::test_fields::B;
@@ -1342,13 +1144,6 @@ fn an_extrusions_clearance_is_searched_as_its_profiles() {
     assert!(10 * solid <= 11 * plane, "extruded {solid} boxes, the profiles {plane}");
 }
 
-/// A pin beside a plate and above it, each a profile cut to its span by
-/// a plain max (an intersection, not an extrusion's emax): their
-/// nearest points are the plate's top edge and the pin's bottom edge,
-/// sqrt 2 apart, where each field reads 1, the distance along one axis.
-/// No bound of a field there proves more than 1; the gap between the
-/// spans and the profiles' in the plane, together, prove 1.4 (unknown,
-/// held to 1). Over sqrt 2 a pair is found.
 #[test]
 fn extrusions_apart_along_their_spans_are_as_far_as_the_gap_and_their_profiles() {
     use crate::test_fields::B;
@@ -1376,12 +1171,6 @@ fn extrusions_apart_along_their_spans_are_as_far_as_the_gap_and_their_profiles()
     assert!(distance_up(p, q) < 1.42, "{p:?} {q:?}");
 }
 
-/// Clearances of random extrusions (discs and rectangles, each cut to
-/// its span by an extrusion's emax or a plain max, one or two to a
-/// shape) against their distance worked out by hand: each pair of
-/// prisms is apart by their profiles' distance and their spans' gap in
-/// quadrature. Proven only where the distance is at least the
-/// clearance, a pair found only where it is under.
 #[test]
 fn clearances_of_extrusions_agree_with_their_distances() {
     use crate::test_fields::B;
@@ -1453,7 +1242,6 @@ fn clearances_of_extrusions_agree_with_their_distances() {
             Arc::new(b.tape(f))
         };
         let (a, c) = (field(&pa), field(&pb));
-        // A box holding every prism of a shape.
         let around = |ps: &[Prism]| -> (V3, V3) {
             let reach = |p: &Prism| p.disc.map_or(p.half, |r| [r, r]);
             let lo = ps.iter().fold([f64::INFINITY; 3], |l, p| [l[0].min(p.c[0] - reach(p)[0]), l[1].min(p.c[1] - reach(p)[1]), l[2].min(p.z[0])]);
@@ -1477,12 +1265,6 @@ fn clearances_of_extrusions_agree_with_their_distances() {
     assert!(proven > 15 && found > 15, "{proven} proven, {found} found");
 }
 
-/// An unknown clearance holds to the accuracy it attained: two balls
-/// 0.5 apart, their fields squared (no slope bound of 1, so a box's
-/// bound proves less than its distance), asked just under and just
-/// over the gap with coarse cells. Over it, never proven; where
-/// unknown, the clearance less its attained accuracy is no more than
-/// the gap.
 #[test]
 fn an_unknown_clearance_holds_to_the_accuracy_it_attained() {
     let mut b = crate::test_fields::B::new();
@@ -1505,9 +1287,6 @@ fn an_unknown_clearance_holds_to_the_accuracy_it_attained() {
 
 #[test]
 fn a_clearance_that_does_not_read_t_has_its_witness_at_the_moment_asked() {
-    // Two balls 1 apart, neither moving: one answer at every moment of
-    // the motion (its key holds no t), its witness at the moment asked
-    // (a cached one carried the moment it was made at).
     let mut g = Graph::new();
     let ball = |g: &mut Graph, cx: f64| {
         let (x, y, z) = (g.var(Var::X), g.var(Var::Y), g.var(Var::Z));
@@ -1534,11 +1313,8 @@ fn a_clearance_that_does_not_read_t_has_its_witness_at_the_moment_asked() {
 
 #[test]
 fn witnesses_carry_finite_in_span_moments() {
-    // 0.5 (t0 + t1) would overflow for t0 = 1e308, t1 = 1.1e308.
     let m = span_mid((1e308, 1.1e308));
     assert!((1e308..=1.1e308).contains(&m), "{m}");
-    // 0.5 - t is below 0 over [1, 2]: a whole-cell witness, which must
-    // carry a moment of the span, not ctx.t = 0 (where it is 0.5).
     let mut g = Graph::new();
     let (h, t) = (g.constant(0.5), g.var(Var::T));
     let f = g.sub(h, t);
@@ -1552,12 +1328,6 @@ fn witnesses_carry_finite_in_span_moments() {
 
 #[test]
 fn an_inside_pair_with_a_target_without_interior_ends() {
-    // A field 0 over its box (an agent's `(move 0 0 5 (box 4 4 1))`,
-    // arguments swapped): a mesh pass finds no surface, and each finer
-    // one would test every cell, to 32 768 along the box (past 30 s on
-    // 28 cores). The search proves it holds no point: no pair. Its cost
-    // is the CPU of a process searching alone (test_fields::alone), not
-    // the time it takes, which a machine busy with other work stretches.
     if std::env::var_os("INK_INSIDE_PAIR_ALONE").is_some() {
         let mut b = crate::test_fields::B::new();
         let slab = b.cuboid([0.0; 3], [5.0, 5.0, 1.0]);
@@ -1567,20 +1337,12 @@ fn an_inside_pair_with_a_target_without_interior_ends() {
         assert!(c.is_none(), "{c:?}");
         return;
     }
-    // Each finer pass testing every cell took past 840 CPU s (30 s on 28
-    // cores); the proof takes about 0.03 (2026-11-17).
     let (ok, cpu) = crate::test_fields::alone("query::tests::an_inside_pair_with_a_target_without_interior_ends", "INK_INSIDE_PAIR_ALONE");
     assert!(ok && cpu < 30.0, "{cpu:.1} CPU s (ok: {ok})");
 }
 
 #[test]
 fn a_proof_refines_past_a_pass_with_many_undecided_cells() {
-    // A rod (radius 20, 100 long) in a tube 0.002 clear of it: cells of
-    // 0.256 leave the gap undecided all round (over 200 000 of them),
-    // cells of 0.128 separate the faces. Refining stopped after a pass
-    // of 100 000 undecided cells, unknown; the search tests up to BOXES
-    // boxes, which this is well within. The tube's radius is written
-    // apart (its squares): of one radius, the gap is exact at once (Same).
     use ink_core::graph::{BinOp, UnOp};
     let mut b = crate::test_fields::B::new();
     let (x, y, z) = (b.v(Var::X), b.v(Var::Y), b.v(Var::Z));
@@ -1604,14 +1366,6 @@ fn a_proof_refines_past_a_pass_with_many_undecided_cells() {
 
 #[test]
 fn a_witness_lies_in_the_region_asked() {
-    // max(x - 0.007, -19 x - 0.0075), in a unit cube's slabs: material
-    // 0.007 deep at the region's face x = 0. The first term dominates
-    // over the region (x in [0, 1]), so a tape focused on it is x -
-    // 0.007 alone, which below x = 0 reads ever deeper material where
-    // the field is above 0 (from x = -0.0004). A root cell reaching
-    // below the region, which that tape reads full, would give the
-    // deepest witness (-0.044, 0.956, 0.056), outside the region and the
-    // shape. Cells are clipped to the region.
     use ink_core::graph::BinOp;
     let mut b = crate::test_fields::B::new();
     let x = b.v(Var::X);
@@ -1636,13 +1390,6 @@ fn a_witness_lies_in_the_region_asked() {
     }
 }
 
-/// A ray finds the material behind a select whose condition straddles 0
-/// by rounding (cos of pi/2 y at y = 1): its bounds there are 10 wide,
-/// the branches' gap, not rounding (a rule taking them for rounding
-/// would drop it), and the material (x in 0.5
-/// .. 1.25 at y = 1, f -0.25 at x = 1) is found where it starts,
-/// unsure: only rounding decides the select there, so bounds show no
-/// point of it inside.
 #[test]
 fn a_ray_finds_material_behind_an_undecided_select() {
     use crate::test_fields::B;
@@ -1667,8 +1414,6 @@ fn a_ray_finds_material_behind_an_undecided_select() {
 
 #[test]
 fn ray_segment_boxes_hold_the_real_segment() {
-    // o + t dir correctly rounded (fma) lies in the box; nearest ends
-    // (a rounded product, then a rounded sum) often miss it.
     let mut r = 0x9e3779b97f4a7c15u64;
     let mut f = || {
         r ^= r << 13;
@@ -1683,4 +1428,51 @@ fn ray_segment_boxes_hold_the_real_segment() {
             assert!(b[k].contains(t.mul_add(dir[k], o[k])), "{o:?} {dir:?} {t}");
         }
     }
+}
+
+#[test]
+fn a_way_ended_at_its_floor_proves_a_nearer_question() {
+    use crate::test_fields::B;
+    let mut b = B::new();
+    let wedge = |b: &mut B, apex: V3, across: usize, s: f64, back: f64, h: f64| {
+        let p = [Var::X, Var::Y, Var::Z].map(|v| b.v(v));
+        let side = |b: &mut B, sign: f64| {
+            let (ax, aa) = (b.c(apex[0]), b.c(apex[across]));
+            let (dx, da) = (b.bin(BinOp::Sub, p[0], ax), b.bin(BinOp::Sub, p[across], aa));
+            let (nx, na) = (b.c(s), b.c(sign * (1.0 - s * s).sqrt()));
+            let (u, v) = (b.bin(BinOp::Mul, dx, nx), b.bin(BinOp::Mul, da, na));
+            b.bin(BinOp::Add, u, v)
+        };
+        let (l, r) = (side(b, 1.0), side(b, -1.0));
+        let k = b.c(back);
+        let cut = b.bin(BinOp::Sub, k, p[0]);
+        let lr = b.bin(BinOp::Max, l, r);
+        let along = b.slab(p[3 - across], 0.0, h);
+        b.max3(lr, cut, along)
+    };
+    let shape_b = wedge(&mut b, [1.0, 0.0, 0.0], 1, 0.5, -1.0, 1.0);
+    let face = b.cuboid([3.0, 0.0, 0.0], [1.0, 2.0, 2.0]);
+    let edge = wedge(&mut b, [-3.0, 0.0, 0.0], 2, 0.4, -5.0, 2.0);
+    let shape_a = b.bin(BinOp::Min, face, edge);
+    let (a, other) = (Arc::new(b.tape(shape_a)), Arc::new(b.tape(shape_b)));
+    let ways = [
+        Way { grown: a.clone(), covered: other.clone(), lo: [-1.0, -1.16, -1.0], hi: [1.0, 1.16, 1.0], swapped: false },
+        Way { grown: other, covered: a, lo: [-5.0, -2.0, -2.0], hi: [4.0, 2.0, 2.0], swapped: true },
+    ];
+    let m = min_distance_now(&ways, &Ctx::new(0.0, vec![]), 1.2, None, 0.4, 0.05, BOXES);
+    let (gap, ..) = m.upper.expect("the pair across the gap of 1");
+    assert!((1.0..1.2).contains(&gap), "{m:?}");
+    assert!(m.ended.is_none() && m.lower == gap - 0.4, "{m:?}");
+}
+
+#[test]
+fn a_stop_keeps_the_larger_bound_the_other_way_proved() {
+    let u = |bound, ended| search::Undecided { bound, cells: 1, volume: 1.0, cell: None, ended, hunt: None };
+    for ended in [[u(0.8, Ended::Finest), u(0.1, Ended::Stopped)], [u(0.1, Ended::Stopped), u(0.8, Ended::Finest)]] {
+        let want = if ended[0].bound == 0.8 { 0 } else { 1 };
+        let (k, b) = best(&ended.map(Some)).expect("both ended");
+        assert_eq!((k, b.bound, b.ended), (want, 0.8, Ended::Stopped));
+    }
+    let (k, b) = best(&[Some(u(0.3, Ended::Finest)), Some(u(0.3, Ended::Limit))]).expect("both ended");
+    assert_eq!((k, b.ended), (0, Ended::Finest), "the first on a tie");
 }

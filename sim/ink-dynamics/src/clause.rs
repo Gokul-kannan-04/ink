@@ -1,7 +1,3 @@
-//! `(load NAME PATH (force fx fy fz) [(torque tx ty tz)] [(at FRAME)])` in
-//! an assembly: the clause this package owns (Package::clauses), kept with
-//! the assembly and placed with each instance of it.
-
 use ink_core::graph::{Graph, NodeId, Var};
 use ink_lang::InkError;
 use ink_lang::sexp::Sexp;
@@ -15,10 +11,6 @@ const USAGE: &str = "(load NAME PATH (force fx fy fz) [(torque tx ty tz)] [(at F
                      arguments, params and t, and may read its instances' frames (a spring: along the line between two of them). Placed with \
                      each instance of the assembly, it is a load of every mechanism placing it (docs/DYNAMICS.md)";
 
-/// An assembly's load: a force (N) and torque (N mm) in the assembly's axes
-/// on what its instance path `path` places, acting at `at`'s origin (a
-/// frame in its coordinates; None: the path's own origin), fields of its
-/// arguments, params and t, which may read its instances' frames.
 pub struct AssemblyLoad {
     pub name: String,
     pub path: String,
@@ -27,9 +19,6 @@ pub struct AssemblyLoad {
     pub at: Option<Xf>,
 }
 
-/// An assembly's load under a target (loads_under): its name and path as
-/// full paths (matching `Item::label`), its force and torque in the world's
-/// axes, and the frame it acts at in the world; where it is written.
 pub struct PlacedLoad {
     pub name: String,
     pub path: String,
@@ -40,7 +29,6 @@ pub struct PlacedLoad {
     pub line: u32,
 }
 
-/// Read `(load ...)` in an assembly (Package::clause).
 pub fn read(r: &mut Reader, c: &Sexp, args: &[Sexp]) -> Result<Arc<dyn Any + Send + Sync>, InkError> {
     let [name, path, rest @ ..] = args else { return Err(r.err_hint(c, "bad load", Some(USAGE.into()))) };
     let name = r.name(name)?;
@@ -54,14 +42,7 @@ pub fn read(r: &mut Reader, c: &Sexp, args: &[Sexp]) -> Result<Arc<dyn Any + Sen
         let l = cl.list().unwrap_or(&[]);
         match (l.first().and_then(|h| h.sym()), l.get(1..).unwrap_or(&[])) {
             (Some(k @ ("force" | "torque")), [a, b, cc]) => {
-                let q = if k == "force" { Quantity::Force } else { Quantity::Torque };
-                let mut v = [zero; 3];
-                for (i, e) in [a, b, cc].into_iter().enumerate() {
-                    v[i] = r.field_of(e, q, k)?;
-                    if r.graph().depends_on(v[i], |x| matches!(x, Var::X | Var::Y | Var::Z)) {
-                        return Err(r.err_hint(e, "a load's components are fields of params and t, not of x y z", Some(USAGE.into())));
-                    }
-                }
+                let v = vector(r, k, [a, b, cc], zero, USAGE)?;
                 let slot = if k == "force" { &mut force } else { &mut torque };
                 if slot.replace(v).is_some() {
                     return Err(r.err(cl, format!("one ({k} ...) per load")));
@@ -77,21 +58,28 @@ pub fn read(r: &mut Reader, c: &Sexp, args: &[Sexp]) -> Result<Arc<dyn Any + Sen
     Ok(Arc::new(AssemblyLoad { name, path: p, force: force.unwrap_or([zero; 3]), torque: torque.unwrap_or([zero; 3]), at }))
 }
 
-/// Every assembly load placed under `target` (a top-level assembly, or a
-/// path into one), its path in full and its force, torque and frame in the
-/// world: turned and moved as its assembly is placed.
+pub(crate) fn vector(r: &mut Reader, k: &str, es: [&Sexp; 3], zero: NodeId, usage: &str) -> Result<[NodeId; 3], InkError> {
+    let q = if k == "force" { Quantity::Force } else { Quantity::Torque };
+    let mut v = [zero; 3];
+    for (i, e) in es.into_iter().enumerate() {
+        v[i] = r.field_of(e, q, k)?;
+        if r.graph().depends_on(v[i], |x| matches!(x, Var::X | Var::Y | Var::Z)) {
+            return Err(r.err_hint(e, "a load's components are fields of params and t, not of x y z", Some(usage.into())));
+        }
+    }
+    Ok(v)
+}
+
 pub fn loads_under(doc: &mut Doc, target: &str) -> Vec<PlacedLoad> {
     let placed = doc.clauses_under(target, "dynamics");
     place(placed, &mut |xf, l| (turned(&mut doc.g, xf, l.force), turned(&mut doc.g, xf, l.torque), l.at.map(|f| doc.compose(&f, xf))))
 }
 
-/// loads_under, read through a package's reader (what they read recorded).
 pub fn loads_read(r: &mut Reader, target: &str) -> Result<Vec<PlacedLoad>, String> {
     let placed = r.clauses_under(target, "dynamics")?;
     Ok(place(placed, &mut |xf, l| (turned(r.graph(), xf, l.force), turned(r.graph(), xf, l.torque), l.at.map(|f| r.compose(&f, xf)))))
 }
 
-/// `v` in the world's axes, its assembly placed by `xf`.
 fn turned(g: &mut Graph, xf: &Xf, v: [NodeId; 3]) -> [NodeId; 3] {
     std::array::from_fn(|i| {
         let a = g.mul(xf.r[i][0], v[0]);

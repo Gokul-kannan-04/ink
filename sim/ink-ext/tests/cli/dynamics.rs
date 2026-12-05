@@ -1,11 +1,5 @@
-//! ink-dynamics' commands end to end: `ink effort` (at a moment, over the
-//! span, `--modes`), its reactions, and the claims it
-//! answers (effort-limits, reaction, zmp), as JSON agents read.
-//! ink-dynamics' own tests (ink-dynamics/src) check its numbers on
-//! models whose masses they set; these check what the command line gives:
-//! fields, refusals and their hints, with masses ink measures.
-
 use crate::common::*;
+use crate::same;
 use serde_json::Value;
 use std::f64::consts::PI;
 
@@ -13,19 +7,8 @@ fn n(v: &Value) -> f64 {
     v.as_f64().unwrap_or_else(|| panic!("not a number: {v}"))
 }
 
-/// math.isclose: within `rel` of the larger.
 fn close(a: f64, b: f64, rel: f64) -> bool {
     (a - b).abs() <= rel * a.abs().max(b.abs())
-}
-
-/// JSON equal, numbers compared as numbers (ink writes 5 as 5.0).
-fn same(a: &Value, b: Value) -> bool {
-    match (a, &b) {
-        (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
-        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same(x, y.clone())),
-        (Value::Object(x), Value::Object(y)) => x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| same(v, w.clone()))),
-        _ => *a == b,
-    }
 }
 
 fn s(v: &Value) -> &str {
@@ -36,12 +19,10 @@ fn strs(v: &Value) -> Vec<&str> {
     v.as_array().map_or(vec![], |a| a.iter().map(s).collect())
 }
 
-/// The row of `rows` whose `key` is `name`.
 fn by<'a>(rows: &'a Value, key: &str, name: &str) -> &'a Value {
     rows.as_array().and_then(|a| a.iter().find(|r| r[key] == name)).unwrap_or_else(|| panic!("no {key} {name} in {}", pretty(rows)))
 }
 
-/// A claim of an `ink require` answer, by name.
 fn claim<'a>(d: &'a Value, name: &str) -> &'a Value {
     by(&d["requirements"], "name", name)
 }
@@ -50,10 +31,6 @@ fn notes_have(c: &Value, what: &[&str]) -> bool {
     c["notes"].as_array().is_some_and(|ns| ns.iter().any(|x| what.iter().all(|w| s(x).contains(w))))
 }
 
-// A pendulum on an actuator (its effort against a hand formula at the mass
-// ink measures), a gate on a plain hinge (unpowered), a planet turned by t
-// itself (driven by nothing), a spring whose shape moves (deforming). The
-// effort-limits claim is written at line 11 (the instance p).
 const EFFORT: &str = concat!(
     "(import \"std\")\n(gravity 0 0 -9.81m/s2)\n(t-span 0 2s)\n",
     "(body bar (shape (move (box 20 300 10) 0 150 0)) (attr density 2.7g/cm3))\n",
@@ -66,14 +43,12 @@ const EFFORT: &str = concat!(
     "  (instance planet planet (at (move 50 0 0) (rot-z (* 72 (/ t 1s)))))\n  (instance s (spring (+ 30 (* 5 (sin (* 180deg/s t))))) (at (move -100 0 0))))\n",
 );
 
-/// The pendulum's angle (rad) and the torque its motion needs (N mm) at t,
-/// from the bar's mass, centre and inertia as `ink mass` gives them.
 fn pendulum(f: &str) -> (impl Fn(f64) -> f64, impl Fn(f64) -> f64, f64) {
     let bar = ink(["mass", f, "--target", "root/p/bar", "--keys", "mass,center_of_mass,inertia"])["targets"][0].clone();
     let m = n(&bar["mass"]) / 1000.0;
     let (cx, cz) = (n(&bar["center_of_mass"][0]), n(&bar["center_of_mass"][2]));
     let d2 = cx * cx + cz * cz;
-    let io = n(&bar["inertia"][1][1]) + 1000.0 * m * d2; // g mm^2
+    let io = n(&bar["inertia"][1][1]) + 1000.0 * m * d2;
     let theta = |t: f64| 60f64.to_radians() * (PI * t).sin();
     let tau = move |t: f64| io * 1e-6 * -(PI * PI) * theta(t) + m * 9.81 * d2.sqrt() * theta(t).sin();
     (theta, tau, io)
@@ -93,13 +68,11 @@ fn an_actuators_effort_at_a_moment_is_its_bodys_inertia_and_weight_about_the_joi
             && n(&d["t"]) == 0.25
             && s(&d["method"]).contains("at moment t")
             && d["target"] == "root"
-            && same(&d["gravity"], serde_json::json!([0, 0, -9.81])),
+            && same(&d["gravity"], &serde_json::json!([0, 0, -9.81])),
         "want {}:\n{}",
         tau(0.25),
         pretty(&d)
     );
-    // With its rate, limits, margin and reflected inertia, in the
-    // language's units (N mm, deg/s, g mm2 a turn), with no units map.
     assert!(
         close(n(&a["rate"]), 60.0 * PI * (PI / 4.0).cos(), 1e-9)
             && n(&a["lo"]) == -150.0
@@ -110,8 +83,6 @@ fn an_actuators_effort_at_a_moment_is_its_bodys_inertia_and_weight_about_the_joi
         "{}",
         pretty(a)
     );
-    // Each coordinate: its value, rate and acceleration as passed, and the
-    // effort along it per unit of it (per degree).
     let p = by(&d["coordinates"], "name", "p.angle");
     let names: Vec<&str> = d["coordinates"].as_array().unwrap().iter().map(|c| s(&c["name"])).collect();
     assert!(
@@ -132,8 +103,6 @@ fn effort_names_the_motion_no_actuator_supplies_and_says_what_it_rests_on() {
     let w = Scratch::new("dyn-effort-unpowered");
     let f = w.model("effort.ink", EFFORT);
     let d = w.ink(["effort", &f, "--t", "0.25"]).ok();
-    // A hinge with no actuator moved by its argument is unpowered, with
-    // the effort it needs.
     let up = &d["unpowered"];
     assert!(
         up.as_array().is_some_and(|u| u.len() == 1)
@@ -144,8 +113,6 @@ fn effort_names_the_motion_no_actuator_supplies_and_says_what_it_rests_on() {
         "{}",
         pretty(&d)
     );
-    // A body placed by t itself is driven by nothing; one whose shape moves
-    // is deforming, with its mass.
     let spring = 7.85e-3 * 25.0 * (30.0 + 5.0 * (PI * 0.25).sin());
     assert!(
         strs(&d["driven_by_nothing"]) == ["root/planet"]
@@ -156,8 +123,6 @@ fn effort_names_the_motion_no_actuator_supplies_and_says_what_it_rests_on() {
         d["driven_by_nothing"],
         d["deforming"]
     );
-    // An estimate, with the masses it rests on (its method and what it
-    // leaves out are the reference's, not in every answer).
     let ms = &d["masses"];
     assert!(
         d["accuracy"].is_null()
@@ -166,7 +131,7 @@ fn effort_names_the_motion_no_actuator_supplies_and_says_what_it_rests_on() {
             && n(&ms["published"]) == 0.0
             && strs(&ms["spin_inertia"]) == ["root/gate/leaf"]
             && ms["res"].as_array().is_some_and(|r| r.len() == 2)
-            && same(&ms["unsettled"], serde_json::json!([])),
+            && same(&ms["unsettled"], &serde_json::json!([])),
         "{}",
         pretty(&d)
     );
@@ -193,7 +158,7 @@ fn a_band_whose_carried_says_its_material_moves_is_carried_not_deforming() {
         c["carried"].as_array().is_some_and(|x| x.len() == 1)
             && c["carried"][0]["target"] == "root/l/b"
             && close(n(&c["carried"][0]["mass"]), band, 0.02)
-            && same(&c["deforming"], serde_json::json!([])),
+            && same(&c["deforming"], &serde_json::json!([])),
         "want band {band}: {}",
         pretty(&c)
     );
@@ -209,16 +174,15 @@ fn effort_over_the_span_gives_each_actuators_peak_rms_and_least_margin() {
     let ts: Vec<f64> = (0..20000).map(|k| k as f64 / 20000.0 * 2.0).collect();
     let rms = (ts.iter().map(|&t| tau(t).powi(2)).sum::<f64>() / ts.len() as f64).sqrt();
     let peak = ts.iter().map(|&t| tau(t).abs()).fold(0.0, f64::max);
-    // Steps chosen from the motion, none unchecked.
     let steps = n(&mo["steps"]);
     assert!(s(&d["method"]).contains("each step"), "{}", pretty(&d["method"]));
     assert!(
-        same(&mo["span"], serde_json::json!([0, 2]))
+        same(&mo["span"], &serde_json::json!([0, 2]))
             && 16.0 < steps
             && steps < 4096.0
             && s(&mo["basis"]).contains("1%")
-            && same(&mo["unchecked"], serde_json::json!([]))
-            && same(&mo["loose"], serde_json::json!([])),
+            && same(&mo["unchecked"], &serde_json::json!([]))
+            && same(&mo["loose"], &serde_json::json!([])),
         "{}",
         pretty(mo)
     );
@@ -234,14 +198,12 @@ fn effort_over_the_span_gives_each_actuators_peak_rms_and_least_margin() {
         "want peak {peak}, rms {rms}: {}",
         pretty(a)
     );
-    // Each coordinate's peak, with its value, rate and acceleration there.
     let c = &by(&d["coordinates"], "name", "p.angle")["peak"];
     assert!(
         close(n(&c["effort"]).abs(), peak * PI / 180.0, 0.01) && (n(&c["value"]).abs() - 60.0).abs() < 1.0 && ["rate", "acceleration", "t"].iter().all(|k| c.get(k).is_some()),
         "{}",
         pretty(c)
     );
-    // And the peak of what is unpowered.
     assert!(
         d["unpowered"].as_array().is_some_and(|u| u.len() == 1) && d["unpowered"][0]["coordinate"] == "gate.angle" && d["unpowered"][0]["peak"].get("effort").is_some(),
         "{}",
@@ -251,8 +213,6 @@ fn effort_over_the_span_gives_each_actuators_peak_rms_and_least_margin() {
 
 #[test]
 fn an_actuators_effort_limits_claim_fails_where_the_effort_passes_a_limit() {
-    // Each actuator under root makes a claim: its effort within its limits,
-    // measured at the steps effort takes; failing, with its moment and terms.
     let w = Scratch::new("dyn-effort-claim");
     let f = w.model("effort.ink", EFFORT);
     let d = w.ink(["require", &f]).ok();
@@ -275,9 +235,6 @@ fn an_actuators_effort_limits_claim_fails_where_the_effort_passes_a_limit() {
 
 #[test]
 fn an_actuators_effort_says_which_moving_body_it_leaves_out() {
-    // A body whose shape rides a coordinate is not counted: the actuator's
-    // effort leaves it out and says so. (Its claim's being unknown is
-    // ink-dynamics' a_claim_says_what_its_effort_leaves_out.)
     let w = Scratch::new("dyn-effort-leaves-out");
     let lift = w.model(
         "lift.ink",
@@ -305,7 +262,6 @@ fn without_gravity_effort_claims_are_not_made_and_effort_gives_the_motion_alone(
         "check --load: {}",
         pretty(&d)
     );
-    // The command gives what needs no gravity (the pendulum's fastest rate, 60 pi deg/s) and no effort, saying why.
     let d = w.ink(["effort", &still]).ok();
     let a = &d["actuators"][0];
     assert!(d["gravity"].is_null() && s(&a["lacks"]).contains("(gravity gx gy gz)") && a["peak"]["effort"].is_null() && a["rms"].is_null(), "{}", pretty(&d));
@@ -317,11 +273,6 @@ fn without_gravity_effort_claims_are_not_made_and_effort_gives_the_motion_alone(
     assert!(s(&e["message"]).contains("twice"), "gravity twice: {}", pretty(&e));
 }
 
-/// A marker riding a simulated block, a written wobble on top: its speed is
-/// the sum of the two, and its peak need be at neither one's, so the
-/// simulation's turning points do not cover it. Read over the span, its
-/// speed claim is not available, saying why (it held at the moments read,
-/// while it passes 125 mm/s at t = 1/128 s); at that moment it fails.
 #[test]
 fn a_speed_of_simulated_and_written_motion_together_is_not_read_at_the_simulations_moments() {
     let w = Scratch::new("dyn-compound-speed");
@@ -358,8 +309,6 @@ fn a_simulated_motion_says_which_coordinates_are_simulated_and_how() {
 
 #[test]
 fn a_simulations_springs_give_each_joints_following_error_and_ringing_mm_a_slide() {
-    // A 1 kg slide on (stiffness 100) commanded from 5 to 0 mm rings 5 mm
-    // either way at (1/2 pi) sqrt(k / m) = 50.33 Hz, in mm.
     let w = Scratch::new("dyn-effort-springs");
     let spring = w.model(
         "spring.ink",
@@ -379,9 +328,6 @@ fn a_simulations_springs_give_each_joints_following_error_and_ringing_mm_a_slide
 
 #[test]
 fn an_unpowered_peak_over_the_span_carries_the_bound_of_what_it_reads_round() {
-    // The servo arm's gate: a leaf on a plain hinge, read round over the span
-    // (its weight off the hinge averaged away). Its peak with its bound
-    // covers what each moment's own reading needs.
     let w = Scratch::new("dyn-effort-unpowered-bound");
     let f = root("examples/servo-arm-effort.ink");
     let gate = |d: &Value| by(&d["unpowered"], "coordinate", "gate.angle").clone();
@@ -401,11 +347,7 @@ fn an_integrated_state_checks_cancelled_speeds_in_its_command_history() {
     let d = w.ink(["require", &plain]).ok();
     let a = claim(&d, "speed-limits:root/a/s/output");
     assert!(a["status"] == "holds" && a["accuracy"].is_null(), "{}", pretty(a));
-    // Commanded, the servo's effort is its command clamped to its limits: it claims none.
     assert!(d["requirements"].as_array().unwrap().iter().all(|r| r["name"] != "effort-limits:root/a/s/output"), "{}", pretty(&d));
-    // The whole command becomes a plain zero in dynamics. Integration
-    // past the switch used an undefined speed. Even a later point query
-    // of the position depends on that history.
     let commanded = "(- (* 40 (- 45 swing)) (* 1.2 (diff swing t)))";
     assert!(arm.contains(commanded));
     let bad = w.model("bad.ink", &arm.replace(commanded, "(* 0 (diff (select (- (/ t 1s) 0.53125) 0 10) t))"));
@@ -421,9 +363,6 @@ fn an_integrated_state_checks_cancelled_speeds_in_its_command_history() {
 
 #[test]
 fn a_stopped_simulation_says_where_and_why_and_its_efforts_are_partial() {
-    // A PD command lifting 1 kg on a lossy lead screw comes to rest held by
-    // friction, which a simulation does not model: it stops there, and the
-    // efforts over the rest of the span read nothing.
     let w = Scratch::new("dyn-effort-stopped");
     let f = w.model(
         "lift.ink",
@@ -450,7 +389,6 @@ fn a_stopped_simulation_says_where_and_why_and_its_efforts_are_partial() {
         "{}",
         pretty(&serde_json::json!({"simulated": sim, "motion": mo}))
     );
-    // A simulation that runs its span says so too.
     let still = w.model("still.ink", &std::fs::read_to_string(&f).unwrap().replace("(lead-screw 1 0.9)", "(lead-screw 1 1)"));
     let d = w.ink(["effort", &still]).ok();
     assert!(d["simulated"]["stopped"].is_null() && n(&d["simulated"]["end"]) == 1.0 && d["motion"]["partial"] == false, "{}", pretty(&d["simulated"]));
@@ -458,10 +396,6 @@ fn a_stopped_simulation_says_where_and_why_and_its_efforts_are_partial() {
 
 #[test]
 fn a_sprung_actuators_effort_is_its_springs_as_its_claim_reads_it() {
-    // 1 kg on a slide its stiffness holds, commanded x = 100 t^2 mm from
-    // rest: rigidly it needs m a = 0.2 N; released, its spring overshoots to
-    // 2 m a = 0.4 N. ink effort gives the spring's (the claim's), the rigid
-    // demand under `rigid`.
     let w = Scratch::new("dyn-effort-sprung");
     let f = w.model(
         "sprung.ink",
@@ -477,13 +411,12 @@ fn a_sprung_actuators_effort_is_its_springs_as_its_claim_reads_it() {
     assert!((n(&c["value"]) - (n(&a["margin"]["margin"]) - n(&a["band"]))).abs() < 1e-6, "claim {} against {}", pretty(&c), pretty(&a));
     let at = w.ink(["effort", &f, "--t", "0.5"]).ok()["actuators"][0].clone();
     assert!(at["basis"] == "spring" && n(&at["effort"]) != n(&at["rigid"]["effort"]), "{}", pretty(&at));
+    let c = claim(&w.ink(["require", &f, "--t", "0.5"]).ok(), "effort-limits:root/a/c").clone();
+    assert!(at["band_kind"] == "measured" && (n(&c["value"]) - (n(&at["margin"]) - n(&at["band"]))).abs() < 1e-6, "claim {} against {}", pretty(&c), pretty(&at));
 }
 
 #[test]
 fn a_loose_motion_is_read_by_every_aggregate_and_says_partial() {
-    // A 1 um, 1 kHz vibration of 1 kg: its steps reach the budget, loose,
-    // and are read at their middles by the peak, the margin and the RMS
-    // alike (m a peaks at 39.48 N, its RMS that over sqrt 2), partial.
     let w = Scratch::new("dyn-effort-loose");
     let f = w.model(
         "loose.ink",
@@ -506,9 +439,6 @@ fn a_loose_motion_is_read_by_every_aggregate_and_says_partial() {
 
 #[test]
 fn a_sprung_drives_limit_outage_is_in_its_main_answer() {
-    // A sprung carriage's upper limit drops to 0.1 N for 0.2 ms around
-    // 0.123456 s: its spring's effort passes it there, in the main answer
-    // as under `rigid`, and the simulation says how it is stepped.
     let w = Scratch::new("dyn-effort-sprung-dip");
     let f = w.model(
         "dip.ink",
@@ -531,8 +461,6 @@ fn a_sprung_drives_limit_outage_is_in_its_main_answer() {
 
 #[test]
 fn an_rms_over_an_impulse_is_null_and_its_step_unchecked() {
-    // A step in the written motion is an impulse: its RMS is not found, so
-    // none is given (ink-dynamics' an_rms_over_an_impulse_is_refused has why).
     let w = Scratch::new("dyn-effort-impulse");
     let jump = w.model(
         "jump.ink",
@@ -547,8 +475,6 @@ fn an_rms_over_an_impulse_is_null_and_its_step_unchecked() {
 
 #[test]
 fn a_moving_body_without_mass_takes_its_own_effort_and_leaves_its_claim_unknown() {
-    // None is guessed: the effort it would change is not given, naming the body; its rate still is, and the
-    // gate's unpowered effort, which no such body is on, is what the file with the mass gives.
     let w = Scratch::new("dyn-effort-bare");
     let bare =
         w.model("bare.ink", &EFFORT.replace("(body bar (shape (move (box 20 300 10) 0 150 0)) (attr density 2.7g/cm3))", "(body bar (shape (move (box 20 300 10) 0 150 0)))"));
@@ -556,17 +482,13 @@ fn a_moving_body_without_mass_takes_its_own_effort_and_leaves_its_claim_unknown(
     let a = &d["actuators"][0];
     assert!(strs(&d["without_mass"]) == ["root/p/bar"] && s(&a["lacks"]).contains("no mass: bar (root/p/bar)") && a["peak"]["effort"].is_null(), "{}", pretty(&d));
     assert!((num(&a["peak"]["rate"]).abs() - 60.0 * std::f64::consts::PI).abs() < 1e-6, "{}", pretty(a));
-    // (At one moment: over the span the steps are chosen for the efforts given, and so differ.)
     let (d, whole) = (w.ink(["effort", &bare, "--t", "0.3"]).ok(), w.ink(["effort", &w.model("whole.ink", EFFORT), "--t", "0.3"]).ok());
-    assert!(!d["unpowered"][0]["effort"].is_null() && same(&d["unpowered"], whole["unpowered"].clone()), "{}", pretty(&d));
-    assert!(d["actuators"][0]["effort"].is_null() && !whole["actuators"][0]["effort"].is_null() && same(&d["actuators"][0]["rate"], whole["actuators"][0]["rate"].clone()));
+    assert!(!d["unpowered"][0]["effort"].is_null() && same(&d["unpowered"], &whole["unpowered"]), "{}", pretty(&d));
+    assert!(d["actuators"][0]["effort"].is_null() && !whole["actuators"][0]["effort"].is_null() && same(&d["actuators"][0]["rate"], &whole["actuators"][0]["rate"]));
     let a = w.ink(["require", &bare]).ok()["requirements"][0].clone();
     assert!(verdict(&a) == "unknown" && s(&a["unavailable"]).contains("no mass") && a["motion"]["steps"] == 0, "{}", pretty(&a));
 }
 
-/// A study's load may read what the model works out: it is a number when the study is asked, the model's at
-/// the moment of the motion where it is largest. EFFORT's pendulum hangs from a mount whose study is loaded
-/// with the pendulum's joint's reaction; nothing is typed, and the load follows the design.
 #[test]
 fn a_studys_load_reads_the_models_reaction_at_its_worst_moment() {
     let w = Scratch::new("dyn-study-load");
@@ -579,7 +501,6 @@ fn a_studys_load_reads_the_models_reaction_at_its_worst_moment() {
     );
     let file = w.model("mount.ink", &format!("{EFFORT}{mount}"));
     let pull = |d: &Value| d["loads"][0]["total"].as_array().unwrap().iter().map(|x| num(x).powi(2)).sum::<f64>().sqrt();
-    // The load is the reaction's largest size over the span, as `ink effort` reads its peak (its own steps).
     let (d, e) = (w.ink(["solve", &file, "--res", "10"]).ok(), w.ink(["effort", &file]).ok());
     let peak = e["reactions"].as_array().unwrap().iter().find(|r| r["path"] == "root/p/bar").unwrap()["peak_force"]["force"].clone();
     let peak = peak.as_array().unwrap().iter().map(|x| num(x).powi(2)).sum::<f64>().sqrt();
@@ -587,29 +508,24 @@ fn a_studys_load_reads_the_models_reaction_at_its_worst_moment() {
     let said = s(&d["run_with"]);
     assert!(said.starts_with("run with what the model works out at t = ") && said.contains("of t 0 to 2 where it is largest: load 'pin' (N) "), "{said}");
     assert!(said.contains("a larger value between them, and a smaller one in a direction the part bears worse, are not looked at"), "{said}");
-    // The bar twice as dense: twice the load, with nothing retyped.
+    let at = num(&d["solved_at_t_s"]);
+    let asked = if at > 1.0 { 0.25 } else { 1.75 };
+    let again = w.ink(["solve", &file, "--res", "10", "--t", &asked.to_string()]).ok();
+    assert!((0.0..=2.0).contains(&at) && same(&again["solved_at_t_s"], &d["solved_at_t_s"]) && pull(&again) == pull(&d), "{at}: {}", pretty(&again));
     let dense = w.model(
         "dense.ink",
         &format!("{EFFORT}{mount}").replace("(move (box 20 300 10) 0 150 0)) (attr density 2.7g/cm3)", "(move (box 20 300 10) 0 150 0)) (attr density 5.4g/cm3)"),
     );
     let twice = w.ink(["solve", &dense, "--res", "10"]).ok();
     assert!((pull(&twice) - 2.0 * pull(&d)).abs() < 1e-6 * pull(&d), "{} against {}", pull(&twice), pull(&d));
-    // The requirement answers from the same load, and says where it came from.
     let r = w.ink(["require", &file, "--name", "stiff"]).ok()["requirements"][0].clone();
-    // Its moments are the reaction's steps, as many as they need (54 on 2026-11-25, 50 since).
     let said = r["warnings"].to_string();
     assert!(said.contains("the least favourable of the ") && said.contains(" moments of the motion read") && !r["value"].is_null(), "{}", pretty(&r));
-    // What the model cannot give is refused with what is missing: here, a gravity.
     let weightless = w.model("weightless.ink", &format!("{EFFORT}{mount}").replace("(gravity 0 0 -9.81m/s2)\n", ""));
     let e = w.ink(["solve", &weightless, "--res", "10"]).err()["error"].clone();
     assert!(s(&e["message"]).contains("gravity"), "{}", pretty(&e));
 }
 
-/// A study loaded from the model answers for the whole motion, not for the one moment its load is largest: a
-/// 40 x 4 x 20 mm aluminium beam whose tip load swings from 20 N along its stiff axis to 10 N along its weak
-/// one. By hand the weak 10 N bends it 10 x 40^3 / (3 x 68900 x 106.67) = 0.029 mm, the stiff 20 N 0.0023 mm.
-/// The response is linear in the load, and every moment's load is a weighted sum of two moments': each
-/// moment's deflection is read off that sum of two runs and decided on its own, with no band.
 #[test]
 fn a_study_loaded_from_the_model_answers_for_its_worst_moment_not_its_largest_load() {
     let w = Scratch::new("dyn-study-weak");
@@ -623,23 +539,16 @@ fn a_study_loaded_from_the_model_answers_for_its_worst_moment_not_its_largest_lo
         "(require stiff (max-displacement beam < LIMIT))\n",
     );
     let asked = |limit: &str| w.ink(["require", &w.model(&format!("beam-{limit}.ink"), &beam.replace("LIMIT", limit))]).any()["requirements"][0].clone();
-    // 0.02 mm: the largest load passes it tenfold and the weak moment fails it. No.
     let r = asked("0.02mm");
     assert!(verdict(&r) == "fails estimate", "{}", pretty(&r));
     let said = r["warnings"].to_string();
     assert!(said.contains("the least favourable of the 18 moments of the motion read") && said.contains("a weighted sum of those at 2 of them"), "{said}");
-    assert!((0.025..0.031).contains(&num(&r["value"])) && r["band"].is_null(), "{}", pretty(&r));
-    // 0.05 mm: every moment is under it. Yes.
+    assert!((0.025..0.031).contains(&num(&r["value"])) && model_band(&r).is_some_and(|w| w > 0.0 && w < 1e-9), "{}", pretty(&r));
     assert!(verdict(&asked("0.05mm")) == "holds estimate");
-    // The same answer at the worst moment alone: the motion's worst is that moment's own run.
     let alone = w.ink(["require", &w.model("beam-alone.ink", &beam.replace("LIMIT", "0.02mm")), "--t-span", "0.99:1"]).any()["requirements"][0].clone();
     assert!((num(&alone["value"]) - num(&r["value"])).abs() < 0.01 * num(&r["value"]), "{} against {}", pretty(&alone), pretty(&r));
 }
 
-/// A study loaded from the model answers over a motion no better than over any part of it, by whatever
-/// decides the answer: every moment read is decided on its own (its value, the stress its claim leaves
-/// out, a buckle), and the least favourable is the answer. Three files where the whole motion said yes and
-/// a part of it did not, each beside one the same but safe, which is still a yes.
 #[test]
 fn a_motion_answers_no_better_than_any_part_of_it() {
     let w = Scratch::new("dyn-study-parts");
@@ -653,15 +562,7 @@ fn a_motion_answers_no_better_than_any_part_of_it() {
         args.extend(span.iter().flat_map(|s| ["--t-span", s]));
         w.ink(args).any()["requirements"][0].clone()
     };
-    // The less favourable the answer, the lower: a whole motion's is never above a part's.
     let rank = |r: &Value| ["fails estimate", "unknown", "holds estimate"].iter().position(|v| *v == verdict(r)).unwrap_or_else(|| panic!("{}", pretty(r)));
-    // A pressure that follows t beside the model's load: the study is another study at each moment, and no
-    // moment's answer is a sum of other moments' runs. (It bends the bar 0.57 mm at t = 0.25; summed as if
-    // it stood still, the motion read 0.059 mm.) On cells of 1: on 2 its grids read 0.06278 on 4 and 2 mm (the
-    // peak at their last node inside the bar, y = 4) and 0.06285 on 1 (on its surface), moving apart: a real
-    // difference of 1e-3, a thousand times the solver's precision, which it rightly does not settle. This test
-    // asks of a motion against its parts, not of coarse grids, so it asks on 1, where they converge: 0.06278,
-    // 0.06285 and 0.06286.
     let pressed = concat!(
         "(load wind root/lever (force 0 (* 10N (sin (* 180deg/s t))) 0))\n(def wind (reaction root/lever))\n",
         "(study bar (shape (move (box 100 10 10) 50 0 0)) (elastic (material aluminum-6061)) (fix wall (- x 0.25))\n",
@@ -674,13 +575,6 @@ fn a_motion_answers_no_better_than_any_part_of_it() {
     assert!(verdict(&whole) == "unknown" && s(&whole["unavailable"]).contains("it reads more than the model's loads change"), "{}", pretty(&whole));
     assert!(rank(&whole) <= rank(&part), "{} against {}", pretty(&whole), pretty(&part));
     assert!(verdict(&ask("pressed-still.ink", &pressed.replace("PRESSED", "0.01"), None)) == "holds estimate");
-    // A column pushed along its length only at the motion's end: it buckles there (factor 0.61), and the
-    // moment that bends it most is another. (The motion said yes on that one's 1.8 mm, its buckle unread.)
-    // On cells of 0.5 mm, its hold and its load a whole millimetre each: there the bend's three grids settle
-    // (1.77806 +- 0.00057). On the cells the study chose for it as first written (0.502 mm, held over 0.25
-    // and loaded over 0.5) they agree to 1e-4 and move apart, 1.80129, 1.80144 and 1.80163, and that leaves
-    // it unsettled before any buckle. (They read 1.797, 1.799 and 1.8005 there, converging, while each
-    // sample a bar's edge crosses was counted by one side's plane: `occupied_parts`.)
     let column = concat!(
         "(load wind root/lever (force (* PUSH (sin (* 90deg/s t))) (* 1N (cos (* 90deg/s t))) 0))\n(def wind (reaction root/lever))\n",
         "(study col (shape (move (box 200 4 4) 100 0 0)) (elastic (material aluminum-6061)) (fix wall (- x 1))\n",
@@ -692,9 +586,6 @@ fn a_motion_answers_no_better_than_any_part_of_it() {
     assert!(verdict(&whole) == "unknown" && whole["undecided"].to_string().contains("a buckle"), "{}", pretty(&whole));
     assert!(verdict(&part) == "unknown" && rank(&whole) <= rank(&part), "{} against {}", pretty(&whole), pretty(&part));
     assert!(verdict(&ask("column-light.ink", &column.replace("PUSH", "1.5N"), None)) == "holds estimate");
-    // A bar bent by 100 N, then pulled by 5180 N: the pull's stress away from the wall is the smaller, and
-    // its stress by the wall, which the claim leaves out, the larger (70.97 MPa against the bend's 66.55).
-    // (The motion read what it leaves out at the bend's moment alone.)
     let bar = concat!(
         "(load wind root/lever (force (* -5180N (max 0 (- 0 (cos (* 180deg/s t))))) (* 100N (max 0 (cos (* 180deg/s t)))) 0))\n(def wind (reaction root/lever))\n",
         "(study bar (shape (move (box 100 10 10) 50 0 0)) (elastic (material aluminum-6061)) (fix wall (- x 0.25))\n",
@@ -712,12 +603,6 @@ fn a_motion_answers_no_better_than_any_part_of_it() {
     assert!(verdict(&ask("bar-roomy.ink", &bar.replace("LIMIT", "90MPa"), None)) == "holds estimate");
 }
 
-/// What else loads a study (a typed load, gravity) is held once at every moment, not once with each of
-/// the model's loads. The same beam with 1 N typed on its tip along its weak axis, and the model's load
-/// along that axis rising to 50 N and falling back to nothing: 51 N at the worst moment with the 1 N one
-/// way and 49 N with it the other, so the two answers are as 49 to 51. (Run once per load component with
-/// the typed load still on, the 1 N the other way cancelled the component's own 1 N, every moment's
-/// bound came out the same, and the answer was a moment off the peak: 0.1290 mm for 0.1339, with no band.)
 #[test]
 fn what_else_loads_a_study_is_held_once_at_every_moment() {
     let w = Scratch::new("dyn-study-besides");
@@ -733,10 +618,56 @@ fn what_else_loads_a_study_is_held_once_at_every_moment() {
     );
     let [with, against] = ["1N", "-1N"].map(|dead| {
         let r = w.ink(["require", &w.model(&format!("beam{dead}.ink"), &beam.replace("DEAD", dead))]).any()["requirements"][0].clone();
-        assert!(verdict(&r) == "fails estimate" && r["band"].is_null(), "{dead}: {}", pretty(&r));
+        assert!(verdict(&r) == "fails estimate" && model_band(&r).is_some_and(|w| w > 0.0 && w < 1e-9), "{dead}: {}", pretty(&r));
         num(&r["value"])
     });
     assert!((0.13..0.15).contains(&with) && (against / with - 49.0 / 51.0).abs() < 0.005, "{with} and {against}");
+}
+
+fn model_band(r: &Value) -> Option<f64> {
+    r["band"]["half_widths"]["what the model gives"].as_f64()
+}
+
+const BANDED_BEAM: &str = concat!(
+    "(import \"std\")\n(gravity 0 0 0)\n(t-span 0 1s)\n(body joint (shape (box 4 4 4)) (attr material \"steel\"))\n",
+    "(assembly root (instance lever joint (at) (turn z 0)))\n",
+    "LOADS\n(def wind (reaction root/lever))\n",
+    "(study beam (shape (move (box 40 4 20) 20 0 0)) (elastic (material aluminum-6061)) (fix wall (- x 0.25))\n",
+    "  (load tip (force 0 TIP 0) (region (- 39.5 x))) (res 1))\n",
+    "(require stiff (max-displacement beam < LIMIT))\n",
+);
+
+#[test]
+fn a_moment_of_the_same_load_known_less_well_is_its_own() {
+    let w = Scratch::new("dyn-study-same-load");
+    let pair = "(* 1e12N (max 0 (- (/ t 1s) 0.5)))";
+    let loads = format!("(load wind root/lever (force 0 -10N 0))\n(load up root/lever (force 0 {pair} 0))\n(load down root/lever (force 0 (neg {pair}) 0))");
+    let asked = |loads: &str, name: &str| {
+        let src = BANDED_BEAM.replace("LOADS", loads).replace("TIP", "(nth wind 1)").replace("LIMIT", "0.05mm");
+        w.ink(["require", &w.model(name, &src)]).any()["requirements"][0].clone()
+    };
+    let steady = asked("(load wind root/lever (force 0 -10N 0))", "steady.ink");
+    assert!(verdict(&steady) == "holds estimate" && (0.025..0.031).contains(&num(&steady["value"])), "{}", pretty(&steady));
+    let r = asked(&loads, "paired.ink");
+    assert!(r["status"] == "unknown" && model_band(&r).is_some_and(|w| w > 0.01), "{}", pretty(&r));
+}
+
+#[test]
+fn a_study_load_no_sum_of_the_models_values_is_not_read_one_value_at_a_time() {
+    let w = Scratch::new("dyn-study-product");
+    let pair = "(load up root/lever (force 1e10N 0 0))\n(load down root/lever (force -1e10N 0 0))";
+    let asked = |tip: &str, pair: &str, name: &str| {
+        let loads = format!("(load wind root/lever (force 10N 10N 0))\n{pair}");
+        let src = BANDED_BEAM.replace("LOADS", &loads).replace("TIP", tip).replace("LIMIT", "2mm");
+        w.ink(["require", &w.model(name, &src)]).any()["requirements"][0].clone()
+    };
+    let product = "(+ 1N (/ (* (nth wind 0) (nth wind 1)) 1N))";
+    for (with, name) in [("", "alone.ink"), (pair, "paired.ink")] {
+        let r = asked(product, with, name);
+        assert!(r["status"] == "unknown" && s(&r["unavailable"]).contains("how far that moves the answer is not found"), "{}", pretty(&r));
+    }
+    let sum = asked("(+ (nth wind 0) (nth wind 1))", pair, "sum.ink");
+    assert!(sum["status"] == "holds" && model_band(&sum).is_some_and(|w| w > 0.05), "{}", pretty(&sum));
 }
 
 #[test]
@@ -753,8 +684,6 @@ fn an_actuator_whose_drive_reads_no_coordinate_is_refused_saying_how_to_write_on
     assert!(s(&e["message"]).contains("reads no coordinate") && s(&e["hint"]).contains("(assembly (arm (angle 0))"), "{}", pretty(&e));
 }
 
-// A 1 kg cube on a slide held by 100 N/mm rings at (1/2 pi) sqrt(k / m),
-// 50.33 Hz; no gravity is needed.
 const MODES: &str = concat!(
     "(import \"std\")\n(body b (shape (box 100 100 100)) (attr density 1g/cm3))\n",
     "(assembly (axis (s 0)) (instance b b (at) (slide x s) (stiffness 100N/mm)))\n",
@@ -773,8 +702,8 @@ fn modes_give_a_mass_on_a_spring_its_natural_frequency_and_the_spring() {
         m.as_array().is_some_and(|x| x.len() == 1)
             && s(&d["method"]).contains("linearised")
             && close(n(&m[0]["frequency"]), want, 2e-2)
-            && same(&m[0]["moves"], serde_json::json!([{"joint": "root/a/b", "motion": 1, "energy": 1}]))
-            && same(&d["pose"], serde_json::json!([{"name": "a.s", "value": 5}]))
+            && same(&m[0]["moves"], &serde_json::json!([{"joint": "root/a/b", "motion": 1, "energy": 1}]))
+            && same(&d["pose"], &serde_json::json!([{"name": "a.s", "value": 5}]))
             && d["springs"].as_array().is_some_and(|x| x.len() == 1)
             && sp["what"] == "joint root/a/b"
             && n(&sp["stiffness"]) == 100.0
@@ -790,7 +719,6 @@ fn modes_give_a_mass_on_a_spring_its_natural_frequency_and_the_spring() {
 
 #[test]
 fn modes_where_nothing_states_a_stiffness_are_refused_saying_how_to_give_one() {
-    // (The refusal itself is modes.rs a_joint_held_by_its_stiffness_rings_and_nothing_held_is_refused; here, its hint.)
     let w = Scratch::new("dyn-modes-unheld");
     let f = w.model("modes-unheld.ink", &MODES.replace(" (stiffness 100N/mm)", ""));
     let e = w.ink(["effort", &f, "--modes"]).err()["error"].clone();
@@ -798,8 +726,33 @@ fn modes_where_nothing_states_a_stiffness_are_refused_saying_how_to_give_one() {
 }
 
 #[test]
+fn a_root_an_import_defines_moves_its_actuators_under_the_callers_gravity() {
+    let w = Scratch::new("dyn-effort-imported-root");
+    w.model(
+        "slide.ink",
+        "(import \"std\")\n(body weight (shape (box 100 100 100)) (attr density 1g/cm3))\n\
+         (assembly (lift (height 0)) (instance weight weight (at) (slide z height) (effort-limits -2N 2N)))\n",
+    );
+    w.model("mount.ink", "(import \"slide.ink\" as s)\n(assembly (mount (pos 0)) (instance lift (s.lift pos)))\n(assembly root (instance mount (mount 0)))\n");
+    w.model("again.ink", "(import \"mount.ink\")\n");
+    let world = "(gravity 0 0 -9.81m/s2)\n(t-span 0 1s)\n";
+    for (tag, imports, target) in [
+        ("own", "(import \"mount.ink\" as m)\n(assembly root (instance mount (m.mount 0)))\n", "root"),
+        ("inherited", "(import \"mount.ink\")\n", "root"),
+        ("inherited-twice", "(import \"again.ink\")\n", "root"),
+        ("namespaced", "(import \"mount.ink\" as m)\n", "m.root"),
+    ] {
+        let f = w.model(&format!("{tag}.ink"), &format!("{imports}{world}"));
+        let d = w.ink(["effort", &f, "--target", target]).ok();
+        let lift = by(&d["actuators"], "path", &format!("{target}/mount/lift/weight"));
+        let coordinate = by(&d["coordinates"], "name", "mount.pos");
+        assert!(close(n(&lift["peak"]["effort"]), 9.81, 1e-9) && close(n(&lift["margin"]["margin"]), -7.81, 1e-9), "{tag}: {}", pretty(&d));
+        assert!(close(n(&coordinate["peak"]["effort"]), 9.81, 1e-9), "{tag}: {}", pretty(&d));
+    }
+}
+
+#[test]
 fn a_parts_stepper_is_held_by_the_stiffness_its_file_states_where_it_states_it() {
-    // 17HS19-2004S1's 0.59 N m x 50 teeth, stated in the imported fixture.
     let w = Scratch::new("dyn-modes-stepper");
     let held = w.model(
         "modes-stepper.ink",
@@ -827,9 +780,6 @@ fn a_parts_stepper_is_held_by_the_stiffness_its_file_states_where_it_states_it()
 
 #[test]
 fn a_reaction_claim_reads_in_a_turning_frame_i_alpha_plus_omega_cross_i_omega() {
-    // P9's plate turning about its diagonal, spinning up: a claim reads its
-    // reaction in its own (moving) frame, against omega x I omega + I alpha
-    // at the inertia ink measures.
     let w = Scratch::new("dyn-reaction-plate");
     let f = w.model(
         "plate.ink",
@@ -848,8 +798,6 @@ fn a_reaction_claim_reads_in_a_turning_frame_i_alpha_plus_omega_cross_i_omega() 
     let iu: Vec<f64> = (0..3).map(|a| (0..3).map(|b| n(&i[a][b]) * u[b]).sum()).collect();
     let cross = [u[1] * iu[2] - u[2] * iu[1], u[2] * iu[0] - u[0] * iu[2], u[0] * iu[1] - u[1] * iu[0]];
     let want: Vec<f64> = (0..3).map(|k| 1e-6 * (50.0 * iu[k] + 100f64.powi(2) * cross[k])).collect();
-    // Each holds over the band its inertia's proven bounds give it; its value is read with the
-    // claim turned (failing over all of its band, it answers the value itself).
     let d = w.ink(["require", &f]).ok();
     let mz = claim(&d, "mz");
     assert!(
@@ -865,9 +813,6 @@ fn a_reaction_claim_reads_in_a_turning_frame_i_alpha_plus_omega_cross_i_omega() 
     assert!(got.iter().zip(&want).all(|(g, w)| close(*g, *w, 1e-6)), "got {got:?}, want {want:?}");
 }
 
-/// An arm on a base swinging a block that rides its tip frame, a payload
-/// load at the tip, swung through 60 degrees with this period; a claim that
-/// the floor's zero-moment point stays on the foot.
 fn arm(period: f64) -> String {
     format!(
         concat!(
@@ -892,7 +837,7 @@ fn effort_gives_each_joints_reaction_carrying_what_rides_it_and_the_load_on_it()
     let d = w.ink(["effort", &slow, "--t", "0"]).ok();
     let paths: Vec<&str> = d["reactions"].as_array().unwrap().iter().map(|x| s(&x["path"])).collect();
     let (link_r, root_r) = (by(&d["reactions"], "path", "root/a/link"), by(&d["reactions"], "path", "root"));
-    let (block, link) = (7.85e-3 * 8000.0 * 1e-3, 2.7e-3 * 15000.0 * 1e-3); // kg
+    let (block, link) = (7.85e-3 * 8000.0 * 1e-3, 2.7e-3 * 15000.0 * 1e-3);
     let om = 60f64.to_radians() * 2.0 * PI / 4.0;
     assert!(
         paths == ["root", "root/a/link"]
@@ -903,8 +848,6 @@ fn effort_gives_each_joints_reaction_carrying_what_rides_it_and_the_load_on_it()
         "{}",
         pretty(&d["reactions"])
     );
-    // Over the span: each reaction where its force and its moment are
-    // largest, with the whole wrench there.
     let fast = w.model("fast.ink", &arm(0.4));
     let d = w.ink(["effort", &fast]).ok();
     let pk = by(&d["reactions"], "path", "root/a/link");
@@ -914,10 +857,6 @@ fn effort_gives_each_joints_reaction_carrying_what_rides_it_and_the_load_on_it()
 
 #[test]
 fn the_zero_moment_point_stays_on_the_foot_slowly_not_fast_nor_lifted() {
-    // Tipping (std zmp): the floor's zero-moment point within the footprint
-    // over the motion. The slow swing stands, an estimate; the fast one
-    // throws it past the foot's edge, with the moment and how far; lifted
-    // off its support (the floor pulls up), it is at infinity.
     let w = Scratch::new("dyn-reaction-zmp");
     let slow = w.model("slow.ink", &arm(4.0));
     let fast = w.model("fast.ink", &arm(0.4));
@@ -940,8 +879,6 @@ fn an_imported_files_reaction_claim_is_answered_in_that_file_not_here() {
 
 #[test]
 fn a_reaction_its_claims_would_refuse_has_no_numbers_saying_why() {
-    // An unpowered hinge moves what top carries; a ground half-space is not
-    // proven bounded. Each refuses top's reaction, not the arm's joint's.
     let w = Scratch::new("dyn-reaction-refused");
     let gate = w.model(
         "gate.ink",
@@ -963,25 +900,17 @@ fn a_reaction_its_claims_would_refuse_has_no_numbers_saying_why() {
 
 #[test]
 fn a_reaction_names_what_moves_with_its_joint_unseparated() {
-    // A block moving with the link but not placed on its frames: the
-    // joint's reaction (moves_with) and a claim on it (its notes) name it.
     let w = Scratch::new("dyn-reaction-loose");
     let loose = arm(4.0).replace("(instance block block (frame-of link tip))", "(instance block block (at (move 150 0 100) (rot-y theta)))");
     let f = w.model("loose.ink", &loose);
     let r = w.ink(["effort", &f, "--t", "0.5"]).ok()["reactions"].clone();
     assert!(strs(&by(&r, "path", "root/a/link")["moves_with"]) == ["root/a/block"] && by(&r, "path", "root").get("moves_with").is_none(), "{}", pretty(&r));
-    // Its push on the link is summed in, undetermined: a claim on the
-    // reaction is unknown, saying so, never a hold on the sum.
     let g = w.model("loose-claim.ink", &(loose + "(require link-fz (value (nth (reaction root/a/link) 2) > 0))\n"));
     let c = claim(&w.ink(["require", &g]).ok(), "link-fz").clone();
     assert!(verdict(&c) == "unknown" && s(&c["unavailable"]).contains("root/a/block") && s(&c["unavailable"]).contains("moves_with"), "{}", pretty(&c));
 }
 
-/// A slider-crank:
-/// 600 rpm, a 200 N gas load, its motor limited to 9150 N mm. Its peak
-/// demand is 9169.65 N mm (a 4000-point energy balance) between the
-/// moments the steps measure (9102.27 at the best of them): the peak is
-/// found where the effort turns back, and the claim fails.
+// Analytical energy-balance peak: 9169.65 N mm.
 const SLIDER_TIGHT: &str = r#"(import "std")
 (gravity 0 0 0)
 (t-span 0 0.1s)
@@ -1006,18 +935,11 @@ fn a_peak_between_the_steps_is_found_where_the_effort_turns_back() {
     let w = Scratch::new("dyn-slider-peak");
     let f = w.model("tight.ink", SLIDER_TIGHT);
     let peak = n(&w.ink(["effort", &f]).ok()["actuators"][0]["peak"]["effort"]);
-    // As large pushing as pulling: the earlier of the two is shown.
     assert!(close(peak.abs(), 9169.65, 1e-6), "the peak {peak} against 9169.65");
     let c = claim(&w.ink(["require", &f]).ok(), "effort-limits:root/m/crank").clone();
     assert!(c["status"] == "fails" && n(&c["value"]) < -19.0, "the 9150 N mm limit: {}", pretty(&c));
 }
 
-/// A gearbox of two
-/// spur meshes, 9:1, lifting an arm at constant speed at t = 1. At 0.5 a
-/// mesh the motor gives the ideal torque over 0.5 x 0.5 (350.1 N mm, not
-/// the 3 times a sum of each stage's loss gives), so a 300 N mm limit
-/// fails; lowering, the load drives the motor through both, which brakes
-/// 0.25 of the ideal (4.55 N mm, not 0).
 const GEARBOX: &str = r#"(import "std")
 (gravity 0 -9.81m/s2 0)
 (t-span 0 2s)
@@ -1044,15 +966,9 @@ const GEARBOX: &str = r#"(import "std")
 (assembly root (instance g (box9 DRIVE)))
 "#;
 
-/// Each stage's tooth force is what passes through it, the losses of the
-/// stages it drives among it: lifting, the first mesh carries the second's
-/// loss, 1 / 0.5 of its ideal tooth force, and the second its ideal one;
-/// lowering, the load drives the second through 0.5 and the first through
-/// 0.5 again, 0.5 and 0.25 of their ideal tooth forces.
 #[test]
 fn losses_of_stages_in_series_multiply_either_way_power_flows() {
     let w = Scratch::new("dyn-gearbox-stages");
-    // The actuator's effort, and each mesh's tooth force (its loaded flank).
     let effort = |name: &str, e: &str, drive: &str| {
         let f = w.model(name, &GEARBOX.replace(" E)", &format!(" {e})")).replace("DRIVE", drive));
         let d = w.ink(["effort", &f, "--t", "1"]).ok();
@@ -1074,10 +990,6 @@ fn losses_of_stages_in_series_multiply_either_way_power_flows() {
     assert!(c["status"] == "fails" && close(n(&c["value"]), 300.0 - lossy_up, 1e-9), "the 300 N mm limit: {}", pretty(&c));
 }
 
-/// The same gearbox with a mesh written output-first: each mesh 0.5 both
-/// ways (a gear mesh's EB is its E), so the same gearbox. Its loss is
-/// charged at the end power enters, whichever end is written first:
-/// lifting 350.1 N mm, lowering 4.55, as written input-first.
 #[test]
 fn a_mesh_written_output_first_is_charged_where_power_enters() {
     let w = Scratch::new("dyn-gearbox-reversed");
@@ -1098,12 +1010,6 @@ fn a_mesh_written_output_first_is_charged_where_power_enters() {
     }
 }
 
-/// A four-bar, its
-/// rocker placed by a formula of the crank's angle, as the catalog's
-/// linkages are, a 50 N push on the coupler. The rocker's reaction is its
-/// whole balance (0.26 N), not the 23 N its pivot carries through the
-/// coupler's pin, which no joint declares: the claim is unknown, naming
-/// the coupler, on a formula's placement and on a joint's alike.
 const FOUR_BAR_PIN: &str = r#"(import "std")
 (gravity 0 -9.81m/s2 0)
 (t-span 0 1s)
@@ -1132,10 +1038,6 @@ const FOUR_BAR_PIN: &str = r#"(import "std")
 (require pivot-d (value (len2 (nth d 0) (nth d 1)) < 5N))
 "#;
 
-/// The four-bar with its rocker placed in the root by the same formula
-/// written in t, not the crank's coordinate: no joint or actuator moves or
-/// holds it, so its reaction is unknown, and the crank's effort, which no
-/// longer counts it, says so.
 #[test]
 fn a_part_placed_by_t_through_no_coordinate_is_held_by_nothing_declared() {
     let w = Scratch::new("dyn-four-bar-pin-t");
@@ -1183,9 +1085,6 @@ fn a_linkages_pivot_reaction_summing_its_pins_push_is_unknown() {
 fn a_carriages_share_says_where_its_slides_drive_pulls_unless_a_belt_is_coupled() {
     let w = Scratch::new("dyn-reaction-carriage");
     let car = fixture("dynamics/carriage.ink");
-    // Its share of its slide's reaction rests on where the slide's drive
-    // pulls, which no part named says: its claim says so. (The value is
-    // ink-dynamics' a_rail_carriage_under_an_offset_load_by_hand.)
     let f = w.model(
         "carriage.ink",
         &format!(
@@ -1202,17 +1101,9 @@ fn a_carriages_share_says_where_its_slides_drive_pulls_unless_a_belt_is_coupled(
     );
     let c = claim(&w.ink(["require", &f, "--t", "0.25"]).ok(), "static").clone();
     assert!(verdict(&c) == "holds estimate" && notes_have(&c, &["slide's drive is taken along its axis"]), "{}", pretty(&c));
-    // Its value, the claim turned (it holds over its masses' band, and answers that band's edge).
     let raw = w.model("carriage-turned.ink", &std::fs::read_to_string(&f).unwrap().replace("< 0.5))", "> 0.5))"));
     let c = claim(&w.ink(["require", &raw, "--t", "0.25"]).any(), "static").clone();
     assert!(close(n(&c["value"]), 1471.5 / 38220.0, 1e-6), "{}", pretty(&c));
-    // Tied by a belt related as a coupling (0.95), 20 mm above it, a 100 N
-    // push driving it along, the carriage holds the belt's line, and its
-    // claim no longer says where the drive pulls. Power enters the belt at
-    // the carriage: the belt passes 0.95 of it, 95 N, to the drum, whose
-    // joint passes the 950 N mm its effort brakes; the other 5 N is the
-    // belt's friction on the carriage, paired with the drum on its axis 30
-    // mm up: 95 x 20 + 5 x 30 = 2050 N mm of pitch.
     let b = w.model(
         "carriage-belt.ink",
         &format!(
@@ -1249,7 +1140,6 @@ fn a_carriages_share_says_where_its_slides_drive_pulls_unless_a_belt_is_coupled(
     );
 }
 
-/// A disc spinning off-balance (a hole 30 mm out) at 100 rev/s.
 const DISC: &str = concat!(
     "(import \"std\")\n(gravity 0 0 -9.81m/s2)\n(t-span 0 1s)\n",
     "(body disc (shape (subtract (cylinder-z 50 10) (move (cylinder-z 5 20) 30 0 0))) (attr density 7.85g/cm3))\n",
@@ -1259,13 +1149,11 @@ const DISC: &str = concat!(
 
 #[test]
 fn a_reaction_over_the_span_read_with_a_group_round_gives_the_bound_of_its_departure() {
-    // Read at the efforts' steps with the disc at rest, round, within its
-    // bound: m e w^2 on the force.
     let w = Scratch::new("dyn-reaction-disc");
     let f = w.model("disc.ink", DISC);
     let d = w.ink(["effort", &f]).ok();
     let r = by(&d["reactions"], "path", "root/s/disc");
-    let m = 7.85e-3 * PI * 25.0 * 10.0 * 30.0 * (2.0 * PI * 100.0f64).powi(2) * 1e-6; // N: the hole's m e w^2
+    let m = 7.85e-3 * PI * 25.0 * 10.0 * 30.0 * (2.0 * PI * 100.0f64).powi(2) * 1e-6;
     assert!(close(n(&r["bound"]["force"]), m, 0.02) && n(&r["bound"]["moment"]) > 0.0 && r.get("units").is_none(), "want {m}: {}", pretty(r));
 }
 
@@ -1285,10 +1173,6 @@ fn a_reaction_or_load_lacking_what_it_rests_on_is_refused_naming_it() {
     assert!(s(&e["message"]).contains("force") && s(&e["hint"]).contains("(load NAME PATH"), "a load of nothing: {}", pretty(&e));
 }
 
-/// A joint is an actuator by `(actuator)` or `(actuator LO HI)` as by `(effort-limits LO HI)`: its effort is
-/// worked out the same, and with LO HI the solver knows what it can give (its margin), but nothing is claimed
-/// of it, and a design that asks nothing is asked nothing. (A catalog motor whose torque is a rating of the
-/// part writes it: the rating is the one thing asked.)
 #[test]
 fn an_actuator_stating_no_limit_is_worked_out_and_claims_nothing() {
     let w = Scratch::new("dyn-actuator");
@@ -1296,14 +1180,12 @@ fn an_actuator_stating_no_limit_is_worked_out_and_claims_nothing() {
     let f = w.model("actuator.ink", &EFFORT.replace("(effort-limits -150N*mm 150N*mm)", "(actuator)"));
     let d = w.ink(["effort", &f]).ok();
     let (a, b) = (&d["actuators"][0], &limited["actuators"][0]);
-    // The steps that find a limit's crossing are the limited one's alone: the two read the peak at their own moments.
     assert!(a["path"] == "root/p/bar" && close(n(&a["peak"]["effort"]), n(&b["peak"]["effort"]), 1e-3) && close(n(&a["rms"]), n(&b["rms"]), 1e-2), "{}\n{}", pretty(a), pretty(b));
     assert!(n(&b["margin"]["margin"]) < 0.0 && a["margin"].is_null(), "{}\n{}", pretty(a), pretty(b));
     let asked = w.ink(["require", &f]).ok();
     assert!(asked["requirements"].as_array().unwrap().is_empty() && s(&asked["nothing_required"]).starts_with("nothing was asked"), "{}", pretty(&asked));
     let check = w.ink(["check", &w.model("still.ink", &EFFORT.replace("(effort-limits -150N*mm 150N*mm)", "(actuator)").replace("(gravity 0 0 -9.81m/s2)\n", "")), "--load"]).ok();
     assert!(check["not_checked"].is_null() || strs(&check["not_checked"]).is_empty(), "{}", pretty(&check));
-    // With what it can give: the limited one's margin and steps, to the digit, and still no claim.
     let g = w.model("gives.ink", &EFFORT.replace("(effort-limits -150N*mm 150N*mm)", "(actuator -150N*mm 150N*mm)"));
     let d = w.ink(["effort", &g]).ok();
     assert!(d["actuators"][0]["margin"] == b["margin"] && d["actuators"][0]["peak"] == b["peak"], "{}\n{}", pretty(&d["actuators"][0]), pretty(b));
@@ -1312,9 +1194,6 @@ fn an_actuator_stating_no_limit_is_worked_out_and_claims_nothing() {
     assert!(s(&e["message"]).starts_with("usage: (actuator [LO HI])"), "{}", pretty(&e));
 }
 
-/// A load's name is its own, its point may be written as an instance's place is, and `ink check` lists what
-/// the design applies: the load stated twice (by a pasted line) was summed, doubling a motor's torque with
-/// nothing said.
 #[test]
 fn a_load_is_stated_once_and_listed() {
     let w = Scratch::new("dyn-load-once");
@@ -1322,22 +1201,18 @@ fn a_load_is_stated_once_and_listed() {
     let twice = w.model("twice.ink", &arm(4.0).replace(at_tip, &format!("{at_tip}\n{at_tip}")));
     let e = w.ink(["check", &twice]).err()["error"].clone();
     assert!(s(&e["message"]).contains("the load 'payload' is already stated, at line 12") && s(&e["hint"]).contains("one load, one name"), "{}", pretty(&e));
-    // A still point, as the reference writes it: the same torque as the frame it coincides with at t = 0.
     let effort = |name: &str, text: String| n(&w.ink(["effort", &w.model(name, &text), "--t", "0"]).ok()["actuators"][0]["effort"]);
     let (moving, still) = (effort("tip.ink", arm(4.0)), effort("still.ink", arm(4.0).replace("(at (frame-of root/a/link tip))", "(at (move 150 0 100))")));
     assert!(close(moving, still, 1e-9) && moving.abs() > 100.0, "{moving} {still}");
     let d = w.ink(["check", &w.model("listed.ink", &arm(4.0)), "--load"]).ok();
-    assert!(same(&d["gravity"], serde_json::json!([0, 0, -9.81])) && d["supports"].as_array().unwrap().is_empty(), "{}", pretty(&d));
+    assert!(same(&d["gravity"], &serde_json::json!([0, 0, -9.81])) && d["supports"].as_array().unwrap().is_empty(), "{}", pretty(&d));
     assert!(
-        same(&d["loads"], serde_json::json!([{"name": "payload", "on": "root/a/link", "force_N": [0, 0, -0.981], "torque_Nmm": [0, 0, 0], "line": 12}])),
+        same(&d["loads"], &serde_json::json!([{"name": "payload", "on": "root/a/link", "force_N": [0, 0, -0.981], "torque_Nmm": [0, 0, 0], "line": 12}])),
         "{}",
         pretty(&d["loads"])
     );
 }
 
-/// What holds a joint's load is said by a form, `(supports PATH S ...)`: at the top level with paths from root,
-/// or in an assembly with its own instances'. Either is the division `(reaction PATH (by S ...))` reads, listed
-/// by `ink check`; and a pose held at an assembly's default arguments is a pose, as one written `(arm 0)` is.
 #[test]
 fn supports_are_named_by_a_form_and_a_default_pose_is_a_pose() {
     let w = Scratch::new("dyn-supports");
@@ -1345,19 +1220,17 @@ fn supports_are_named_by_a_form_and_a_default_pose_is_a_pose() {
     std::fs::write(w.join("slider-loads.json"), include_str!("../../../examples/slider-loads.json")).unwrap();
     let named = serde_json::json!([{"reaction": "root/s/c", "by": ["root/s/c"]}, {"reaction": "root/s/pan", "by": ["root/s/ba", "root/s/bb", "root/s/th"]}]);
     let listed = |name: &str, text: &str| w.ink(["check", &w.model(name, text), "--load"]).ok()["supports"].clone();
-    assert!(same(&listed("as-written.ink", slider), named.clone()), "{}", pretty(&listed("as-written.ink", slider)));
-    // The pan's supports said at the top level, or via (reaction ... (by ...)), instead of inside slider.
+    assert!(same(&listed("as-written.ink", slider), &named), "{}", pretty(&listed("as-written.ink", slider)));
     let unread = slider.replace("\n  (supports pan ba bb th))", ")");
     assert_ne!(unread, slider);
     assert!(!unread.contains("(supports "), "{unread}");
     let top = format!("{unread}(supports root/s/pan root/s/ba root/s/bb root/s/th)\n");
-    assert!(same(&listed("top.ink", &top), named.clone()), "{}", pretty(&listed("top.ink", &top)));
+    assert!(same(&listed("top.ink", &top), &named), "{}", pretty(&listed("top.ink", &top)));
     let by_expr = format!("{unread}(def pan (reaction root/s/pan (by root/s/ba root/s/bb root/s/th)))\n");
-    assert!(same(&listed("by-expr.ink", &by_expr), named), "{}", pretty(&listed("by-expr.ink", &by_expr)));
+    assert!(same(&listed("by-expr.ink", &by_expr), &named), "{}", pretty(&listed("by-expr.ink", &by_expr)));
     let e = w.ink(["check", &w.model("alone.ink", &format!("{unread}(supports root/s/pan)\n"))]).err()["error"].clone();
     assert!(s(&e["message"]).contains("supports names the parts that hold it") && s(&e["hint"]).starts_with("(supports PATH S ...)"), "{}", pretty(&e));
 
-    // EFFORT's pendulum takes its angle as an argument with a default: placed by name alone it is held there.
     let held = w.model("held.ink", &EFFORT.replace("(instance p (pendulum (* 60 (sin (* 180deg/s t)))))", "(instance p pendulum)"));
     let (d, written) = (
         w.ink(["effort", &held, "--t", "0"]).ok(),
@@ -1370,9 +1243,37 @@ fn supports_are_named_by_a_form_and_a_default_pose_is_a_pose() {
     );
 }
 
-/// A reaction's bound is written as computed (ink_lang::command::n): to 10
-/// digits it read 72.9885294 N for 72.98852940421851 N, below the bound it
-/// bounds.
+#[test]
+fn a_couplings_tensions_over_the_span_give_the_bound_of_a_departure_read_round() {
+    let w = Scratch::new("dyn-coupling-bound");
+    let f = w.model(
+        "belt.ink",
+        &format!(
+            r#"(import "std") (gravity 0 -9.81m/s2 0) (t-span 0 1s) (import "{ROOT}/tests/fixtures/dynamics/bearing.ink" as brg)
+(body rotor (shape (cylinder-z 4 30)) (attr density 7.85g/cm3))
+(body disc (shape (cylinder-z 20 6)) (attr density 2.7g/cm3))
+(body holed (shape (subtract (cylinder-z 20 6) (move (cylinder-z 6 10) 12 0 0))) (attr density 7.85g/cm3))
+(body shaft (shape (move (cylinder-z 4 120) 0 0 60)) (attr density 7.85g/cm3))
+(assembly (motor (a 0))
+  (instance rotor rotor (at) (turn z a) (effort-limits -4000N*mm 4000N*mm))
+  (instance pulley disc (at (move 0 0 110) (frame-of rotor))))
+(assembly spindle (instance shaft shaft) (instance pulley holed (at (move 0 0 110))))
+(assembly (drive (a 0))
+  (instance m (motor a))
+  (instance b1 brg.bearing (at (move 100 0 10)))
+  (instance b2 brg.bearing (at (move 100 0 70)))
+  (instance s spindle (at (move 100 0 0)) (turn z a))
+  (relate m/pulley s/pulley (belt-drive 20 20 100N 0.85)))
+(assembly root (instance d (drive (* 36000 (/ t 1s)))))"#
+        ),
+    );
+    let d = w.ink(["effort", &f]).ok();
+    let c = &d["couplings"][0];
+    let moment = 7.85e-3 * PI * 36.0 * 6.0 * 12.0 * 9.81e-3;
+    let band = 2.0 * moment * 1.15 / 40.0;
+    assert!(close(n(&c["bound"]), band, 0.1) && n(&c["bound"]) >= band * (1.0 - 1e-6), "want {band}: {}", pretty(c));
+}
+
 #[test]
 fn a_reactions_bound_is_written_exactly() {
     let w = Scratch::new("dyn-reaction-bound");
@@ -1427,6 +1328,50 @@ fn unchecked_effort_limits_prevent_a_guarantee() {
     assert_eq!(missing["counts"], serde_json::json!({"not settled": 1}));
     let collision = w.model("duplicate.ink", &format!(r#"(import "motor.ink") (require {limit} (value 1 > 0))"#));
     assert!(s(&w.ink(["require", &collision]).err()["error"]["message"]).contains(limit));
+}
+
+#[test]
+fn unplaced_effort_limits_are_listed_where_declared() {
+    let w = Scratch::new("unplaced-effort");
+    let axis = "(gravity 0 0 -9.81m/s2) (body block (shape (max (- (abs x) 1) (- (abs y) 1) (- (abs z) 1))) (attr density 1g/cm3))
+        (assembly (axis (position 0)) (instance block block (at) (slide x position) (effort-limits -1N 1N)))";
+    let listed = |check: &Value| -> Vec<String> {
+        check["effort_limits_not_placed"]
+            .as_array()
+            .map_or(vec![], |rows| rows.iter().map(|r| format!("{}/{} {}", s(&r["assembly"]), s(&r["instance"]), s(&r["declared_at"]))).collect())
+    };
+    let alone = w.model("axis.ink", axis);
+    let check = w.ink(["check", &alone, "--load"]).ok();
+    let rows = listed(&check);
+    assert!(rows.len() == 1 && rows[0].starts_with("axis/block ") && rows[0].ends_with("axis.ink:2"), "{check}");
+    assert!(check.get("not_checked").is_none() && check["requirements"].as_array().is_none_or(Vec::is_empty), "{check}");
+    let beside = w.model(
+        "beside.ink",
+        &format!(
+            "{axis}\n(assembly spare (instance b block (at) (slide x 0) (effort-limits -2N 2N)) (instance x (axis 2)) (instance y (axis 5)))\n\
+             (assembly root (instance a (axis 0)) (instance c (axis 5)))"
+        ),
+    );
+    let check = w.ink(["check", &beside, "--load"]).ok();
+    let mut rows = listed(&check);
+    rows.sort();
+    assert!(rows.len() == 2 && rows[0].starts_with("spare/b ") && rows[0].ends_with("beside.ink:3"), "{check}");
+    assert!(rows[1].starts_with("spare/x/block ") && rows[1].ends_with("beside.ink:2"), "{check}");
+    let claims: Vec<&str> = check["requirements"].as_array().unwrap().iter().map(|c| s(&c["name"])).collect();
+    assert_eq!(claims, ["effort-limits:root/a/block", "effort-limits:root/c/block"]);
+    let asymmetric = w.model("asymmetric.ink", &format!("{axis}\n(assembly spare (instance x (axis 0)))\n(assembly root (instance a (axis 2)))"));
+    let check = w.ink(["check", &asymmetric, "--load"]).ok();
+    let rows = listed(&check);
+    assert!(rows.len() == 1 && rows[0].starts_with("axis/block ") && rows[0].ends_with("asymmetric.ink:2"), "{check}");
+    let wrapped = w.model("wrapped.ink", &format!("{axis}\n(assembly (wrapper (p 0)) (instance x (axis p)))\n(assembly root (instance a (wrapper 2)))"));
+    let check = w.ink(["check", &wrapped, "--load"]).ok();
+    assert!(check.get("effort_limits_not_placed").is_none(), "{check}");
+    let wrapped_nondefault = w.model("wrapped_nondefault.ink", &format!("{axis}\n(assembly (wrapper (p 1)) (instance x (axis p)))\n(assembly root (instance a (wrapper 2)))"));
+    let check = w.ink(["check", &wrapped_nondefault, "--load"]).ok();
+    assert!(check.get("effort_limits_not_placed").is_none(), "{check}");
+    let importer = w.model("importer.ink", r#"(import "axis.ink" as m) (assembly spare (instance a (m.axis 5))) (require control (value 1 > 0))"#);
+    let check = w.ink(["check", &importer, "--load"]).ok();
+    assert!(check.get("effort_limits_not_placed").is_none(), "{check}");
 }
 
 #[test]
@@ -1521,17 +1466,12 @@ fn a_simulated_coordinate_requires_density_valid_through_its_motion() {
     assert_eq!(bad["requirements"][1]["status"], "fails");
     let good = w.ink(["require", &design("2.7g/cm3")]).any();
     assert_eq!(good["requirements"][0]["status"], "holds");
-    // Its value the worst over what its measured mass moves it by (at most the 2% a mass is measured to).
     let v = n(&good["requirements"][0]["value"]);
     assert!(v > 18.5185 - 0.001 && v < 18.5185 * 1.02, "{v}");
 }
 
 #[test]
 fn a_model_steps_the_whole_motion_so_an_estimates_condition_is_shown_over_all_of_it() {
-    // A slide driven by an estimate that applies before 0.25 s only, over a
-    // motion of 1 s: the model reads the drive at every step, whatever the
-    // moment asked, so there is none. The whole-span RMS was a yes asked at
-    // t = 0.1 and unknown at t = 0.5.
     let sc = Scratch::new("effort-estimate-span");
     let src = r#"(import "std")
 (gravity 0 -9.81m/s2 0)
@@ -1555,12 +1495,6 @@ fn a_model_steps_the_whole_motion_so_an_estimates_condition_is_shown_over_all_of
 
 #[test]
 fn a_simulated_part_is_shown_clear_between_the_simulations_steps() {
-    // A block let fall from rest, its drop simulated, passes a 0.2 mm wall
-    // 600 mm down at 3.4 m/s: it is in the wall for 0.6 ms, between two of
-    // the simulation's steps (16 ms apart), and every step's middle is
-    // clear. Each step is asked with t ranged over it, the block moving as
-    // the simulation says it does about that moment: a no. With the wall
-    // out of its way every step is shown, and the estimate stands.
     let sc = Scratch::new("simulated-between");
     let src = r#"(import "std")
 (gravity 0 -9.81m/s2 0)
@@ -1581,17 +1515,6 @@ fn a_simulated_part_is_shown_clear_between_the_simulations_steps() {
 
 #[test]
 fn a_band_on_what_the_model_gives_is_carried_into_a_study_loaded_with_it() {
-    // A 188 kg block spun at 100 rev/s about its middle, a box turned 17 degrees in its own frame: it
-    // repeats every half turn about its spin (|x| and |y| of its own turned axes), so its centre is on
-    // the axis exactly and its reaction is its weight within what its mass is known to. A post loaded
-    // with it deflects 0.0006 mm under the weight, and that band is carried into the answer by the
-    // post's response to each of the reaction's values alone: with room (under 1 mm) and under
-    // 0.005 mm, the claim holds, an estimate. (Measured round within its measure instead, its centre
-    // known to 0.8 mm, an imbalance under that would add 6e4 N at its spin, and the band up to 1.29
-    // mm left both not settled.) No band is dropped for its size, and none leaves a study with no
-    // answer. (On cells of 2.5:
-    // on 5, its grids read 5.392e-4, 5.536e-4 and 5.541e-4 mm at the post's top, which the grids' rule
-    // takes as moving apart; its coarsest grid settled only while it read the top a node short, 5.017e-4.)
     let sc = Scratch::new("study-carries-band");
     let src = r#"(import "std")
 (gravity 0 0 -9.81m/s2)
@@ -1615,9 +1538,6 @@ fn a_band_on_what_the_model_gives_is_carried_into_a_study_loaded_with_it() {
 #[test]
 fn a_failing_effort_limits_row_agrees_with_effort_on_the_worst_margin() {
     let sc = Scratch::new("dyn-effort-worst-witness");
-    // Box pendulum (exact measured mass) and cylinder pendulum (banded measured mass):
-    // both fail well before their peak at t = 0.5 s, and `ink require` must report the
-    // worst margin over the span (matching `ink effort`), not the first failing moment.
     for (name, shape) in [("box", "(move (box 20 300 10) 0 150 0)"), ("cyl", "(move (rotate-x (cylinder-z 8 300) 90) 0 150 0)")] {
         let f = sc.model(
             &format!("pendulum-{name}.ink"),

@@ -1,19 +1,12 @@
-//! What ext's `ink` says of itself: its version, and its help, each
-//! command's with what it does and each example in it one that runs.
-
 use crate::common::*;
 use serde_json::Value;
 
 #[test]
 fn version_names_the_distribution_and_its_kernel() {
-    // `ink --version` was refused as an unknown command.
     let v = Ink::new(["--version"]).text();
-    // Its own name and version first; the kernel's version after, in the
-    // kernel's words.
     assert!(v.starts_with(&format!("ink-ext {} ", env!("CARGO_PKG_VERSION"))) && v.contains(ink_cli::VERSION) && v.lines().count() == 1, "{v}");
 }
 
-/// The commands `ink help` lists: the core's, then the packages'.
 fn commands() -> Vec<String> {
     let help = Ink::new(["help"]).text();
     help.lines()
@@ -25,9 +18,6 @@ fn commands() -> Vec<String> {
 
 #[test]
 fn every_command_has_help_and_its_examples_run() {
-    // `ink help solve` said "FEA (elastic or heat)". Each
-    // package's command now says what it answers and gives an example,
-    // run here as written, from this area's folder.
     let names = commands();
     let packages = ["solve", "effort", "topology"];
     assert!(names.len() > 15 && packages.iter().all(|p| names.iter().any(|n| n == p)), "ink help lists {names:?}");

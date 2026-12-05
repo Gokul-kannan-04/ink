@@ -1,13 +1,6 @@
-//! Tolerance bands and per-claim res, meshes imported as sampled fields
-//! (and what answers on samples or uncertified roots say), and `ink render`
-//! (its PNG read here without the kernel).
-
 use crate::common::*;
 use serde_json::{Value, json};
 
-/// Each claim of an `ink require` answer by name.
-/// Whether `v` is the band `[lo, hi]` as checked: written exactly
-/// (command::bound), within float steps of the decimals that made it.
 fn band(v: &Value, lo: f64, hi: f64) -> bool {
     let near = |x: &Value, y: f64| x.as_f64().is_some_and(|x| (x - y).abs() < 1e-12);
     near(&v[0], lo) && near(&v[1], hi) && v.as_array().map(Vec::len) == Some(2)
@@ -17,17 +10,10 @@ fn by_name(d: &Value) -> std::collections::BTreeMap<String, Value> {
     d["requirements"].as_array().unwrap().iter().map(|a| (a["name"].as_str().unwrap().to_string(), a.clone())).collect()
 }
 
-/// Whether any warning of an answer contains every one of these.
 fn warned(d: &Value, all: &[&str]) -> bool {
     d["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| all.iter().all(|s| w.contains(s)))))
 }
 
-// ---------------------------------------------------------------- tolerances
-
-/// A shaft 7.95..8.05 in a bore 8.00..8.10 (declared on the params): 0.025
-/// radial clearance at the middle sizes, 0.025 interference at shaft 8.05 in
-/// bore 8.00, which an accuracy of 0.005 sees. Bands apply by default;
-/// --nominal drops them.
 const FIT: &str = "(import \"std\")\n(param shaft-d 8 (tol -0.05 0.05))\n(param bore-d 8.05 (tol -0.05 0.05))\n\
 (body shaft (shape (cylinder-z (/ shaft-d 2) 10)))\n\
 (body sleeve (shape (subtract (cylinder-z 6 14) (cylinder-z (/ bore-d 2) 16))))\n\
@@ -64,7 +50,6 @@ fn a_fit_fails_inside_its_tolerances_with_an_in_band_witness() {
         "{}",
         pretty(&d)
     );
-    // A value over tolerances fails with its params.
     assert!(
         verdict(gap) == "fails" && gap["value"].as_f64().unwrap() <= 0.0 && gap["params"].as_object().unwrap().keys().collect::<Vec<_>>() == ["shaft-d", "bore-d"],
         "{}",
@@ -106,8 +91,6 @@ fn a_param_given_twice_or_ranged_for_a_one_value_command_is_refused() {
 
 #[test]
 fn interfere_covers_a_toleranced_placement() {
-    // interfere never places a part at one value of a toleranced param (its
-    // box covers the band), so the pair is checked and found.
     let s = Scratch::new("tol-placed");
     let pl = s.model(
         "placed.ink",
@@ -122,8 +105,6 @@ fn interfere_covers_a_toleranced_placement() {
 
 #[test]
 fn check_warns_of_a_toleranced_param_used_at_load_time() {
-    // It cannot be covered: assert refuses it (geometry.rs
-    // a_param_whose_value_is_used_at_load_time_is_not_ranged), check warns.
     let s = Scratch::new("tol-baked");
     let bk = s.model(
         "baked-tol.ink",
@@ -134,11 +115,8 @@ fn check_warns_of_a_toleranced_param_used_at_load_time() {
     assert!(warned(&d, &["'n'"]), "{}", pretty(&d));
 }
 
-// ---------------------------------------------------------------- per-claim res
-
 #[test]
 fn an_asserts_own_res_is_used_where_finer_than_res_and_says_so() {
-    // A hexagonal prism 0.0025 inside a bore.
     let s = Scratch::new("claim-res");
     let hx = s.model(
         "claim-res.ink",
@@ -150,11 +128,6 @@ fn an_asserts_own_res_is_used_where_finer_than_res_and_says_so() {
     assert!(got == [("holds".into(), json!(0.01), json!("require")), ("holds".into(), json!(0.02), json!("--res"))], "{}", pretty(&d));
 }
 
-// ---------------------------------------------------------------- import
-
-/// A 20 x 30 x 10 box centred on the origin as a binary STL, written here
-/// (12 triangles: cheaper to sample than a meshed part), the first `n` of
-/// its triangles; its path.
 fn box_stl(s: &Scratch, name: &str, n: usize) -> String {
     let corner = |i: usize| [0, 1, 2].map(|k| [[-10f32, 10.0], [-15.0, 15.0], [-5.0, 5.0]][k][(i >> k) & 1]);
     let tris: Vec<[usize; 3]> =
@@ -170,7 +143,6 @@ fn box_stl(s: &Scratch, name: &str, n: usize) -> String {
     path
 }
 
-/// A model importing box.stl, sampled at 0.3, then `rest`; its path.
 fn imported_box(s: &Scratch, rest: &str) -> String {
     box_stl(s, "box.stl", 12);
     s.model("imp.ink", &format!("(import \"std\")\n(body q (shape (import-stl \"box.stl\" (res 0.3))))\n{rest}"))
@@ -178,8 +150,6 @@ fn imported_box(s: &Scratch, rest: &str) -> String {
 
 #[test]
 fn an_stl_ink_writes_reads_back_as_its_shape_and_queries_name_its_samples() {
-    // A box with a hole, written by `ink mesh`, read back sampled at 0.5
-    // (its volume is 0.24% off there; at 0.3, 0.11%, for twice the time).
     let s = Scratch::new("import-trip");
     let part = s.model("part.ink", "(import \"std\")\n(body p (shape (subtract (box 20 30 10) (cylinder-z 5 20))))\n");
     s.ink(["mesh", &part, "--res", "0.25", "--out", &s.path("part.stl")]).ok();
@@ -189,9 +159,7 @@ fn an_stl_ink_writes_reads_back_as_its_shape_and_queries_name_its_samples() {
     let exact = 6000.0 - std::f64::consts::PI * 25.0 * 10.0;
     assert!(((v - exact) / exact).abs() < 5e-3, "STL round trip volume {v} vs {exact}");
     assert!(d["samples"][0]["source"] == "part.stl", "a query on an import names its samples: {}", pretty(&d));
-    // The imported field is a signed distance.
     let d = s.ink(["eval", &imp, "--points", "[[7,0,0],[0,20,0]]"]).ok();
-    // Its per-point results are a table ({columns, rows}).
     let t = &d["targets"][0]["results"];
     let col = t["columns"].as_array().unwrap().iter().position(|c| c == "value").unwrap_or_else(|| panic!("no value column: {}", pretty(t)));
     let vals: Vec<f64> = t["rows"].as_array().unwrap().iter().map(|r| r[col].as_f64().unwrap()).collect();
@@ -200,8 +168,6 @@ fn an_stl_ink_writes_reads_back_as_its_shape_and_queries_name_its_samples() {
 
 #[test]
 fn an_import_reports_its_sampling_error_measured() {
-    // Measured, with no bound (it is sampled in floats): under the cell's
-    // half diagonal.
     let s = Scratch::new("import-error");
     let d = s.ink(["check", &imported_box(&s, "")]).ok();
     let sm = &d["samples"][0];
@@ -221,7 +187,6 @@ fn an_import_reports_its_sampling_error_measured() {
 #[test]
 fn claims_and_pairs_on_an_import_are_measured_on_its_samples() {
     let s = Scratch::new("import-claims");
-    // The box's top face is at z = 5: the probes clear it by 1 and by 0.1.
     let ic = imported_box(
         &s,
         "(body b (shape (box 2 2 2)))\n\
@@ -249,7 +214,6 @@ fn claims_and_pairs_on_an_import_are_measured_on_its_samples() {
 
 #[test]
 fn an_open_mesh_bounds_no_solid_and_check_says_so() {
-    // A mesh that is not closed has no inside.
     let s = Scratch::new("import-open");
     box_stl(&s, "open.stl", 11);
     let io = s.model(
@@ -263,9 +227,6 @@ fn an_open_mesh_bounds_no_solid_and_check_says_so() {
 
 #[test]
 fn an_imports_box_is_measured_and_cannot_shape_the_model_at_load_time() {
-    // The box of sampled data bounds the samples: a floor sized from it is
-    // measured, naming the box, and a condition on it is refused, naming
-    // what was sampled.
     let s = Scratch::new("import-bounds");
     box_stl(&s, "box.stl", 12);
     let head = "(import \"std\")\n(def b (bounds (import-stl \"box.stl\" (res 0.3))))\n(def x1 (nth (nth b 1) 0))\n";
@@ -278,8 +239,6 @@ fn an_imports_box_is_measured_and_cannot_shape_the_model_at_load_time() {
     let e = s.ink(["check", &ic]).err();
     let m = e["error"]["message"].as_str().unwrap();
     assert!(m.contains("reads sampled data (bounds of (import-stl \"box.stl\" (res 0.3)) at ") && m.contains("imp-if.ink:2)"), "{}", pretty(&e));
-    // Found empty, it is refused, default or not: the default would carry a
-    // measured decision as exact (a ball under the grid's spacing is lost).
     let empty = s.model("empty.ink", "(import \"std\")\n(def lost (grid-bake (sphere 0.1) (res 1)))\n(def d (bounds lost 7))\n(require leak (value (if (> d 5) 1 0) > 0))\n");
     let e = s.ink(["require", &empty]).err();
     assert!(e["error"]["message"].as_str().unwrap().starts_with("bounds found no interior in sampled data (bake of (sphere 0.1)"), "{}", pretty(&e));
@@ -287,9 +246,6 @@ fn an_imports_box_is_measured_and_cannot_shape_the_model_at_load_time() {
 
 #[test]
 fn a_mass_claims_number_is_its_value_and_an_imported_params_default_is_refused_saying_what_to_do() {
-    // The Results table says a claim's number is `value`: a mass claim
-    // gives it there, not only under integral.estimate. And an importer
-    // redefining an imported param is told to give it at the import.
     let s = Scratch::new("premise2-docs");
     s.model("a.ink", "(import \"std\")\n(param base-t 5)\n(body plate (shape (box 10 10 base-t)) (attr density 2.7g/cm3))\n");
     let m = s.model("mass.ink", "(import \"a.ink\")\n(require light (integral plate (attr density) < 2))\n(require low (mean plate z (weight (attr density)) < 1))\n");
@@ -302,10 +258,6 @@ fn a_mass_claims_number_is_its_value_and_an_imported_params_default_is_refused_s
     assert!(e["error"]["hint"].as_str().is_some_and(|h| h.ends_with("a.ink\" (base-t V))")), "{}", pretty(&e));
 }
 
-// ---------------------------------------------------------------- import values
-
-/// A design with a claim and a body, both reading its param base-t (5 mm,
-/// +-0.1), and a range of the question.
 const DESIGN: &str = "(import \"std\")\n(param base-t 5mm (tol -0.1 0.1))\n(def reach (ranged 0 1))\n(def w 3)\n\
 (body plate (shape (box 10 10 base-t)))\n(require thin (value base-t < 4))\n\
 ";
@@ -318,8 +270,6 @@ fn an_imports_value_is_its_params_default_for_the_whole_load() {
     s.model("a.ink", DESIGN);
     s.model("b.ink", "(import \"a.ink\" (base-t 3.2mm))\n");
     let b = "b.ink";
-    // The claim and the body read 3.2;
-    // check says what was written and where it was set.
     let a = by_name(&ink(&["require", b, "--imports"]).ok());
     assert!(a["thin"]["status"] == "holds" && band(&a["thin"]["param_spans"]["base-t"], 3.1, 3.3), "{}", pretty(&a["thin"]));
     let top = ink(&["eval", b, "--target", "plate", "--points", "[[0,0,0]]"]).ok();
@@ -328,17 +278,12 @@ fn an_imports_value_is_its_params_default_for_the_whole_load() {
     let param = |name: &str| c["params"].as_array().unwrap().iter().find(|p| p["name"] == name).cloned().unwrap_or_else(|| panic!("{name}: {}", pretty(&c)));
     let base = param("base-t");
     assert!(base["default"] == 3.2 && base["written"] == 5.0 && base["set_at"] == "b.ink:1", "{}", pretty(&base));
-    // --param beats it, for one command.
     let a = by_name(&ink(&["require", b, "--imports", "--param", "base-t=4.5mm"]).ok());
     assert!(a["thin"]["status"] == "fails" && a["thin"]["value"] == 4.5, "{}", pretty(&a["thin"]));
-    // `as ns` gives a second copy, with its own value; (tol lo hi) replaces
-    // the band, given with a unit of the param's quantity.
     s.model("two.ink", "(import \"a.ink\" (base-t 0.125in (tol 0 0.2mm)))\n(import \"a.ink\" as thin (base-t 2mm))\n");
     let a = by_name(&ink(&["require", "two.ink", "--imports"]).ok());
     assert!(band(&a["thin"]["param_spans"]["base-t"], 3.175, 3.375), "{}", pretty(&a["thin"]));
     assert!(band(&a["thin.thin"]["param_spans"]["thin.base-t"], 1.9, 2.1), "{}", pretty(&a["thin.thin"]));
-    // A value known at load is given as a constant is: the importer's param
-    // passes on, --param on the importer reaching the import.
     s.model(
         "pass.ink",
         "(param t0 3.2mm)
@@ -349,8 +294,6 @@ fn an_imports_value_is_its_params_default_for_the_whole_load() {
     assert!(a["q.thin"]["status"] == "fails" && a["q.thin"]["value"] == 4.5, "{}", pretty(&a["q.thin"]));
 }
 
-/// What `ink check` of `src` (as m.ink, beside a.ink: a 5 mm param p) says
-/// is wrong, and the line.
 fn import_refused(src: &str) -> (String, u64) {
     let s = Scratch::new("import-units");
     s.model("a.ink", "(import \"std\")\n(param p 5mm)\n");
@@ -361,15 +304,12 @@ fn import_refused(src: &str) -> (String, u64) {
 
 #[test]
 fn an_imports_band_is_said_in_its_params_quantity() {
-    // A band in MPa for a length, the value given bare: refused at the
-    // import, as the param written so is.
     let (e, line) = import_refused("\n(import \"a.ink\" (p 3 (tol -1MPa 1MPa)))\n");
     assert!(e.contains("a.ink's p takes a length") && e.contains("MPa is a pressure") && line == 2, "{e} (line {line})");
 }
 
 #[test]
 fn a_repeated_imports_value_is_said_in_its_params_quantity() {
-    // 3MPa is not the 3mm the first import gave, though the numbers match.
     let (e, line) = import_refused("(import \"a.ink\" (p 3mm))\n(import \"a.ink\" (p 3MPa))\n");
     assert!(e.contains("a.ink's p takes a length") && e.contains("MPa is a pressure") && line == 2, "{e} (line {line})");
     let s = Scratch::new("repeat-bare-import");
@@ -393,14 +333,10 @@ fn an_imports_value_is_refused_where_the_load_cannot_give_it() {
         (format!("{} | {}", e["message"].as_str().unwrap_or(""), e["hint"].as_str().unwrap_or("")), e["at"]["line"].as_u64().unwrap_or(0))
     };
     for (src, says, line) in [
-        // Two importers asking two values of one load's file.
         ("(import \"b.ink\")\n(import \"a.ink\" (base-t 2.5))\n", "a.ink's base-t is already 3.2mm, set by b.ink:1; this import asks 2.5", 2),
         ("(import \"b.ink\")\n(import \"a.ink\" (base-t 2.5))\n", "(import \"a.ink\" as NS (base-t 2.5))", 2),
-        // A value after a plain import ran the file at its default.
         ("(import \"a.ink\")\n(import \"a.ink\" (base-t 2.5))\n", "a.ink was read at m.ink:1 with base-t 5mm | give the value at a.ink's first import (m.ink:1)", 2),
-        // A unit of another quantity, cited at the import.
         ("\n(import \"a.ink\" (base-t 3psi))\n", "a.ink's base-t takes a length", 2),
-        // What is not one of the file's params.
         ("(import \"a.ink\" (reach 0.5))\n", "'reach' is a (ranged ...), a range of the question: an import sets params", 1),
         ("(import \"a.ink\" (w 2))\n", "'w' is a def, not a param", 1),
         ("(import \"a.ink\" (bse-t 2))\n", "a.ink has no param 'bse-t' | did you mean 'base-t'?", 1),
@@ -409,16 +345,12 @@ fn an_imports_value_is_refused_where_the_load_cannot_give_it() {
         let (e, at) = refused(src);
         assert!(e.contains(says) && at == line, "{src}: {e} (line {at})");
     }
-    // The same value twice, and a plain import after a valued one, read
-    // the one run.
     s.model("same.ink", "(import \"b.ink\")\n(import \"a.ink\" (base-t 3.2mm))\n(import \"a.ink\")\n");
     assert!(by_name(&ink(&["require", "same.ink", "--imports"]).ok())["thin"]["status"] == "holds");
 }
 
 #[test]
 fn a_sampled_res_under_the_grids_floor_is_coarsened_with_a_warning() {
-    // A grid's spacing is at least 1e-4 of its largest extent: (res .001)
-    // over a 1000 mm sliver is sampled at 0.1, said beyond samples[0].res.
     let s = Scratch::new("sample-floor");
     let facet = |v: [[f64; 3]; 3]| format!("facet normal 0 0 0\nouter loop\n{}endloop\nendfacet\n", v.map(|p| format!("vertex {} {} {}\n", p[0], p[1], p[2])).concat());
     let (a, b, c, e) = ([0.0, 0.0, 0.0], [1000.0, 0.0, 0.0], [0.0, 0.01, 0.0], [0.0, 0.0, 0.01]);
@@ -432,10 +364,6 @@ fn a_sampled_res_under_the_grids_floor_is_coarsened_with_a_warning() {
     assert!(d["warnings"].as_array().is_none_or(|w| w.iter().all(|w| !w.as_str().unwrap().contains("1e-4"))), "{}", pretty(&d));
 }
 
-// ---------------------------------------------------------------- render
-
-/// A PNG ink wrote: its width, height and rows (each a filter byte, then
-/// RGB pixels), read without the kernel: chunks, then zlib's inflate.
 pub(crate) fn png_rows(path: &str) -> (usize, usize, Vec<Vec<u8>>) {
     let data = std::fs::read(path).unwrap();
     assert_eq!(&data[..8], b"\x89PNG\r\n\x1a\n", "{path}: not a PNG");
@@ -451,8 +379,6 @@ pub(crate) fn png_rows(path: &str) -> (usize, usize, Vec<Vec<u8>>) {
         pos += size + 12;
     }
     let raw = inflate(&idat[2..]);
-    // zlib's Adler-32 of the data, after the deflate stream: a wrong decode
-    // can keep the length.
     let (mut a, mut b) = (1u32, 0u32);
     for &x in &raw {
         a = (a + x as u32) % 65521;
@@ -464,7 +390,6 @@ pub(crate) fn png_rows(path: &str) -> (usize, usize, Vec<Vec<u8>>) {
     (w, h, raw.chunks(stride).map(<[u8]>::to_vec).collect())
 }
 
-/// DEFLATE (RFC 1951): stored, fixed and dynamic Huffman blocks.
 fn inflate(d: &[u8]) -> Vec<u8> {
     struct Bits<'a>(&'a [u8], usize);
     impl Bits<'_> {
@@ -476,7 +401,6 @@ fn inflate(d: &[u8]) -> Vec<u8> {
         fn bits(&mut self, n: usize) -> usize {
             (0..n).map(|i| self.bit() << i).sum()
         }
-        /// One symbol of canonical code (count per length, symbols by code).
         fn decode(&mut self, (count, sym): &(Vec<usize>, Vec<usize>)) -> usize {
             let (mut code, mut first, mut index) = (0, 0, 0);
             for &n in &count[1..] {
@@ -576,18 +500,14 @@ fn inflate(d: &[u8]) -> Vec<u8> {
     }
 }
 
-/// Pixel x of a PNG row.
 fn px(row: &[u8], x: usize) -> [u8; 3] {
     row[1 + 3 * x..4 + 3 * x].try_into().unwrap()
 }
 
-/// How many pixels are red (k = 0) or blue (k = 2): that channel over the
-/// other by more than 40.
 fn count(path: &str, k: usize) -> usize {
     png_rows(path).2.iter().map(|r| r[1..].chunks(3).filter(|p| p[k] as i32 > p[2 - k] as i32 + 40).count()).sum()
 }
 
-/// A JSON array's numbers (0 and 0.0 alike).
 fn floats(v: &Value) -> Vec<f64> {
     v.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect()
 }
@@ -603,7 +523,6 @@ fn render_writes_a_png_size_across_and_says_what_res_it_meshed_at() {
     let d = s.ink(["render", &fixture("shelf.ink"), "--out", &png, "--size", "300"]).ok();
     let (w, h, rows) = png_rows(&png);
     assert!((w, h) == (300, 300), "--size is the image's side: {w} x {h}");
-    // ink writes RGB PNGs with unfiltered rows.
     assert!(rows.iter().all(|r| r[0] == 0), "rows are unfiltered");
     assert!(d["legend"].as_array().unwrap().iter().all(|l| l["res"].as_f64().unwrap() > 0.0 && l["unresolved"]["cells"].as_u64().is_some()), "{}", pretty(&d));
 }
@@ -611,8 +530,6 @@ fn render_writes_a_png_size_across_and_says_what_res_it_meshed_at() {
 #[test]
 #[ignore = "slow: owed for a change to how ink render picks what to draw"]
 fn render_without_a_target_or_root_draws_the_first_assembly_no_other_places() {
-    // desk-lamp: five bodies, four lamps assembled from them, no root.
-    // Drawn as the lamp, not every body at its origin; the others named.
     let s = Scratch::new("render-lamp");
     let d = s.ink(["render", &root("examples/desk-lamp.ink"), "--out", &s.path("lamp.png"), "--size", "128"]).ok();
     let legend: Vec<&str> = d["legend"].as_array().unwrap().iter().filter_map(|l| l["target"].as_str()).collect();
@@ -622,10 +539,6 @@ fn render_without_a_target_or_root_draws_the_first_assembly_no_other_places() {
 
 #[test]
 fn render_meshes_a_thin_long_part_finer_until_it_leaves_nothing_out() {
-    // A 0.6 mm wall round a 200 x 150 mm loop (a belt's back): its size's res
-    // (1.26) is coarser than the wall, which it drew dotted. Made finer, no
-    // material is found left out; the cells holding both its faces (within
-    // a cell of each other) are reported undecided, not shown drawn.
     let s = Scratch::new("render-band");
     let band = s.model("band.ink", "(import \"std\")\n(body band (shape (subtract (box 200 150 6) (box 198.8 148.8 8))))\n");
     let d = s.ink(["render", &band, "--out", &s.path("band.png")]).ok();
@@ -635,11 +548,6 @@ fn render_meshes_a_thin_long_part_finer_until_it_leaves_nothing_out() {
 
 #[test]
 fn render_meshes_a_thin_walled_tube_at_the_res_under_its_walls() {
-    // A 2 x 1 in tube, 1/16 in walls (1678's drive rail, from STEP): at its
-    // walls' corners the field's gradient runs along the other wall, which
-    // read 4.72 mm across (it rendered blank). Its walls are 1.59 mm; no
-    // material is found left out (cells holding both faces of a wall are
-    // reported undecided).
     let s = Scratch::new("render-tube");
     let tube = s.model("tube.ink", "(import \"std\")\n(body tube (shape (subtract (box 50.8 25.4 635) (box 47.625 22.225 640))))\n");
     let d = s.ink(["render", &tube, "--out", &s.path("tube.png")]).ok();
@@ -650,10 +558,6 @@ fn render_meshes_a_thin_walled_tube_at_the_res_under_its_walls() {
 
 #[test]
 fn render_does_not_mesh_again_for_a_speck_left_out() {
-    // A crest thinning to nothing leaves one cell out at every res, not
-    // meshed again to 0.057 and 4.6 M triangles: a plate's face at 30
-    // degrees to a 2.29 mm hole's axis meets the hole at a point (as on
-    // 1678's id2726, from STEP).
     let s = Scratch::new("render-crest");
     let crest = s.model(
         "crest.ink",
@@ -668,8 +572,6 @@ fn render_does_not_mesh_again_for_a_speck_left_out() {
 
 #[test]
 fn render_transmission_reveals_a_part_inside_a_lid_and_follows_its_instance() {
-    // A red box under a blue lid whose transmission is a field (x > 0 only),
-    // the lid rotated by its instance.
     let s = Scratch::new("render-window");
     let window = s.model(
         "window.ink",
@@ -700,8 +602,6 @@ fn render_warns_where_walls_thinner_than_res_fall_between_samples() {
 
 #[test]
 fn render_warns_of_a_ball_in_a_cell_the_surface_crosses() {
-    // A ball 0.3 across just outside a cube's face, in a cell at res 1
-    // the face crosses: not drawn, so warned of.
     let s = Scratch::new("render-crossed-ball");
     let m = s.model("ball.ink", "(import \"std\")\n(body b (shape (min (box 6.4 6.4 6.4) (move (sphere .15) 3.45 .2 .2))))\n");
     let d = s.ink(["render", &m, "--out", &s.path("ball.png"), "--res", "1", "--size", "128", "--view", "front"]).ok();
@@ -710,8 +610,6 @@ fn render_warns_of_a_ball_in_a_cell_the_surface_crosses() {
 
 #[test]
 fn render_reports_and_warns_of_material_found_beside_its_surface() {
-    // A ball 1.4 across between two slabs, beside their faces: the search
-    // finds it, which is reported and warned of, however thick.
     let s = Scratch::new("render-thick-ball");
     let m = s.model("ball.ink", "(import \"std\")\n(body b (shape (min (move (box 2.6 6.4 6.4) -1.9 0 0) (move (box 2.2 6.4 6.4) 2.1 0 0) (move (sphere .7) .2 .2 .2))))\n");
     let d = s.ink(["render", &m, "--out", &s.path("ball.png"), "--res", "1", "--size", "128", "--view", "front"]).ok();
@@ -720,10 +618,6 @@ fn render_reports_and_warns_of_material_found_beside_its_surface() {
 
 #[test]
 fn render_meshes_again_for_a_foil_seen_face_on() {
-    // A 6 x 6 x 0.015 foil beside a 6.4 mm cube, seen from the top in a
-    // small picture: far thinner than a pixel, but 6 mm across, so drawn,
-    // as many blue pixels as a 0.5 mm plate there shows (a block past both
-    // frames the two pictures alike).
     let s = Scratch::new("render-foil-face");
     let blue = |thick: f64| {
         let m = s.model(
@@ -740,9 +634,6 @@ fn render_meshes_again_for_a_foil_seen_face_on() {
 
 #[test]
 fn render_meshes_a_body_by_its_box_and_a_glb_by_its_surface() {
-    // A 200 x 200 x 1 plate: by its surface (a GLB's, for a viewer's zoom)
-    // its res is 0.71, by its box (a picture's, as at 0.1.2) 1: half the
-    // cells.
     let s = Scratch::new("render-plate");
     let plate = s.model("plate.ink", "(import \"std\")\n(body plate (shape (box 200 200 1)))\n");
     let r = s.ink(["render", &plate, "--out", &s.path("plate.png")]).ok();
@@ -754,8 +645,6 @@ fn render_meshes_a_body_by_its_box_and_a_glb_by_its_surface() {
 #[test]
 #[ignore = "slow: owed for a change to ink render or its mesh res"]
 fn a_picture_draws_a_thin_wall_seen_face_on() {
-    // A cup's 0.4 mm wall, seen face on: at 512 pixels across drawn whole;
-    // at 256, about a pixel thick, drawn or warned of.
     let s = Scratch::new("render-cup");
     let cup = s.model("cup.ink", "(import \"std\")\n(body cup (shape (subtract (cylinder-z 40 60) (move (cylinder-z 39.6 60) 0 0 1))))\n");
     for size in ["256", "512"] {
@@ -767,7 +656,6 @@ fn a_picture_draws_a_thin_wall_seen_face_on() {
 
 #[test]
 fn shapes_that_only_touch_intersected_have_no_interior_and_render_nothing() {
-    // (max a b) written for a union.
     let s = Scratch::new("render-touch");
     let touch = s.model("touch.ink", "(import \"std\")\n(body tt (shape (max (move (box 14 14 12) 0 0 6) (move (box 36 30 2.5) 0 -12 13.25))))\n");
     let d = s.ink(["check", &touch]).ok();
@@ -777,7 +665,6 @@ fn shapes_that_only_touch_intersected_have_no_interior_and_render_nothing() {
     assert!(warned(&d, &["no triangles"]), "{}", pretty(&d));
 }
 
-/// A blue box hiding a red ball, and a green block above it all.
 const HIDDEN: &str = "(import \"std\")\n(body shell (shape (subtract (box 20 20 20) (sphere 8))) (attr color \"#0000FF\"))\n\
 (body ball (shape (sphere 6)) (attr color \"#FF0000\"))\n(body lid (shape (move (box 4 4 4) 15 15 20)) (attr color \"#00FF00\"))\n";
 
@@ -797,8 +684,6 @@ fn render_view_picks_one_view_by_name_or_direction() {
 
 #[test]
 fn render_cut_removes_the_half_on_the_cameras_side() {
-    // The ball shows through the cut box; the lid, wholly in the removed
-    // half, is left out. Uncut, the box hides the ball.
     let s = Scratch::new("render-cut");
     let hidden = s.model("hidden.ink", HIDDEN);
     let centre = |path: &str| px(&png_rows(path).2[32], 33);
@@ -814,9 +699,6 @@ fn render_cut_removes_the_half_on_the_cameras_side() {
 
 #[test]
 fn render_cut_at_a_shared_face_leaves_out_a_target_with_nothing_left() {
-    // A cap standing on a block, cut at their shared face, z = 5, also by
-    // default: the middle of their bounds, which are rounded outward by
-    // different cells (not 4.944). Nothing of the cap is left.
     let s = Scratch::new("render-capped");
     let capped = s.model("capped.ink", "(import \"std\")\n(body block (shape (box 40 40 10)))\n(body cap (shape (move (box 20 20 10) 0 0 10)))\n");
     for cut in ["z", "z=5"] {
@@ -827,7 +709,6 @@ fn render_cut_at_a_shared_face_leaves_out_a_target_with_nothing_left() {
 
 #[test]
 fn render_cut_keeps_a_crossed_target_empty_for_being_thin_and_warns() {
-    // A foil thinner than res across the plane, not left out like the cap.
     let s = Scratch::new("render-foil");
     let foil = s.model("foil.ink", "(import \"std\")\n(body block (shape (box 40 40 10)))\n(body foil (shape (move (box 30 0.05 20) 0 25 0)))\n");
     let d = s.ink(["render", &foil, "--out", &s.path("foil.png"), "--view", "top", "--cut", "z=0", "--res", "1", "--size", "64"]).ok();
@@ -836,8 +717,6 @@ fn render_cut_keeps_a_crossed_target_empty_for_being_thin_and_warns() {
 
 #[test]
 fn render_cut_keeps_a_target_with_a_stub_on_the_side_kept() {
-    // A 1 m rod with 3 mm kept: its section is drawn (a margin of a bounds
-    // cell, 4 mm here, left it out).
     let s = Scratch::new("render-rod");
     let rod = s.model("rod.ink", "(import \"std\")\n(body block (shape (move (box 40 40 10) 300 0 -20)))\n(body rod (shape (move (box 40 40 1000) 0 0 497)))\n");
     let d = s.ink(["render", &rod, "--out", &s.path("rod.png"), "--view", "top", "--cut", "z=0", "--size", "64"]).ok();
@@ -847,8 +726,6 @@ fn render_cut_keeps_a_target_with_a_stub_on_the_side_kept() {
 
 #[test]
 fn render_gives_every_target_its_own_colour_where_the_palette_allows() {
-    // Eight instances, seven of one body (one mesh shared): each target
-    // without a colour of its own is drawn in its own.
     let s = Scratch::new("render-colours");
     let mut src = String::from("(import \"std\")\n(body cube (shape (box 4 4 4)))\n(body plate (shape (move (box 60 6 2) 0 0 -4)))\n(assembly root\n  (instance p plate)\n");
     for k in 0..7 {
@@ -864,15 +741,6 @@ fn render_gives_every_target_its_own_colour_where_the_palette_allows() {
 
 #[test]
 fn render_coincident_surfaces_show_the_target_listed_first() {
-    // A gyroid lattice filling a block, both whole: where the lattice meets
-    // the block's faces its mesh crosses them by its own error, and the
-    // block, listed first, shows all over (listed second, the lattice shows
-    // in 20,614 pixels). Each mesh is made on its own grid, and along the
-    // edges seen obliquely the lattice's stood a pixel past the block's;
-    // its error, sampled at vertices, missed where it poked past the top
-    // at coarse res. A point of the lattice's surface in or on the block is
-    // hidden, by their fields, whatever their meshes. A 16 mm block: 30 mm
-    // takes 4.4 s alone, 21 s beside the other tests.
     let s = Scratch::new("render-shared");
     let shared = s.model(
         "shared.ink",
@@ -887,21 +755,85 @@ fn render_coincident_surfaces_show_the_target_listed_first() {
     }
 }
 
-/// What a mesh's res cannot tell is said: a 1.2 mm cone on a 100 mm cube,
-/// which the search at the picture's res cannot decide (and the picture
-/// leaves out, as yet), and a 0.05 mm gap between
-/// two blocks, which components closes at its res, counting one solid.
+#[test]
+fn render_hides_the_targets_named() {
+    let s = Scratch::new("render-hide");
+    let m = s.model(
+        "box.ink",
+        "(import \"std\")\n(body base (shape (box 20 20 4)))\n(body lid (shape (box 20 20 2)))\n(body screw (shape (cylinder-z 1 6)))\n\
+         (assembly cover (instance lid lid) (instance s1 screw (at (move 5 5 -4))) (instance s2 screw (at (move -5 5 -4))))\n\
+         (assembly root (instance base base) (instance top cover (at (move 0 0 8))))\n",
+    );
+    let png = s.path("hidden.png");
+    let drawn = |hide: &[&str]| {
+        let args: Vec<&str> = ["render", &m, "--out", &png, "--size", "128"].into_iter().chain(hide.iter().flat_map(|h| ["--hide", *h])).collect();
+        let d = s.ink(args).ok();
+        (targets(&d).into_iter().map(String::from).collect::<Vec<_>>(), d["hidden"].clone())
+    };
+    assert_eq!(drawn(&[]).0, ["root/base", "root/top/lid", "root/top/s1", "root/top/s2"]);
+    assert_eq!(drawn(&["top/lid"]), (vec!["root/base".to_string(), "root/top/s1".into(), "root/top/s2".into()], serde_json::json!(["root/top/lid"])));
+    assert_eq!(drawn(&["screw", "root/base"]).0, ["root/top/lid"]);
+    assert_eq!(drawn(&["top"]).0, ["root/base"]);
+    for hide in [&["top", "screw"][..], &["screw", "top"], &["top", "top/lid"]] {
+        assert_eq!(drawn(hide), (vec!["root/base".to_string()], serde_json::json!(["root/top/lid", "root/top/s1", "root/top/s2"])), "{hide:?}");
+    }
+    assert_eq!(drawn(&["screw", "screw"]), (vec!["root/base".to_string(), "root/top/lid".into()], serde_json::json!(["root/top/s1", "root/top/s2"])));
+    let deep = s.model(
+        "deep.ink",
+        "(import \"std\")\n(body lid (shape (box 20 20 2)))\n(assembly inner (instance lid lid))\n\
+         (assembly cover (instance root inner) (instance cap lid (at (move 0 0 4))))\n\
+         (assembly root (instance lid lid) (instance root inner (at (move 0 0 -8))) (instance top cover (at (move 0 0 8))))\n",
+    );
+    let deep_drawn = |more: &[&str]| {
+        let d = s.ink(["render", &deep, "--out", &png, "--size", "128"].into_iter().chain(more.iter().copied())).ok();
+        targets(&d).into_iter().map(String::from).collect::<Vec<_>>()
+    };
+    assert_eq!(deep_drawn(&["--hide", "root/lid"]), ["root/root/lid", "root/top/root/lid", "root/top/cap"]);
+    assert_eq!(deep_drawn(&["--hide", "top/root/lid"]), ["root/lid", "root/root/lid", "root/top/cap"]);
+    assert_eq!(deep_drawn(&["--target", "root/top", "--hide", "root/lid"]), ["root/top/cap"]);
+    let e = s.ink(["render", &deep, "--out", &png, "--hide", "top/lid"]).err();
+    assert!(e["error"]["message"] == "--hide top/lid: no target drawn is it or under it", "{}", pretty(&e));
+    let e = s.ink(["render", &m, "--out", &png, "--hide", "lif"]).err();
+    assert!(e["error"]["message"] == "--hide lif: no target drawn is it or under it" && e["error"]["hint"].as_str().is_some_and(|h| h.contains("root/top/lid")), "{}", pretty(&e));
+    let e = s.ink(["render", &m, "--out", &png, "--hide", "root"]).err();
+    assert!(e["error"]["message"].as_str().is_some_and(|m| m.contains("hides every target")), "{}", pretty(&e));
+}
+
+#[test]
+fn render_hide_requires_a_selector() {
+    let s = Scratch::new("render-hide-value");
+    let model = s.model("box.ink", "(import \"std\")\n(body plate (shape (box 20 20 4)))\n(assembly root (instance base plate) (instance true plate (at (move 0 0 8))))\n");
+    let png = s.path("hidden.png");
+    let args = ["render", &model, "--out", &png, "--size", "64"];
+    for hide in [&["--hide"][..], &["--hide", "--clean"], &["--hide", "true", "--hide"]] {
+        let d = s.ink(args.into_iter().chain(hide.iter().copied())).err();
+        assert_eq!(d["error"]["message"], "--hide takes a target, given none");
+    }
+    let d = s.ink(args.into_iter().chain(["--hide", "true"])).ok();
+    assert_eq!(d["hidden"], serde_json::json!(["root/true"]));
+}
+
 #[test]
 fn what_a_meshs_res_cannot_tell_is_said() {
     let s = Scratch::new("mesh-res-said");
     let cone = s.model("cone.ink", "(import \"std\")\n(body a (shape (min (box 100 100 100) (cone-z 0.6 0 50 50.5))))\n");
     let d = s.ink(["render", &cone, "--out", &s.path("cone.png"), "--size", "256", "--view", "top"]).ok();
     assert!(d["warnings"][0].as_str().is_some_and(|w| w.contains("could not rule out material") && w.contains("it may miss features there")), "{}", pretty(&d));
-    // Said beside the picture and in it: what it may leave out, and where (a
-    // magenta box round the cone).
     assert!(d["left_out"][0]["target"] == "a" && d["left_out"][0]["what"].as_str().is_some_and(|w| w.contains("it may miss features there")), "{}", pretty(&d));
-    let magenta: usize = png_rows(&s.path("cone.png")).2.iter().map(|r| r[1..].chunks(3).filter(|p| *p == [230, 0, 230]).count()).sum();
+    let boxed = |png: &str, size: usize| -> usize { png_rows(png).2[..size - 14].iter().map(|r| r[1..].chunks(3).filter(|p| *p == [230, 0, 230]).count()).sum() };
+    let magenta = boxed(&s.path("cone.png"), 256);
     assert!(magenta > 20, "{magenta} magenta pixels");
+    let n = d["left_out"][0]["regions"].as_u64().unwrap();
+    let plural = if n == 1 { "" } else { "s" };
+    let clean = s.path("clean.png");
+    for (size, says) in [(256, format!("{n} region{plural} may miss features, not boxed")), (64, format!("{n} unboxed"))] {
+        let c = s.ink(["render", &cone, "--size", &size.to_string(), "--view", "top", "--clean", "-o", &clean]).ok();
+        assert!(c["out"] == clean.as_str() && c["left_out"] == d["left_out"] && c["warnings"] == d["warnings"], "{}", pretty(&c));
+        let rows = png_rows(&clean).2;
+        let right = rows[size - 14..].iter().filter_map(|r| r[1..].chunks(3).rposition(|p| p == [230, 0, 230])).max();
+        assert!(right == Some(4 + 6 * says.len() - 2) && right < Some(size - 2), "{size} px: '{says}' ends at {right:?}");
+        assert_eq!(boxed(&clean, size), 0, "{size} px: no box");
+    }
     let gap = s.model("gap.ink", "(import \"std\")\n(body a (shape (min (box 10 10 10) (move (box 10 10 10) 10.05 0 0))))\n");
     let d = s.ink(["components", &gap]).ok();
     assert!(d["targets"][0]["solids"] == 1 && d["warnings"][0].as_str().is_some_and(|w| w.contains("hold a gap thinner than res that it closes")), "{}", pretty(&d));
@@ -910,7 +842,6 @@ fn what_a_meshs_res_cannot_tell_is_said() {
 
 #[test]
 fn render_a_cover_just_proud_of_a_block_shows_in_a_large_scene() {
-    // 0.8 mm proud, in a scene 2 m across.
     let s = Scratch::new("render-cover");
     let cover = s.model(
         "cover.ink",

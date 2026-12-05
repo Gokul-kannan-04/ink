@@ -1,5 +1,3 @@
-//! File writers: binary STL, 3MF (multi-object, per-vertex color), PNG.
-
 use ink_core::v3::{norm, normal};
 use ink_kernel::mesh::Mesh;
 use std::io::Write;
@@ -7,12 +5,10 @@ use std::io::Write;
 pub struct Object<'a> {
     pub name: &'a str,
     pub mesh: &'a Mesh,
-    /// One RGB color (0..1) per vertex.
     pub colors: &'a [[f32; 3]],
 }
 
-/// Binary STL; `note` goes in the 80-byte header after "ink", cut to fit
-/// (a header must not start with "solid", which marks ASCII STL).
+// An STL header must not start with "solid", which marks ASCII STL.
 pub fn stl(objects: &[Object], note: &str) -> Vec<u8> {
     let n: usize = objects.iter().map(|o| o.mesh.tris.len()).sum();
     let mut out = Vec::with_capacity(84 + 50 * n);
@@ -48,17 +44,12 @@ fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// A placed copy of a mesh object: 3MF build items reference one mesh
-/// resource with a transform (rotation rows r, translation t), so thousands of
-/// instances cost one mesh plus a line each.
 pub struct Placed<'a> {
     pub object: usize,
     pub name: &'a str,
     pub transform: Option<([[f64; 3]; 3], [f64; 3])>,
 }
 
-/// 3MF with one mesh resource per object and a build item per placement;
-/// `description` goes in the model's Description metadata.
 pub fn three_mf_instanced(objects: &[Object], items: &[Placed], description: &str) -> Vec<u8> {
     use rayon::prelude::*;
     use std::fmt::Write as _;
@@ -114,7 +105,7 @@ pub fn three_mf_instanced(objects: &[Object], items: &[Placed], description: &st
     for it in items {
         let _ = write!(m, "<item objectid=\"{}\" partnumber=\"{}\"", 2 * it.object + 2, xml_escape(it.name));
         if let Some((r, t)) = it.transform {
-            // 3MF multiplies row vectors: [x y z 1] M, so M's rows are R's columns.
+            // 3MF multiplies row vectors ([x y z 1] M), so M's rows are R's columns.
             let _ =
                 write!(m, " transform=\"{} {} {} {} {} {} {} {} {} {} {} {}\"", r[0][0], r[1][0], r[2][0], r[0][1], r[1][1], r[2][1], r[0][2], r[1][2], r[2][2], t[0], t[1], t[2]);
         }
@@ -130,16 +121,12 @@ pub fn three_mf_instanced(objects: &[Object], items: &[Placed], description: &st
     zip(&[("[Content_Types].xml", types.as_bytes()), ("_rels/.rels", rels.as_bytes()), ("3D/3dmodel.model", m.as_bytes())])
 }
 
-// ---------------------------------------------------------------- containers
-
 fn crc32(data: &[u8]) -> u32 {
     let mut h = crc32fast::Hasher::new();
     h.update(data);
     h.finalize()
 }
 
-/// Raw deflate on all cores: independent 4 MiB chunks joined at sync-flush
-/// boundaries (each chunk ends byte-aligned; only the last is final).
 fn deflate_parallel(data: &[u8], level: u8) -> Vec<u8> {
     use miniz_oxide::deflate::core::{CompressorOxide, TDEFLFlush, TDEFLStatus, compress_to_output, create_comp_flags_from_zip_params};
     use rayon::prelude::*;
@@ -175,7 +162,6 @@ fn deflate_parallel(data: &[u8], level: u8) -> Vec<u8> {
     parts.concat()
 }
 
-/// Deflate-compressed zip archive.
 fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut central = Vec::new();
@@ -248,9 +234,6 @@ pub fn png(w: usize, h: usize, rgb: &[u8]) -> Vec<u8> {
     out
 }
 
-/// One outline for DXF: its layer (the target, or a mark's name), points
-/// in the plane's axes, whether it closes, and whether it is a mark (a
-/// line drawn, not cut: a sheet's bend).
 pub struct Outline<'a> {
     pub layer: &'a str,
     pub pts: &'a [[f64; 2]],
@@ -258,16 +241,8 @@ pub struct Outline<'a> {
     pub mark: bool,
 }
 
-/// DXF (R12, the version every cutting service and CAD reader takes), in
-/// mm: one POLYLINE per outline on its layer, an open one of two points a
-/// LINE; `note` is a comment at the top saying how it was made. A layer
-/// of cuts is continuous, white; one of marks dashed, red: shops read a
-/// bend as a dashed line at its centre on a layer of its own
-/// (SendCutSend, lasercut.parts, QuickCut's BEND). Err: a cut and a mark
-/// whose names are one layer as DXF reads them, naming both and it.
 pub fn dxf(outlines: &[Outline], note: &str) -> Result<Vec<u8>, String> {
-    // A layer name may not hold <>/\":;?*|=' (DXF reference), and is read
-    // in any case: one layer per name as read, spelled as first written.
+    // DXF layer names may not hold <>/\":;?*|=' and are case-insensitive.
     let clean = |s: &str| s.chars().map(|c| if "<>/\\\":;?*|='".contains(c) || c.is_whitespace() { '_' } else { c }).collect::<String>();
     let mut layers: Vec<(String, bool, &str)> = Vec::new();
     for o in outlines {
@@ -286,7 +261,7 @@ pub fn dxf(outlines: &[Outline], note: &str) -> Result<Vec<u8>, String> {
         layers.iter().find(|(m, _, _)| m.eq_ignore_ascii_case(&l)).map_or(l, |(m, _, _)| m.clone())
     };
     let mut s = format!("999\n{}\n0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1009\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n", note.replace('\n', " "));
-    // ISO's DASHED (acadiso.lin): 12.7 on, 6.35 off.
+    // ISO DASHED (acadiso.lin): 12.7 on, 6.35 off.
     s += "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLTYPE\n70\n2\n\
           0\nLTYPE\n2\nCONTINUOUS\n70\n0\n3\nSolid line\n72\n65\n73\n0\n40\n0.0\n\
           0\nLTYPE\n2\nDASHED\n70\n0\n3\nDashed __ __ __\n72\n65\n73\n2\n40\n19.05\n49\n12.7\n49\n-6.35\n0\nENDTAB\n";
@@ -302,8 +277,7 @@ pub fn dxf(outlines: &[Outline], note: &str) -> Result<Vec<u8>, String> {
             s += &format!("0\nLINE\n8\n{l}\n10\n{}\n20\n{}\n30\n0\n11\n{}\n21\n{}\n31\n0\n", a[0], a[1], b[0], b[1]);
             continue;
         }
-        // 128: the linetype's pattern runs on across vertices (a mark's
-        // dashes, else short chords of a curve draw solid).
+        // Flag 128: the linetype pattern runs on across vertices.
         s += &format!("0\nPOLYLINE\n8\n{l}\n66\n1\n70\n{}\n10\n0\n20\n0\n30\n0\n", u8::from(o.closed) | if o.mark { 128 } else { 0 });
         for p in o.pts {
             s += &format!("0\nVERTEX\n8\n{l}\n10\n{}\n20\n{}\n30\n0\n", p[0], p[1]);

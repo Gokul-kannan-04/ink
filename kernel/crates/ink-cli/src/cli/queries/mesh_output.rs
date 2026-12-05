@@ -1,38 +1,28 @@
-//! Mesh export, shell queries, and reports on mesh quality.
-
 use super::budget::SEEN;
 use super::mesh::{MeshHow, Meshed, looks, mesh_items, motion};
 use super::target::EMPTY_CAUSE;
 use crate::{Arc, Args, CliView, HashMap, InkError, Instant, Item, J, Mesh, Rigid, Session, Tape, V3, Value, bounds, export, json, measured, mesh, n, v3};
 use ink::graph::Var;
 
-/// `ink mesh`'s default accuracy, a fraction of res: 0.01 mm at res 0.3.
-const EXPORT_TOL_PER_RES: f64 = 1.0 / 30.0;
+pub(super) const EXPORT_TOL_PER_RES: f64 = 1.0 / 30.0;
 
-/// Each distinct mesh that may leave material out or close a gap (its
-/// unresolved regions): its target, how many regions, and what it may
-/// leave out (`left_out`), for whatever shows the meshes to say so.
-pub fn left_out_json(meshed: &[Meshed]) -> Vec<J> {
+fn distinct_meshes<'a>(meshed: impl IntoIterator<Item = &'a Meshed>) -> impl Iterator<Item = &'a Meshed> {
     let mut seen = std::collections::HashSet::new();
-    meshed
-        .iter()
-        .filter(|m| !m.quality.unresolved.regions.is_empty() && seen.insert(Arc::as_ptr(&m.mesh) as usize))
+    meshed.into_iter().filter(move |m| seen.insert(Arc::as_ptr(&m.mesh) as usize))
+}
+
+pub fn left_out_json(meshed: &[Meshed]) -> Vec<J> {
+    distinct_meshes(meshed.iter().filter(|m| !m.quality.unresolved.regions.is_empty()))
         .map(|m| {
             let u = &m.quality.unresolved;
-            let at = u.at.unwrap_or(u.regions[0].at);
-            let at = m.place.map_or(at, |p| p.apply(at));
+            let at = m.world_point(u.at.unwrap_or(u.regions[0].at));
             json!({"target": m.label, "regions": u.regions.len(), "what": left_out(u, m.quality.res, at)})
         })
         .collect()
 }
 
-/// Warnings, one per distinct mesh: a target meshed to nothing (empty, or
-/// thinner than res everywhere), and sign changes a mesh left out.
 pub(super) fn mesh_warnings(meshed: &[Meshed]) -> Vec<String> {
-    let mut seen = std::collections::HashSet::new();
-    meshed
-        .iter()
-        .filter(|m| seen.insert(Arc::as_ptr(&m.mesh) as usize))
+    distinct_meshes(meshed)
         .filter_map(|m| {
             if m.mesh.tris.is_empty() {
                 return Some(format!("'{}': its mesh at res {} has no triangles. It is empty, or thinner than res everywhere. {EMPTY_CAUSE}", m.label, measured(m.quality.res)));
@@ -43,25 +33,17 @@ pub(super) fn mesh_warnings(meshed: &[Meshed]) -> Vec<String> {
                 None if q.unresolved.refused > 0.0 => m.mesh.verts.first().copied()?,
                 None => return None,
             };
-            let at = m.place.map_or(at, |p| p.apply(at));
-            Some(format!("'{}': {}", m.label, left_out(&q.unresolved, q.res, at)))
+            Some(format!("'{}': {}", m.label, left_out(&q.unresolved, q.res, m.world_point(at))))
         })
         .collect()
 }
 
-/// Warnings, one per distinct mesh measured, where an accuracy was asked
-/// for (`--accuracy`, not 0) and the mesh lies farther from the surface
-/// (its sampled deviation): simplifying keeps within it of the mesh at
-/// res, not of the surface.
 fn missed_accuracy(meshed: &[Meshed], asked: Option<f64>) -> Vec<String> {
     let Some(asked) = asked.filter(|t| *t > 0.0) else { return Vec::new() };
-    let mut seen = std::collections::HashSet::new();
-    meshed
-        .iter()
-        .filter(|m| seen.insert(Arc::as_ptr(&m.mesh) as usize))
+    distinct_meshes(meshed)
         .filter_map(|m| {
             let d = m.quality.deviation?;
-            let at = m.place.map_or(d.at, |p| p.apply(d.at));
+            let at = m.world_point(d.at);
             (d.max + m.off > asked).then(|| {
                 format!(
                     "'{}': the mesh lies up to {} from the surface (sampled, at [{}, {}, {}]), more than --accuracy {}, which bounds only \
@@ -80,8 +62,6 @@ fn missed_accuracy(meshed: &[Meshed], asked: Option<f64>) -> Vec<String> {
         .collect()
 }
 
-/// What a mesh at res `h` leaves out (mesh::Unresolved), `at` a point of
-/// it in the world.
 pub fn left_out(u: &mesh::Unresolved, h: f64, at: V3) -> String {
     let found = u.cells - u.undecided - u.untried;
     let mut what = Vec::new();
@@ -119,16 +99,9 @@ pub fn left_out(u: &mesh::Unresolved, h: f64, at: V3) -> String {
 }
 
 pub(super) fn unresolved_json(m: &Meshed) -> J {
-    let u = &m.quality.unresolved;
-    let mut j = regions_json(u, m.place.as_ref(), m.quality.res);
-    j["at"] = json!(u.at.map(|p| v3(m.place.map_or(p, |r| r.apply(p)))));
-    j
+    regions_json(&m.quality.unresolved, m.place.as_ref(), m.quality.res)
 }
 
-/// A mesh's `Unresolved` at res `h` as JSON, its regions' boxes and points
-/// placed by `place` (a box turned: the box round it), and how near what it
-/// shows drawn lies to its vertices (mesh: 2 sqrt 3 h, or more where a
-/// region drawn whole may stray farther).
 pub(super) fn regions_json(u: &mesh::Unresolved, place: Option<&Rigid>, h: f64) -> J {
     let pt = |p: V3| v3(place.map_or(p, |r| r.apply(p)));
     let regions: Vec<J> = u
@@ -154,8 +127,7 @@ fn mesh_report(m: &Meshed, cache: &mut HashMap<usize, Arc<mesh::Analysis>>) -> J
            "boundary_edges": an.boundary_edges, "nonmanifold_edges": an.nonmanifold_edges,
            "shells": an.shells.len(), "mesh_volume": n(an.volume), "mesh_area": n(an.area)});
     if let Some(d) = q.deviation {
-        let place = |p: V3| v3(m.place.map_or(p, |r| r.apply(p)));
-        // In the world: the instance's surface may be `off` farther.
+        let place = |p: V3| v3(m.world_point(p));
         r["deviation"] = json!({"max": n(d.max + m.off), "at": place(d.at), "simplified_within": n(q.tol), "simplification": n(q.moved),
             "beyond": d.beyond, "beyond_at": d.first_beyond.map(place), "reach": n(2.0 * q.res)});
     }
@@ -169,14 +141,11 @@ fn mesh_report(m: &Meshed, cache: &mut HashMap<usize, Arc<mesh::Analysis>>) -> J
 pub(crate) fn cmd_mesh(s: &mut Session, a: &Args) -> Result<J, InkError> {
     let t0 = Instant::now();
     let out = a.get("out").map(str::to_string).unwrap_or(format!("out/{}.3mf", s.stem()));
-    // GLB is for seeing: no deviation measured.
     let glb = out.ends_with(".glb");
     let how = if glb { SEEN } else { MeshHow { div: 256.0, tol_per_res: EXPORT_TOL_PER_RES, measure: true, budget: 0.0, by_area: false, finest: 0.0, seen: false } };
     let items = s.items(a)?;
     let (meshed, budget) = mesh_items(s, a, &items, how)?;
     let mesh_ms = t0.elapsed().as_secs_f64() * 1e3;
-    // The file says how it was made: res and the sampled deviation (mm, 4
-    // significant digits).
     let short = |v: f64| format!("{v:.3e}").parse::<f64>().map_or(String::new(), |v| v.to_string());
     let note = |m: &Meshed| {
         let q = &m.quality;
@@ -185,7 +154,6 @@ pub(crate) fn cmd_mesh(s: &mut Session, a: &Args) -> Result<J, InkError> {
     };
     let mut warnings = budget.map_or_else(Vec::new, |b| b.warnings());
     let bytes = if out.ends_with(".stl") {
-        // STL has no instancing: every copy is written out in full.
         let total: usize = meshed.iter().map(|m| m.mesh.tris.len()).sum();
         if total > 50_000_000 {
             return Err(InkError::msg(format!("{total} triangles is too many for STL (no instancing); write .3mf instead")));
@@ -195,7 +163,6 @@ pub(crate) fn cmd_mesh(s: &mut Session, a: &Args) -> Result<J, InkError> {
         let header = if meshed.len() == 1 { note(&meshed[0]) } else { format!("{} objects", meshed.len()) };
         export::stl(&objs, &header)
     } else if out.ends_with(".3mf") {
-        // One mesh resource per distinct mesh; one build item per instance.
         let mut index: HashMap<usize, usize> = HashMap::new();
         let mut uniques: Vec<&Meshed> = Vec::new();
         let mut placed = Vec::new();
@@ -221,16 +188,12 @@ pub(crate) fn cmd_mesh(s: &mut Session, a: &Args) -> Result<J, InkError> {
     mesh_answer(s, a, &out, bytes.len(), mesh_ms, &meshed, warnings)
 }
 
-/// `ink mesh`'s answer, a file of `bytes` written to `out` from `meshed`:
-/// each target's mesh (`mesh_report`), and the warnings: `first`, then each
-/// mesh's own, an accuracy missed, and a target meshed to nothing.
 pub fn mesh_answer(s: &mut Session, a: &Args, out: &str, bytes: usize, mesh_ms: f64, meshed: &[Meshed], first: Vec<String>) -> Result<J, InkError> {
     let mut cache = HashMap::new();
     let distinct = meshed.iter().map(|m| Arc::as_ptr(&m.mesh) as usize).collect::<std::collections::HashSet<_>>().len();
     let objects: Vec<J> = meshed.iter().map(|m| mesh_report(m, &mut cache)).collect();
     let mut r = json!({"out": out, "bytes": bytes, "mesh_ms": n(mesh_ms), "instances": meshed.len(), "distinct_meshes": distinct, "objects": objects});
     if out.ends_with(".glb") {
-        // Viewing meshes taken from the cache and made.
         use std::sync::atomic::Ordering::Relaxed;
         r["meshes_cached"] = json!(ink::seen::HITS.load(Relaxed));
         r["meshes_made"] = json!(ink::seen::MADE.load(Relaxed));
@@ -238,7 +201,6 @@ pub fn mesh_answer(s: &mut Session, a: &Args, out: &str, bytes: usize, mesh_ms: 
     let mut warnings = first;
     warnings.extend(mesh_warnings(meshed));
     warnings.extend(missed_accuracy(meshed, a.f64("accuracy")?));
-    // A target with no material meshes to nothing: say so, not just 0.
     warnings.extend(
         meshed
             .iter()
@@ -253,16 +215,11 @@ pub fn mesh_answer(s: &mut Session, a: &Args, out: &str, bytes: usize, mesh_ms: 
     Ok(r)
 }
 
-/// The meshes as a GLB with the motion over the file's span: each instance
-/// whose placement reads t has its placement sampled (rigid motion). A body
-/// whose shape itself reads t is meshed at the moment asked (--t), and said
-/// so (warnings).
 fn glb_bytes(s: &mut Session, a: &Args, meshed: &[Meshed]) -> Result<(Vec<u8>, Vec<String>), InkError> {
     use ink::gltf::{GlbMesh, GlbNode, GlbScene, Shape};
     let items = s.items(a)?;
     let by_label: HashMap<&str, &Item> = items.iter().map(|it| (it.label.as_str(), it)).collect();
     let reads_t = |s: &Session, roots: &[u32]| roots.iter().any(|&f| s.doc.g.depends_on(f, |v| v == Var::T)) || s.doc.solves_read(roots).iter().any(|&i| s.doc.solves[i].on_t);
-    // Each meshed item, and whether its placement moves.
     let parts: Vec<(&Item, bool)> = meshed
         .iter()
         .map(|m| {
@@ -274,7 +231,6 @@ fn glb_bytes(s: &mut Session, a: &Args, meshed: &[Meshed]) -> Result<(Vec<u8>, V
     let span = s.doc.t_span.unwrap_or((0.0, 1.0));
     let any_moves = parts.iter().any(|p| p.1);
     let (times, ctxs) = if any_moves { motion(s)? } else { (vec![], vec![]) };
-    // Each body's attributes (its catalog record, material, datasheet), once.
     let mut bodies = serde_json::Map::new();
     let mut owned: Vec<(String, Arc<Mesh>, Arc<Vec<[f32; 3]>>, Arc<Vec<[f32; 3]>>, Vec<[f32; 3]>)> = Vec::new();
     let mut index: HashMap<usize, usize> = HashMap::new();
@@ -312,8 +268,6 @@ fn glb_bytes(s: &mut Session, a: &Args, meshed: &[Meshed]) -> Result<(Vec<u8>, V
             }
             _ => None,
         };
-        // A body built with arguments says which it is an instance of (a
-        // parts list counts a catalog part's variants together).
         let extras = match s.doc.body(&name).and_then(|b| b.of.clone()) {
             Some(of) => json!({"body": name, "of": of}),
             None => json!({"body": name}),
@@ -325,7 +279,6 @@ fn glb_bytes(s: &mut Session, a: &Args, meshed: &[Meshed]) -> Result<(Vec<u8>, V
     if any_moves {
         info["span"] = bounds(span.0, span.1);
     }
-    // For a viewer to say what the meshes leave out.
     let left = left_out_json(meshed);
     if !left.is_empty() {
         info["left_out"] = json!(left);
@@ -335,8 +288,6 @@ fn glb_bytes(s: &mut Session, a: &Args, meshed: &[Meshed]) -> Result<(Vec<u8>, V
     Ok((ink::gltf::glb(&scene), warnings))
 }
 
-/// A body's attributes as a GLB's scene extras give them: strings,
-/// constant numbers and data.
 pub fn glb_attrs(s: &Session, attrs: &ink::lang::Attrs) -> J {
     let mut out = serde_json::Map::new();
     for (k, v) in attrs.iter() {
@@ -352,4 +303,31 @@ pub fn glb_attrs(s: &Session, attrs: &ink::lang::Attrs) -> J {
         out.insert(k.clone(), j);
     }
     J::Object(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::mesh::Quality;
+    use super::*;
+
+    #[test]
+    fn left_out_json_filters_unresolved_before_deduping_shared_mesh() {
+        let shared = Arc::new(Mesh { verts: vec![], tris: vec![] });
+        let record = |label: &str, unresolved: mesh::Unresolved| Meshed {
+            label: label.into(),
+            mesh: shared.clone(),
+            colors: Default::default(),
+            normals: Default::default(),
+            paint_at: Default::default(),
+            quality: Arc::new(Quality { res: 0.5, tol: 0.0, uniform_triangles: 0, moved: 0.0, deviation: None, unresolved }),
+            place: None,
+            off: 0.0,
+        };
+        let with_region =
+            || mesh::Unresolved { cells: 1, material: 1, regions: vec![mesh::Region { cells: 1, material: 1, at: [1.0, 2.0, 3.0], ..Default::default() }], ..Default::default() };
+        let left = left_out_json(&[record("clean", mesh::Unresolved::default()), record("flagged", with_region()), record("duplicate", with_region())]);
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0]["target"], "flagged");
+        assert_eq!(left[0]["regions"], 1);
+    }
 }

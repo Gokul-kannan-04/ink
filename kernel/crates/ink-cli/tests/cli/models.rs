@@ -1,19 +1,6 @@
-//! The model rule: every model in examples/, demos/, benchmarks/ and tests/fixtures
-//! passes when `ink check` gives no warning it does not declare and every
-//! claim written in it holds, at the resolution ink picks (one that needs
-//! another says `(res r)`). A file declares, in comment lines:
-//!
-//!   ; expect-status: NAME STATUS    a claim meant to fail, or one with no
-//!                                   guaranteed accuracy: holds, fails or
-//!                                   unknown, `estimate` after holds or fails
-//!                                   whose accuracy is null; matched exactly
-//!   ; expect-warning: TEXT          a warning containing TEXT, given (one
-//!                                   placed by its line starts with the path)
-//!
-//! A model using a package this build lacks is skipped. The models in
-//! `SLOW` (over ~2 s each cold) are validation, not tests: `benchmarks/run.sh`
-//! checks them by this rule (INK_MODELS=slow; INK_MODELS names the files to
-//! check instead); their warnings alone, seconds, are checked every day.
+//! Every model in examples/, demos/, benchmarks/ and tests/fixtures checks with no undeclared warning and
+//! every claim holding. Declared in comment lines: `; expect-status: NAME STATUS` (holds, fails, unknown,
+//! `estimate` after holds/fails) and `; expect-warning: TEXT`. `SLOW` models run via benchmarks/run.sh (INK_MODELS).
 
 use crate::common::*;
 use serde_json::Value;
@@ -22,10 +9,6 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Models over ~2 s each cold (an empty kernel cache, under load: the test
-/// census of 2026-11-18): published validation and heavy examples, checked
-/// by benchmarks/run.sh, before a release or for a change that could move
-/// what they show, not per change. A path, or the start of one.
 const SLOW: &[&str] = &[
     "benchmarks/01-",
     "benchmarks/02-",
@@ -60,8 +43,6 @@ const SLOW: &[&str] = &[
     "examples/spring-press.ink",
     "tests/fixtures/clearance-past-stuck.ink",
 ];
-/// Fixtures that are not models of their own: an input the import test
-/// copies beside the JSON it reads.
 const NOT_MODELS: &[&str] = &["tests/fixtures/import-summary.ink"];
 
 struct Declared {
@@ -93,9 +74,6 @@ fn message(d: &Value) -> String {
     }
 }
 
-/// `ink check` of one model, and what is wrong with its warnings against those it declares; None when it
-/// is skipped. Seconds even for a slow model: every model's are checked every day
-/// (`every_model_gives_only_the_warnings_it_declares`).
 fn checked(path: &Path, dec: &Declared) -> Option<(Value, Vec<String>)> {
     let check = Ink::new(["check", path.to_str().unwrap()]).run().json();
     if check["ok"].as_bool() != Some(true) {
@@ -111,7 +89,6 @@ fn checked(path: &Path, dec: &Declared) -> Option<(Value, Vec<String>)> {
     Some((check, out))
 }
 
-/// What is wrong with one model; None when it is skipped.
 fn problems(path: &Path) -> Option<Vec<String>> {
     let dec = declarations(path);
     let file = path.to_str().unwrap();
@@ -129,7 +106,6 @@ fn problems(path: &Path) -> Option<Vec<String>> {
             return Some(out);
         }
         let rows = a["requirements"].as_array().cloned().unwrap_or_default();
-        // Its counts are of its rows' verdicts.
         let mut counts = BTreeMap::<String, u64>::new();
         for r in &rows {
             *counts.entry(r["verdict"].as_str().unwrap_or("no answer").to_string()).or_default() += 1;
@@ -160,8 +136,6 @@ fn problems(path: &Path) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// The .ink files under examples/, demos/, benchmarks/ and tests/fixtures/, as
-/// paths from the root.
 fn all_models() -> Vec<String> {
     let mut out = vec![];
     for dir in ["examples", "demos", "benchmarks", "tests/fixtures"] {
@@ -178,16 +152,12 @@ fn all_models() -> Vec<String> {
 
 #[test]
 fn every_slow_model_named_is_there() {
-    // Each name is a model here: cargo test filters SLOW and never opens
-    // it, and benchmarks/run.sh, which runs SLOW, would panic on a missing
-    // one.
     let all = all_models();
     let gone: Vec<&&str> = SLOW.iter().chain(NOT_MODELS).filter(|s| !all.iter().any(|m| m.starts_with(**s))).collect();
     assert!(gone.is_empty(), "SLOW or NOT_MODELS in models.rs names no model here: {gone:?}");
 }
 
 fn models() -> Vec<String> {
-    // The slow ones, read here rather than parsed out of this file.
     if std::env::var("INK_MODELS").as_deref() == Ok("slow") {
         let mut out: Vec<String> = all_models().into_iter().filter(|rel| SLOW.iter().any(|s| rel.starts_with(s))).map(|rel| root(&rel)).collect();
         out.sort();
@@ -201,15 +171,10 @@ fn models() -> Vec<String> {
     out
 }
 
-/// How long each model took on the last run here: the slowest start first,
-/// so the run ends with short ones, not one long one alone.
 const SECONDS: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/model-seconds.json");
 
 #[test]
 fn every_model_gives_only_the_warnings_it_declares() {
-    // The slow models too: their claims and meshes take minutes, their check
-    // seconds (47 s for all 32 at 8 threads, 2026-11-23), and a new warning
-    // firing on one was found hours late, three times, in the slow set.
     if std::env::var_os("INK_MODELS").is_some() {
         return;
     }

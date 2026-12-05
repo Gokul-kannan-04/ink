@@ -1,10 +1,6 @@
-//! The topology package through the language: flanges, the MBB beam against the 88-line
-//! code, keep, settling, the design returned, the form's checks.
-
 use ink_ext as ink;
 use std::path::Path;
 
-/// This folder: what the tests load is found from it.
 #[path = "cli/roots.rs"]
 mod roots;
 use roots::ROOT;
@@ -13,7 +9,6 @@ fn load(src: &str) -> ink::lang::Doc {
     ink::load_str(&format!("(import \"std\")\n{src}"), "test", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"))
 }
 
-/// Topology `name` of `src`, at `res`, solved to 1e-9.
 fn topology(src: &str, name: &str, res: Option<f64>) -> ink::topology::Layout {
     let mut d = load(src);
     let ctx = d.ctx(&[], 0.0).unwrap();
@@ -22,7 +17,6 @@ fn topology(src: &str, name: &str, res: Option<f64>) -> ink::topology::Layout {
     l
 }
 
-/// A field a model defines, as a function of the point.
 fn field(d: &ink::lang::Doc, name: &str) -> impl Fn([f64; 3]) -> f64 {
     let ink::lang::Value::Field(f, _) = d.def(name).unwrap().clone() else { panic!("{name} is no field") };
     let (t, ctx) = (ink::tape::Tape::new(&d.g, f), d.ctx(&[], 0.0).unwrap());
@@ -31,8 +25,6 @@ fn field(d: &ink::lang::Doc, name: &str) -> impl Fn([f64; 3]) -> f64 {
 
 #[test]
 fn topology_optimization_finds_the_cantilever_flanges() {
-    // Quasi-2D cantilever: material should go to the top and bottom fibres at
-    // the wall (bending) and leave the neutral axis there.
     let src = "(def domain (move (box 60 2 24) 30 0 0))
 (study beam (shape domain) (elastic (E 2000MPa) (nu 0.3))
   (fix wall (- x 0.5))
@@ -42,7 +34,6 @@ fn topology_optimization_finds_the_cantilever_flanges() {
 (def sol (study-field layout solid))";
     let mut d = load(src);
     let ctx = d.ctx(&[], 0.0).unwrap();
-    // Solved once, at load time (study-field); this is the cached result.
     let l = ink::topology::run(&mut d, &ctx, "layout", None, 1e-8).unwrap();
     let h = &l.record.history;
     let (first, last) = (h[0], *h.last().unwrap());
@@ -51,11 +42,6 @@ fn topology_optimization_finds_the_cantilever_flanges() {
     let at = field(&d, "dens");
     assert!(at([5.0, 0.0, 11.0]) > 0.8 && at([5.0, 0.0, -11.0]) > 0.8, "flanges {} {}", at([5.0, 0.0, 11.0]), at([5.0, 0.0, -11.0]));
     assert!(at([5.0, 0.0, 0.0]) < 0.2, "neutral axis {}", at([5.0, 0.0, 0.0]));
-    // `solid` is a shape's field (1/2 - density), negative where material
-    // was kept: alone it is the optimized part, bounded as master proves it
-    // (the domain and the grid's few cells past it). Kept material reaches
-    // the domain's faces (the wall's fix, the load), so held past the grid
-    // as a quantity is (ResultSpec::shape) it was unbounded.
     let ink::lang::Value::Field(sol, _) = d.def("sol").unwrap().clone() else { panic!() };
     let t = std::sync::Arc::new(ink::tape::Tape::new(&d.g, sol));
     let (lo, hi, _) = ink::query::bounds(&t, &ctx, [-500.0; 3], [500.0; 3]).expect("material");
@@ -67,9 +53,6 @@ fn topology_optimization_finds_the_cantilever_flanges() {
 
 #[test]
 fn topology_reports_the_held_fraction() {
-    // `keep` holds 80% of the domain solid, above the 30% budget: the record
-    // must say so (`ink topology` warns), since the free material then
-    // vanishes.
     let src = "(def domain (move (box 40 4 10) 20 0 0))
 (study beam (shape domain) (elastic (E 2000MPa) (nu 0.3))
   (fix wall (- x 0.5))
@@ -82,22 +65,7 @@ fn topology_reports_the_held_fraction() {
 #[test]
 #[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
 fn topology_matches_the_88_line_codes_mbb_beam() {
-    // Andreassen et al. 2011's MBB half-beam (their 88-line code's example):
-    // 60 x 20 cells, volume 0.5, filter radius 2.4, penalty 3, a unit load
-    // at the top of the symmetry line, rolled at the far bottom corner. Here
-    // a slab one cell thick: x held over the symmetry face's first quarter
-    // cell, z over the corner's, the load on the top corner's. Its sideways
-    // slide is a free motion held at rest: so held, the final solve once
-    // stalled at a residual of 1.3e-5 (the hold swamped the void cells'
-    // diagonal). Compliance over the solid domain's, which cancels the
-    // elements (Q4 there, bricks here: solid 125.9 against 122.2) to first
-    // order: the 88-line code ported to numpy (benchmarks/tools/top88_mbb.py)
-    // gives 1.595 with its own Heaviside filter and 1.512 with this
-    // projection and update (tanh at 1/2, beta 1 to 16, MMA); here 1.525. Within
-    // 3%, the elements' and the supports' difference; the 88-line code's own
-    // three filters span 1.60 to 1.86. And the design settles before its
-    // budget: optimality criteria at beta 16 flipped cells by the whole
-    // move limit to the last iteration.
+    // Andreassen et al. 2011 MBB half-beam: benchmarks/tools/top88_mbb.py gives 1.512 with tanh/MMA (3% Q4 vs hex tol).
     let src = "(def domain (move (box 60 1 20) 30 0.5 10))
 (def sym (- x 0.25))
 (def roller (max (- 59.75 x) (- z 0.25)))
@@ -128,7 +96,6 @@ fn topology_options_are_checked() {
         (format!("{study}(topology t (study nope))"), "no study named 'nope'"),
         (format!("{moved}(topology t (study s) (volume-fraction 0.5) (iterations 2))"), "no (move ...)"),
         (format!("{modal}(topology t (study s))"), "a topology lays out a static elastic study"),
-        // Refused, not clamped to one cell or one update.
         (format!("{study}(topology t (study s) (filter -1))"), "filter must be a positive length"),
         (format!("{study}(topology t (study s) (filter 0))"), "filter must be a positive length"),
         (format!("{study}(topology t (study s) (iterations 0))"), "iterations must be a whole number, at least 1"),
@@ -143,10 +110,6 @@ fn topology_options_are_checked() {
 #[test]
 #[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
 fn topology_holds_no_material_under_supports() {
-    // Only `keep` holds material solid (passive elements, as Sigmund's and
-    // Andreassen et al.'s codes have them): a plane held along its normal
-    // through every cell of a one-cell plate held them all solid, leaving
-    // nothing to optimize. The optimizer empties cells under it.
     let src = "(def domain (move (box 40 1 10) 20 0.5 0))
 (study plate (shape domain) (elastic (E 2000MPa) (nu 0.3))
   (fix wall (- x 0.5)) (fix plane (- y 0.25) (dofs y))
@@ -164,9 +127,6 @@ fn topology_holds_no_material_under_supports() {
 
 #[test]
 fn topology_settles_only_within_its_volume() {
-    // One cell, 0.99 of it to keep: it stopped as settled at iteration 6,
-    // a steepness just doubled, with 0.9999 kept (the update meets the
-    // volume at the steepness it ran at, not the next).
     let src = "(study s (shape (move (box 1 1 1) 0.5 0.5 0.5)) (elastic (E 1000MPa) (nu 0))
   (fix wall (- x 0.25)) (load tip (force 1N 0 0) (region (- 0.75 x))))
 (topology t (study s) (volume-fraction 0.99) (iterations 100) (filter 1))";
@@ -177,9 +137,6 @@ fn topology_settles_only_within_its_volume() {
 
 #[test]
 fn a_topology_out_of_iterations_describes_the_design_it_returns() {
-    // An MBB half-beam given 3 iterations: the summary (the history's last
-    // row) is the returned design's, solved after the last update, not the
-    // one before it (507.3 N mm and 0.4993 reported for 469.8 and 0.4917).
     let src = "(def domain (move (box 12 1 4) 6 0.5 2))
 (study s (shape domain) (elastic (E 1MPa) (nu 0.3))
   (fix sym (- x 0.25) (dofs x)) (fix roller (max (- 11.75 x) (- z 0.25)) (dofs z))
@@ -196,8 +153,6 @@ fn a_topology_out_of_iterations_describes_the_design_it_returns() {
 
 #[test]
 fn topology_solve_is_independent_of_thread_count() {
-    // The complete serialized layout (displacements, stresses, densities,
-    // history), not just a headline value.
     let src = "(body b (shape (box 20 2 8)))
 (study beam (shape (shape-of b)) (elastic (E 2000MPa) (nu 0.3))
   (fix wall (+ x 9.5)) (load tip (force 0 0 -1N) (region (- 9 x))))

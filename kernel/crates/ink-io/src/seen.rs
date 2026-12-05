@@ -1,23 +1,17 @@
-//! Meshes for seeing and for files (a GLB, a render, STL and 3MF): a field
-//! meshed and simplified, with the field's own normals at each triangle's corners for
-//! shading, and its paint (colour, metallic, roughness, transmission) cut where it
-//! changes: no triangle spans two paints, so a label or a seam between
-//! colours is a sharp line, not the zigzag of the triangles it crosses. Cached on disk by the question (ink_kernel::cache): the tape,
-//! the box, the context it reads and every option. A part's mesh depends on the part alone, so an unchanged part
-//! is not meshed again, in any assembly.
+//! Viewing and export meshes: a field meshed and simplified, with the field's normals at triangle corners and
+//! paint cut where it steps (no triangle spans two paints). Cached on disk by tapes, box, context and options.
 
 use ink_core::V3;
-use ink_core::eval::Ctx;
+use ink_core::eval::{Ctx, eval_interval};
+use ink_core::interval::I;
 use ink_core::tape::Tape;
+use ink_core::v3::{norm, normal, sub};
 use ink_kernel::mesh::{Limit, Mesh, Unresolved, mesh_whole};
 use ink_kernel::octree::Local;
 use std::sync::Arc;
 
-/// How a viewing mesh is made: sampled at `res`, simplified to `tol` (else
-/// `tol_per_res` of res), keeping triangles short along x for a strip bent
-/// round arcs as tight as `bend`; sampled, and what it leaves out searched
-/// for, within `limit` (ink_kernel::mesh::mesh_checked: where its grid
-/// would take more bricks, it is made at twice the res, until it does not).
+/// Sampled at `res`, simplified to `tol` (else `tol_per_res` of res), triangles kept short along x for a strip
+/// bent round arcs as tight as `bend`; res doubles while `limit` is exceeded (ink_kernel::mesh::mesh_checked).
 #[derive(Clone, Copy, Debug)]
 pub struct How {
     pub res: f64,
@@ -25,8 +19,7 @@ pub struct How {
     pub tol: Option<f64>,
     pub tol_per_res: f64,
     pub bend: Option<f64>,
-    /// For another program to read as a solid: simplified so no triangle
-    /// passes through another (`simplify_uncrossed`).
+    /// No triangle passes through another (`simplify_uncrossed`), for other programs to read as a solid.
     pub export: bool,
 }
 
@@ -34,28 +27,20 @@ pub struct How {
 pub struct Viewed {
     pub verts: Vec<V3>,
     pub tris: Vec<[u32; 3]>,
-    /// The field's unit normal at each triangle's corners, three per
-    /// triangle (`corner_normals`).
+    /// Three unit field normals per triangle.
     pub normals: Vec<[f32; 3]>,
-    /// Where each vertex's paint is read: `BENEATH_PER_RES` of the res
-    /// under the surface by it, in the material there (`beneath`).
+    /// Where each vertex's paint is read (`beneath`).
     pub paint_at: Vec<V3>,
-    /// The res it was sampled at and the tolerance it was simplified to.
     pub res: f64,
     pub tol: f64,
     /// Triangles at res, before simplification.
     pub uniform_triangles: usize,
-    /// The machine instructions reading its paint ran (`Paint::reads`), and
-    /// reading its field once sampled (splitting, simplifying and shading
-    /// it: `Local::work`): beside its triangles and its sampling, what
-    /// making it cost.
+    /// Machine instructions spent reading paint, and the field once sampled.
     pub paint_work: usize,
     pub field_work: usize,
     /// The farthest a vertex at res moved from the result (<= tol).
     pub moved: f64,
-    /// Sign changes between samples, which the mesh leaves out.
     pub unresolved: Unresolved,
-    /// Found in the cache, not made.
     #[serde(skip)]
     pub cached: bool,
 }
@@ -66,30 +51,27 @@ impl Viewed {
     }
 }
 
-/// Meshes that were found in the cache and made, in this process.
 pub static HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// A change in a paint value (a colour channel, metallic or roughness, 0
-/// to 1) that shows.
+/// A visible change in a paint value (0 to 1).
 const PAINT_STEP: f64 = 1.0 / 64.0;
 
-/// Paint is read this fraction of the res beneath the surface (`beneath`):
-/// a surface has the paint of the material under it, so a paint chosen by
-/// a body's own field (a belt black where the belt is, `select belt`) does
-/// not flip from point to point on the surface, where that field is zero.
-/// Small, so material that thin, sampled at res, still has its own paint.
+/// Paint is read this fraction of res beneath the surface: a paint chosen by a body's own field (zero on the
+/// surface) would otherwise flip point to point; small so thin material still reads its own paint.
 const BENEATH_PER_RES: f64 = 1e-3;
 
-/// The mesh of `tape` over `lo..hi`, from the cache if it was made before.
-/// `paint`: the body's paint values that vary over space; the triangles
-/// across which one steps from one paint to another are kept as sampled
-/// (no simplified triangle spans two paints) and cut along the step
-/// (`cut_paint`).
+/// Triangles across which a paint steps stay as sampled and are cut along the step (`cut_paint`).
 pub fn mesh(tape: &Arc<Tape>, paint: &[Arc<Tape>], ctx: &Ctx, lo: V3, hi: V3, how: How) -> Viewed {
-    let (key, ctx) = key(tape, paint, ctx, lo, hi, how);
-    if let Some(v) = key.and_then(cached) {
-        return v;
+    let tapes: Vec<&Tape> = std::iter::once(&**tape).chain(paint.iter().map(|t| &**t)).collect();
+    let (key, ctx) = ink_kernel::cache::ask_region(crate::code(), "seen mesh", &tapes, ctx, (lo, hi), |fp| {
+        fp.f64(how.res).f64(how.limit.bricks as f64).f64(how.limit.search).f64(how.tol.unwrap_or(-1.0)).f64(how.tol_per_res);
+        fp.f64(how.bend.unwrap_or(-1.0)).f64(how.export as u8 as f64);
+    });
+    if let Some(v) = key.and_then(|k| ink_kernel::cache::load::<Viewed>(KIND, k)) {
+        HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ink_kernel::cache::served();
+        return Viewed { cached: true, ..v };
     }
     MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let v = make(tape, paint, &ctx, lo, hi, how);
@@ -100,26 +82,15 @@ pub fn mesh(tape: &Arc<Tape>, paint: &[Arc<Tape>], ctx: &Ctx, lo: V3, hi: V3, ho
     v
 }
 
-/// About as many points as `surface` takes of a surface.
 const AREA_SAMPLES: f64 = 1000.0;
 
-/// The finest `surface` samples one: cells across its box's longest side.
 const AREA_CELLS: f64 = 2048.0;
 
-/// The area of a shape's surface in `lo..hi` (which holds its material),
-/// all of it: what a mesh of it samples, about two triangles per res
-/// squared. From one point per cell it crosses
-/// (ink_kernel::feature::surface) with the area of its tangent plane in
-/// the cell, from 16 cells across, finer by the square root of the points
-/// wanted over those found (they go as the square of the cells across
-/// where the surface is resolved, more slowly where it is thinner than a
-/// cell: a long extrusion's profile, a belt), until about AREA_SAMPLES, up
-/// to AREA_CELLS across. A sample: a belt's runs read 44 to 82 k mm2 frame
-/// to frame against 50 k drawn, and a surface folded within a cell (a
-/// slotted extrusion's profile, a sheet's two sides) counts once there, a
-/// half to a third of it. 0 where none is found. Cached.
+/// Surface area in lo..hi (about two triangles per res squared) from one tangent-plane sample per crossed cell,
+/// refined from 16 cells across toward AREA_SAMPLES points; a fold within a cell counts once. Cached.
 pub fn surface(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3) -> f64 {
     ink_kernel::cache::memo_region(
+        crate::code(),
         "seen surface",
         &[&**tape],
         ctx,
@@ -139,43 +110,17 @@ pub fn surface(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3) -> f64 {
     )
 }
 
-fn key(tape: &Arc<Tape>, paint: &[Arc<Tape>], ctx: &Ctx, lo: V3, hi: V3, how: How) -> (Option<u128>, Ctx) {
-    let tapes: Vec<&Tape> = std::iter::once(&**tape).chain(paint.iter().map(|t| &**t)).collect();
-    ink_kernel::cache::ask_region("seen mesh", &tapes, ctx, (lo, hi), |fp| {
-        fp.f64(how.res).f64(how.limit.bricks as f64).f64(how.limit.search).f64(how.tol.unwrap_or(-1.0)).f64(how.tol_per_res);
-        fp.f64(how.bend.unwrap_or(-1.0)).f64(how.export as u8 as f64);
-    })
-}
-
-fn cached(key: u128) -> Option<Viewed> {
-    let v = ink_kernel::cache::load::<Viewed>(KIND, key)?;
-    HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    ink_kernel::cache::served();
-    Some(Viewed { cached: true, ..v })
-}
-
 const KIND: &str = "meshes";
 
-/// `mesh`, made, not found in the cache.
 pub fn make(tape: &Arc<Tape>, paint: &[Arc<Tape>], ctx: &Ctx, lo: V3, hi: V3, how: How) -> Viewed {
     made(tape, paint, ctx, lo, hi, how).0
 }
 
-/// `make`, and the points its paint was read at and the machine
-/// instructions that cost (`Paint::reads`: the second and third are the
-/// mesh's `paint_work`).
+/// `make`, and the paint reads it cost (`Paint::reads`).
 fn made(tape: &Arc<Tape>, paint: &[Arc<Tape>], ctx: &Ctx, lo: V3, hi: V3, how: How) -> (Viewed, [usize; 3]) {
-    // Coarser, its grid samples a quarter as much where it sees a surface,
-    // and so may its search.
     let (mut h, mut limit) = (how.res, how.limit);
-    // A block may be drawn whole where each paint keeps within a step over
-    // it; not for a strip bent round arcs, whose triangles stay short.
-    let even = |b: [ink_core::interval::I; 3]| {
-        paint.iter().all(|p| {
-            let r = ink_core::eval::eval_interval(p, ctx, b, None);
-            r.hi.clamp(0.0, 1.0) - r.lo.clamp(0.0, 1.0) <= PAINT_STEP
-        })
-    };
+    // Paint-uniform blocks may be drawn whole, except for a strip bent round arcs.
+    let even = |b| paint_fits(paint, ctx, b);
     let even = how.bend.is_none().then_some(&even as &ink_kernel::mesh::Even<'_>);
     let (fine, mut unresolved) = loop {
         match mesh_whole(tape, ctx, lo, hi, h, limit, how.tol.unwrap_or(how.tol_per_res * h), even) {
@@ -188,7 +133,6 @@ fn made(tape: &Arc<Tape>, paint: &[Arc<Tape>], ctx: &Ctx, lo: V3, hi: V3, how: H
     }
     let tol = how.tol.unwrap_or(how.tol_per_res * h);
     let uniform_triangles = fine.tris.len();
-    // The field near the surface, a tape per block of 8 cells.
     let local = Local::new(tape, ctx, lo, 8.0 * h);
     let field = |p: &[V3]| local.eval(p);
     let under = |p: &[V3]| beneath(&local, p, BENEATH_PER_RES * h);
@@ -223,17 +167,24 @@ fn made(tape: &Arc<Tape>, paint: &[Arc<Tape>], ctx: &Ctx, lo: V3, hi: V3, how: H
     (v, reads)
 }
 
-/// The vertices of the triangles across which a paint value steps: along
-/// one of their edges it changes by more than `PAINT_STEP`, and the change
-/// is a jump, not a gradient or a pattern finer than the sampling (a
-/// motor's laminations, which simplifying blends as the samples do): it
-/// lies between one pair of the edge's quarter points, then of that
-/// quarter's, and is still over half of it there.
+fn paint_fits(tapes: &[Arc<Tape>], ctx: &Ctx, b: [I; 3]) -> bool {
+    tapes.iter().all(|tape| {
+        let r = eval_interval(tape, ctx, b, None);
+        r.hi.clamp(0.0, 1.0) - r.lo.clamp(0.0, 1.0) <= PAINT_STEP
+    })
+}
+
+fn lerp(a: V3, b: V3, s: f64) -> V3 {
+    std::array::from_fn(|k| a[k] + s * (b[k] - a[k]))
+}
+
+/// Vertices of triangles across which a paint jumps (not a gradient or a pattern finer than sampling, which
+/// simplifying blends): the change stays within a quarter of a quarter of an edge and is over half of it there.
 fn paint_steps(m: &Mesh, paint: &Paint) -> Vec<bool> {
-    let mut keep = vec![false; if paint.tapes.is_empty() { 0 } else { m.verts.len() }];
     if paint.tapes.is_empty() {
-        return keep;
+        return Vec::new();
     }
+    let mut keep = vec![false; m.verts.len()];
     for (f, s) in stepping(m, &paint.at(&m.verts), paint).into_iter().enumerate() {
         if s {
             m.tris[f].iter().for_each(|&i| keep[i as usize] = true);
@@ -242,17 +193,12 @@ fn paint_steps(m: &Mesh, paint: &Paint) -> Vec<bool> {
     keep
 }
 
-/// Whether a paint value steps across each triangle (`paint_steps`), given
-/// the paints at its vertices (`Paint::at`).
 fn stepping(m: &Mesh, at: &[f64], paint: &Paint) -> Vec<bool> {
     let mut steps = vec![false; m.tris.len()];
-    let lerp = |a: V3, b: V3, s: f64| -> V3 { std::array::from_fn(|k| a[k] + s * (b[k] - a[k])) };
     let n = paint.tapes.len();
     for j in 0..n {
         let eval = |pts: &[V3]| paint.read(j..j + 1, pts);
         let v: Vec<f64> = at.iter().skip(j).step_by(n).copied().collect();
-        // Each edge it changes along: its triangle, and the stretch the
-        // change lies in (ends and their values).
         let mut open: Vec<(usize, [V3; 2], [f64; 2], f64)> = Vec::new();
         for (f, t) in m.tris.iter().enumerate() {
             for e in 0..3 {
@@ -287,19 +233,9 @@ fn stepping(m: &Mesh, at: &[f64], paint: &Paint) -> Vec<bool> {
     steps
 }
 
-/// Paint finer than the sampling, which a mesh drawing each triangle in its
-/// corners' paint would leave out: a label's strokes narrower than res lie
-/// between vertices, so whole letters (a T's stem) vanish or break, as the
-/// sample points happen to fall. Each edge along which a paint value leaves
-/// the range of its ends' by more than a step, at one of its quarter points
-/// (a stroke or line crossing it, not a gradient, which stays within its
-/// ends'), is halved: its middle moved onto the surface, the triangles round
-/// it split so the mesh stays closed; twice, so a stroke down to a quarter
-/// of res across has vertices in it, and `cut_paint` cuts along its sides.
-/// Only edges in blocks of 8 cells over which some paint is not proven
-/// constant to a step (by its range there) are looked at.
+/// Halves edges where a paint leaves its ends' range by a step at a quarter point (a stroke finer than res would
+/// vanish between vertices), twice; only in blocks where some paint may vary.
 fn split_paint(mut m: Mesh, paint: &Paint, local: &Local, h: f64) -> Mesh {
-    use ink_core::interval::I;
     use std::collections::HashMap;
     let n = paint.tapes.len();
     if n == 0 {
@@ -308,10 +244,7 @@ fn split_paint(mut m: Mesh, paint: &Paint, local: &Local, h: f64) -> Mesh {
     let size = 8.0 * h;
     let block = |p: V3| -> [i64; 3] { std::array::from_fn(|a| (p[a] / size).floor() as i64) };
     let mut varies: HashMap<[i64; 3], bool> = HashMap::new();
-    let mid = |a: V3, b: V3, s: f64| -> V3 { std::array::from_fn(|k| a[k] + s * (b[k] - a[k])) };
-    // Each paint at each vertex (read once; the middles added are read in
-    // the next pass), and the first vertex the last pass added: an edge
-    // without one was looked at then and not split, so is not again.
+    // An edge with no vertex from the last pass was already checked.
     let mut at_vert: Vec<f64> = Vec::new();
     let mut fresh = 0u32;
     for _ in 0..2 {
@@ -320,9 +253,7 @@ fn split_paint(mut m: Mesh, paint: &Paint, local: &Local, h: f64) -> Mesh {
             m.tris.iter().flat_map(|t| (0..3).map(move |e| (t[e].min(t[(e + 1) % 3]), t[e].max(t[(e + 1) % 3])))).filter(|&(_, b)| b >= fresh).collect();
         edges.sort_unstable();
         edges.dedup();
-        // Those in blocks where a paint may change: a block's box, grown by
-        // a cell (an edge's reach past its middle's block), each paint's range.
-        let keys: Vec<[i64; 3]> = edges.iter().map(|&(a, b)| block(mid(m.verts[a as usize], m.verts[b as usize], 0.5))).collect();
+        let keys: Vec<[i64; 3]> = edges.iter().map(|&(a, b)| block(lerp(m.verts[a as usize], m.verts[b as usize], 0.5))).collect();
         let mut new_keys: Vec<[i64; 3]> = keys.iter().filter(|k| !varies.contains_key(*k)).copied().collect();
         new_keys.sort_unstable();
         new_keys.dedup();
@@ -332,21 +263,17 @@ fn split_paint(mut m: Mesh, paint: &Paint, local: &Local, h: f64) -> Mesh {
                 .par_iter()
                 .map(|k| {
                     let b: [I; 3] = std::array::from_fn(|a| I { lo: k[a] as f64 * size - h, hi: (k[a] + 1) as f64 * size + h });
-                    paint.tapes.iter().any(|p| {
-                        let r = ink_core::eval::eval_interval(p, paint.ctx, b, None);
-                        !(r.hi.clamp(0.0, 1.0) - r.lo.clamp(0.0, 1.0) <= PAINT_STEP)
-                    })
+                    !paint_fits(paint.tapes, paint.ctx, b)
                 })
                 .collect()
         };
         varies.extend(new_keys.into_iter().zip(found));
         let edges: Vec<(u32, u32)> = edges.into_iter().zip(&keys).filter(|(_, k)| varies[*k]).map(|(e, _)| e).collect();
-        // Each paint at the quarter points of those edges.
         let pts: Vec<V3> = edges
             .iter()
             .flat_map(|&(a, b)| {
                 let (a, b) = (m.verts[a as usize], m.verts[b as usize]);
-                [0.25, 0.5, 0.75].map(|s| mid(a, b, s))
+                [0.25, 0.5, 0.75].map(|s| lerp(a, b, s))
             })
             .collect();
         let vals = paint.at(&pts);
@@ -361,9 +288,8 @@ fn split_paint(mut m: Mesh, paint: &Paint, local: &Local, h: f64) -> Mesh {
         if split.is_empty() {
             break;
         }
-        // Each split edge's middle, on the surface (a Newton step from the
-        // chord's middle, kept within a quarter of the edge of it).
-        let chords: Vec<V3> = split.iter().map(|&(a, b)| mid(m.verts[a as usize], m.verts[b as usize], 0.5)).collect();
+        // Each middle: a Newton step from the chord's middle onto the surface, within a quarter of the edge.
+        let chords: Vec<V3> = split.iter().map(|&(a, b)| lerp(m.verts[a as usize], m.verts[b as usize], 0.5)).collect();
         let g = local.grads(&chords);
         let base = m.verts.len() as u32;
         fresh = base;
@@ -371,12 +297,11 @@ fn split_paint(mut m: Mesh, paint: &Paint, local: &Local, h: f64) -> Mesh {
         for (k, (&(a, b), (c, g))) in split.iter().zip(chords.iter().zip(&g)).enumerate() {
             let n2 = g[1] * g[1] + g[2] * g[2] + g[3] * g[3];
             let step: V3 = if n2 > 0.0 && n2.is_finite() { [1, 2, 3].map(|i| g[0] * g[i] / n2) } else { [0.0; 3] };
-            let reach = 0.25 * ink_core::v3::norm(ink_core::v3::sub(m.verts[a as usize], m.verts[b as usize]));
-            let p = if ink_core::v3::norm(step) <= reach { ink_core::v3::sub(*c, step) } else { *c };
+            let reach = 0.25 * norm(sub(m.verts[a as usize], m.verts[b as usize]));
+            let p = if norm(step) <= reach { sub(*c, step) } else { *c };
             m.verts.push(p);
             middle.insert((a, b), base + k as u32);
         }
-        // Each triangle split by its halved edges, its corners' order kept.
         let half = |a: u32, b: u32| middle.get(&(a.min(b), a.max(b))).copied();
         let mut tris = Vec::with_capacity(m.tris.len() + 3 * split.len());
         for t in &m.tris {
@@ -390,7 +315,6 @@ fn split_paint(mut m: Mesh, paint: &Paint, local: &Local, h: f64) -> Mesh {
                     tris.extend([[p, pq, s], [pq, q, s]]);
                 }
                 2 => {
-                    // The whole edge is s-p: p-q and q-s are halved.
                     let u = mids.iter().position(Option::is_none).unwrap();
                     let (s, p, q) = (r(u), r(u + 1), r(u + 2));
                     let (pq, qs) = (mids[(u + 1) % 3].unwrap(), mids[(u + 2) % 3].unwrap());
@@ -407,20 +331,8 @@ fn split_paint(mut m: Mesh, paint: &Paint, local: &Local, h: f64) -> Mesh {
     m
 }
 
-/// Points of the surface moved to where their paint is read (`beneath`).
-type Under<'a> = dyn Fn(&[V3]) -> Vec<V3> + 'a;
-
-/// Points by the surface moved into the material under them: to `d` under
-/// the surface nearest them, as the field's value and gradient place it
-/// (Newton steps: one on a face, one per face meeting at an edge or
-/// corner), kept once at least half that deep. So a point is read beside
-/// its own stretch of surface, not across a gap in material beyond (a gap
-/// can be stepped over only where it is narrower than the point's distance
-/// from the surface, plus `d`), and a sheet down to `d` thick is read
-/// inside. Points it cannot take there (no gradient, material thinner than
-/// `d`) are left where they are. (Not at the mesher's own samples in the
-/// material: those are on its cells' edges, up to a cell sideways from a
-/// vertex placed within the cell, which would move a label's edge.)
+/// Points moved `d` beneath the surface by Newton steps (kept once half that deep), so paint is read in the
+/// point's own material, not across a gap; points that can't get there (no gradient, thinner than `d`) stay.
 fn beneath(local: &Local, pts: &[V3], d: f64) -> Vec<V3> {
     let mut at = pts.to_vec();
     let mut todo: Vec<usize> = (0..pts.len()).collect();
@@ -430,9 +342,9 @@ fn beneath(local: &Local, pts: &[V3], d: f64) -> Vec<V3> {
             .into_iter()
             .zip(g)
             .filter_map(|(i, g)| {
-                let n = ink_core::v3::norm([g[1], g[2], g[3]]);
+                let n = norm([g[1], g[2], g[3]]);
                 if g[0] <= -0.5 * d * n {
-                    return None; // deep enough
+                    return None;
                 }
                 if !(n > 0.0 && n.is_finite()) || step == 3 {
                     at[i] = pts[i];
@@ -447,35 +359,25 @@ fn beneath(local: &Local, pts: &[V3], d: f64) -> Vec<V3> {
     at
 }
 
-/// A body's paint values that vary over space, read at points of its
-/// surface: each beneath it (`beneath`), on the paint's tape simplified to
-/// each block of 8 cells the points are in, as the field's is (`Local`),
-/// so a paint chosen among many parts (a wheel's rollers, each its own
-/// colour) reads in a block only the parts near it. Points are read in
-/// runs, each of the points in `RUN_BLOCKS` blocks together in space
-/// (`runs`), the run's simplified tapes dropped after it: the blocks held
-/// are a run's for each paint, not the whole surface's.
+/// Paint read on tapes simplified per block of 8 cells (as `Local`), in Morton-ordered runs of `RUN_BLOCKS`
+/// blocks so only one run's blocks are held at a time.
 struct Paint<'a> {
     tapes: &'a [Arc<Tape>],
     ctx: &'a Ctx,
-    under: &'a Under<'a>,
+    under: &'a (dyn Fn(&[V3]) -> Vec<V3> + 'a),
     origin: V3,
     size: f64,
-    /// Paint values read so far, the machine instructions reading them ran,
-    /// and making the blocks' tapes they were read on.
+    /// Values read, their instructions, and the instructions building the blocks' tapes.
     reads: std::cell::Cell<[usize; 3]>,
 }
 
-/// The blocks of 8 cells a run of a `Paint`'s points lies in.
 const RUN_BLOCKS: usize = 2048;
 
 impl Paint<'_> {
-    /// Every paint value at each point (0 to 1), the point's values together.
     fn at(&self, pts: &[V3]) -> Vec<f64> {
         self.read(0..self.tapes.len(), pts)
     }
 
-    /// The paint values `which` at each point, the point's values together.
     fn read(&self, which: std::ops::Range<usize>, pts: &[V3]) -> Vec<f64> {
         let n = which.len();
         let mut out = vec![0.0; n * pts.len()];
@@ -488,12 +390,8 @@ impl Paint<'_> {
         out
     }
 
-    /// The points in runs (their indices), each the points in at most
-    /// `RUN_BLOCKS` blocks, taken in Morton order (so a run's blocks are
-    /// together in space and share their larger blocks).
     fn runs(&self, pts: &[V3]) -> Vec<Vec<u32>> {
         use rayon::prelude::*;
-        // Each block coordinate's bits, every third bit, to 21 bits.
         let spread = |v: u64| (0..21).fold(0u64, |m, b| m | ((v >> b) & 1) << (3 * b));
         let (origin, size) = (self.origin, self.size);
         let key = |p: &V3| -> u64 {
@@ -519,24 +417,17 @@ impl Paint<'_> {
         runs
     }
 
-    /// A reader for one run of points (which keeps the blocks it reads).
     fn run(&self) -> Run<'_> {
         Run { paint: self, local: self.tapes.iter().map(|t| Local::new(t, self.ctx, self.origin, self.size)).collect() }
     }
 }
 
-/// A `Paint` reading one run of points: each paint's blocks, kept while
-/// it is.
 struct Run<'a> {
     paint: &'a Paint<'a>,
     local: Vec<Local<'a>>,
 }
 
 impl Run<'_> {
-    fn at(&self, pts: &[V3]) -> Vec<f64> {
-        self.read(0..self.local.len(), pts)
-    }
-
     fn read(&self, which: std::ops::Range<usize>, pts: &[V3]) -> Vec<f64> {
         let n = which.len();
         let mut out = vec![0.0; n * pts.len()];
@@ -551,26 +442,12 @@ impl Run<'_> {
     }
 }
 
-/// Whether two points have the same paint: no value differs by a step.
-fn same(a: &[f64], b: &[f64]) -> bool {
-    apart(a, b) <= PAINT_STEP
-}
-
-/// How far apart two paints are: the most any value differs.
 fn apart(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).fold(0.0, |d, (x, y)| d.max((x - y).abs()))
 }
 
-/// The mesh with its paint cut where it steps: each triangle whose corners
-/// have two paints, one corner against two, is cut where the paint changes
-/// along its two edges from that corner (bisected, each middle going to the
-/// end whose paint it is nearer, to a millionth of the edge): the corner's
-/// triangle and the other two's quad, each with its own vertices at the cut
-/// (a millionth of an edge apart), so each has one paint. Its triangles are
-/// as sampled at `res` (`paint_steps` kept them from simplifying), so a
-/// curve of the paint's boundary within one is cut as a chord of a cell. A
-/// triangle with three paints at its corners is left whole, and one whose
-/// paint changes gradually (no step) is not cut.
+/// Cuts each triangle whose corners have two paints (one against two) along the bisected change on its two
+/// edges from the lone corner, so each piece has one paint; three-paint and gradual triangles stay whole.
 fn cut_paint(mut m: Mesh, paint: &Paint, res: f64) -> Mesh {
     use std::collections::HashMap;
     let n = paint.tapes.len();
@@ -580,7 +457,6 @@ fn cut_paint(mut m: Mesh, paint: &Paint, res: f64) -> Mesh {
     let at = paint.at(&m.verts);
     let steps = stepping(&m, &at, paint);
     let at = |i: u32| &at[i as usize * n..(i as usize + 1) * n];
-    // Each cut triangle: its lone corner, then the other two, in its order.
     let lone: Vec<Option<[u32; 3]>> = m
         .tris
         .iter()
@@ -590,8 +466,8 @@ fn cut_paint(mut m: Mesh, paint: &Paint, res: f64) -> Mesh {
                 return None;
             }
             let p = t.map(at);
-            let (ab, bc, ca) = (same(p[0], p[1]), same(p[1], p[2]), same(p[2], p[0]));
-            match (ab, bc, ca) {
+            let same = |a, b| apart(a, b) <= PAINT_STEP;
+            match (same(p[0], p[1]), same(p[1], p[2]), same(p[2], p[0])) {
                 (false, true, false) => Some(t),
                 (false, false, true) => Some([t[1], t[2], t[0]]),
                 (true, false, false) => Some([t[2], t[0], t[1]]),
@@ -599,8 +475,6 @@ fn cut_paint(mut m: Mesh, paint: &Paint, res: f64) -> Mesh {
             }
         })
         .collect();
-    // The edges cut, from a lone corner to another, and where: bisected
-    // together, `ends[k]` keeping one end with the lone corner's paint.
     let mut cuts: HashMap<(u32, u32), usize> = HashMap::new();
     let mut ends: Vec<(u32, u32, V3, V3)> = Vec::new();
     for c in lone.iter().flatten() {
@@ -611,13 +485,12 @@ fn cut_paint(mut m: Mesh, paint: &Paint, res: f64) -> Mesh {
             });
         }
     }
-    // In runs of edges together in space, each reading its blocks once.
     let firsts: Vec<V3> = ends.iter().map(|e| e.2).collect();
     for edges in paint.runs(&firsts) {
         let run = paint.run();
         for _ in 0..20 {
             let mids: Vec<V3> = edges.iter().map(|&k| std::array::from_fn(|a| 0.5 * (ends[k as usize].2[a] + ends[k as usize].3[a]))).collect();
-            let pm = run.at(&mids);
+            let pm = run.read(0..n, &mids);
             for (&k, (pm, x)) in edges.iter().zip(pm.chunks(n).zip(mids)) {
                 let e = &mut ends[k as usize];
                 if apart(pm, at(e.0)) <= apart(pm, at(e.1)) {
@@ -628,7 +501,6 @@ fn cut_paint(mut m: Mesh, paint: &Paint, res: f64) -> Mesh {
             }
         }
     }
-    // Each cut edge's two new vertices: the one by its end `a` first.
     let base = m.verts.len() as u32;
     for &(_, _, p, q) in &ends {
         m.verts.extend([p, q]);
@@ -648,81 +520,51 @@ fn cut_paint(mut m: Mesh, paint: &Paint, res: f64) -> Mesh {
             }
         }
     }
-    // Less those of no area: a cut through a corner on the paint's edge.
-    let area = |t: &[u32; 3]| {
-        ink_core::v3::norm(ink_core::v3::cross(
-            ink_core::v3::sub(m.verts[t[1] as usize], m.verts[t[0] as usize]),
-            ink_core::v3::sub(m.verts[t[2] as usize], m.verts[t[0] as usize]),
-        ))
-    };
-    tris.retain(|t| area(t) > 1e-12 * res * res);
+    // Drop zero-area triangles (a cut through a corner on the paint's edge).
+    tris.retain(|t| norm(normal(t.map(|i| m.verts[i as usize]))) > 1e-12 * res * res);
     m.tris = tris;
     m
 }
 
-/// Whether the shape may crease or corner within `r` of each point: over
-/// the box `r` round it, the field's gradient may turn abruptly
-/// (Tape::may_crease, from its block's tape, `local`): two branches meet
-/// there whose gradients point apart. Elsewhere its normal turns smoothly
-/// there. A vertex of a mesh simplified to tol lies within tol of the
-/// surface it stands for: of a crease it was placed on, too.
-///
-/// Branches whose gradients' bounds over the box cannot show them apart
-/// (they hold 0: an emax's, so std's extrude-z and rounded-rect-2d's)
-/// are told apart by their gradients at the point itself, exact there: two
-/// that may meet in the box and point apart at its centre may crease in it.
-/// Taking a smooth vertex for a crease costs a corner its neighbours'
-/// normal (its triangle's own, a quarter of the way in, instead); taking a
-/// crease for smooth gives a face the other face's normal at its corner,
-/// and shades it across with a wedge of the wrong light.
+/// Whether the shape may crease within `r` of each point (Tape::may_crease). Branches whose gradient bounds
+/// cannot tell them apart are compared by their exact gradients at the point.
 fn creased(local: &Local, ctx: &Ctx, pts: &[V3], r: f64) -> Vec<bool> {
-    use ink_core::interval::I;
     use rayon::prelude::*;
     pts.par_iter()
         .map(|p| {
             let b: [I; 3] = std::array::from_fn(|a| I::new(p[a] - r, p[a] + r));
             let tape = local.tape_over(&b);
-            creased_at(&tape, ctx, b, || ink_core::eval::eval_interval_grad_every(&tape, ctx, p.map(I::point)))
+            creased_at(&tape, ctx, b, |ch, live| ink_core::eval::eval_interval_grad_live(&tape, ctx, p.map(I::point), ch, live))
         })
         .collect()
 }
 
-/// `creased` over the box `b`, from `tape` (the field there), `at` the
-/// field's gradients at the point.
-fn creased_at(tape: &Tape, ctx: &Ctx, b: [ink_core::interval::I; 3], at: impl FnOnce() -> Vec<ink_core::interval::G>) -> bool {
+fn creased_at(tape: &Tape, ctx: &Ctx, b: [I; 3], at: impl FnOnce(&[u8], &[bool]) -> Vec<ink_core::interval::G>) -> bool {
     use ink_core::interval::G;
     let mut ch = vec![ink_core::tape::BOTH; tape.len()];
     ink_core::eval::eval_interval(tape, ctx, b, Some(&mut ch));
-    let over = ink_core::eval::eval_interval_grad_every(tape, ctx, b);
+    let live = tape.live(&ch);
+    let over = ink_core::eval::eval_interval_grad_live(tape, ctx, b, &ch, &live);
     if tape.may_crease(&ch, &over) {
         return true;
     }
     if !tape.may_turn(&ch, &over) {
         return false;
     }
-    // The box's values (which branches may meet, where an abs or floor
-    // may turn), the point's gradients.
-    let mixed: Vec<G> = over.iter().zip(at()).map(|(o, a)| G { d: a.d, ..*o }).collect();
+    let mixed: Vec<G> = over.iter().zip(at(&ch, &live)).map(|(o, a)| G { d: a.d, ..*o }).collect();
     tape.may_crease(&ch, &mixed)
 }
 
-/// The field's unit normal at each triangle's corners: at the vertex where
-/// the shape is smooth (`creased`), so shading is continuous across
-/// triangles. At a vertex on a crease or corner the gradient takes one
-/// side, so the corner takes the side its triangle lies on: the normal of
-/// the surface where the triangle stands for it, a quarter of the way in
-/// from the corner to the triangle's centre, else at the centre, else at
-/// the vertex (`onto`), else the triangle's own. Where the field has no
-/// gradient, the face's.
+/// Field unit normals at triangle corners: the vertex's where smooth; on a crease, the surface's a quarter of
+/// the way toward the triangle's centre, else at the centre, else the vertex's, else the face's.
 fn corner_normals(m: &Mesh, values: &dyn Fn(&[V3]) -> Vec<f64>, grads: &dyn Fn(&[V3]) -> Vec<[f64; 4]>, creased: &[bool], reach: f64) -> Vec<[f32; 3]> {
     let unit = |v: V3| {
-        let l = ink_core::v3::norm(v);
+        let l = norm(v);
         (l > 0.0 && l.is_finite()).then(|| v.map(|x| x / l))
     };
     let grad = |g: [f64; 4]| unit([g[1], g[2], g[3]]);
     let vertex: Vec<Option<V3>> = grads(&m.verts).into_iter().map(grad).collect();
-    let face: Vec<Option<V3>> = m.tris.iter().map(|t| unit(ink_core::v3::normal(t.map(|i| m.verts[i as usize])))).collect();
-    // A creased corner's samples: a quarter of the way in, the centre.
+    let face: Vec<Option<V3>> = m.tris.iter().map(|t| unit(normal(t.map(|i| m.verts[i as usize])))).collect();
     let mut wanted: Vec<(usize, [V3; 2], V3)> = Vec::new();
     for (f, t) in m.tris.iter().enumerate() {
         let (Some(n), true) = (face[f], t.iter().any(|&i| creased[i as usize])) else { continue };
@@ -734,7 +576,6 @@ fn corner_normals(m: &Mesh, values: &dyn Fn(&[V3]) -> Vec<f64>, grads: &dyn Fn(&
             }
         }
     }
-    // The gradient where each start lands on the surface, where it does.
     let found = |starts: &[V3], dirs: &[V3]| -> Vec<Option<V3>> {
         let on = onto(values, starts, dirs, reach);
         let at: Vec<V3> = on.iter().flatten().copied().collect();
@@ -765,20 +606,13 @@ fn corner_normals(m: &Mesh, values: &dyn Fn(&[V3]) -> Vec<f64>, grads: &dyn Fn(&
         .collect()
 }
 
-/// Each point moved along its direction to the surface: to the nearest
-/// sign change of the field within `reach` either way (looked for from
-/// reach / 64 out, doubling), then closed in on by false position. None
-/// where there is none: the point is over a face that stands for nothing
-/// there (a thin triangle reaching over a crease, within tol, its point
-/// over air beyond it).
+/// Each point moved along its direction to the nearest sign change within `reach` (doubling from reach / 64),
+/// then Illinois false position; None where there is no surface.
 fn onto(values: &dyn Fn(&[V3]) -> Vec<f64>, pts: &[V3], dirs: &[V3], reach: f64) -> Vec<Option<V3>> {
     let along = |p: V3, d: V3, s: f64| -> V3 { std::array::from_fn(|k| p[k] + s * d[k]) };
     let at0 = values(pts);
     let side = |i: usize, f: f64| f.is_finite() && f != 0.0 && (f > 0.0) == (at0[i] > 0.0);
-    // Each point's bracket: s where the field has its sign at 0, and s
-    // where it has the other (or is 0), with the field's values there.
     let mut bracket: Vec<Option<[f64; 4]>> = at0.iter().map(|&f| (f == 0.0).then_some([0.0, 0.0, 0.0, 0.0])).collect();
-    // The values at -s and s of the step before (at 0, the first).
     let mut before: Vec<[f64; 2]> = at0.iter().map(|&f| [f, f]).collect();
     let mut s = reach / 64.0;
     while s <= reach * (1.0 + 1e-9) {
@@ -789,11 +623,8 @@ fn onto(values: &dyn Fn(&[V3]) -> Vec<f64>, pts: &[V3], dirs: &[V3], reach: f64)
         let q: Vec<V3> = open.iter().flat_map(|&i| [along(pts[i], dirs[i], -s), along(pts[i], dirs[i], s)]).collect();
         let f = values(&q);
         for (k, &i) in open.iter().enumerate() {
-            // Toward the surface first: against the field's sign along the
-            // outward normal.
             let order = if at0[i] > 0.0 { [(0, -s), (1, s)] } else { [(1, s), (0, -s)] };
             if let Some(&(j, end)) = order.iter().find(|&&(j, _)| f[2 * k + j].is_finite() && !side(i, f[2 * k + j])) {
-                // The first doubling's inner end is 0, not half of it.
                 let inner = if s <= reach / 64.0 * (1.0 + 1e-9) { 0.0 } else { end / 2.0 };
                 bracket[i] = Some([inner, before[i][j], end, f[2 * k + j]]);
             }
@@ -801,14 +632,7 @@ fn onto(values: &dyn Fn(&[V3]) -> Vec<f64>, pts: &[V3], dirs: &[V3], reach: f64)
         }
         s *= 2.0;
     }
-    // False position, each step's sample where the line through the
-    // bracket's ends crosses 0, the value at an end kept twice running
-    // halved so that end moves too (Illinois): a few steps where the field
-    // is smooth along the line, one where it is linear. A step that has
-    // not halved the bracket in two bisects it instead.
     let tight = reach * 2f64.powi(-46);
-    // Per point: the end kept the steps before (1 the inner, -1 the outer,
-    // 2 or -2 twice running), and the bracket's width two steps before.
     let (mut kept, mut was) = (vec![0i8; pts.len()], vec![[f64::INFINITY; 2]; pts.len()]);
     for _ in 0..64 {
         let open: Vec<usize> = (0..pts.len()).filter(|&i| bracket[i].is_some_and(|[a, _, b, _]| (b - a).abs() > tight)).collect();
@@ -838,7 +662,6 @@ fn onto(values: &dyn Fn(&[V3]) -> Vec<f64>, pts: &[V3], dirs: &[V3], reach: f64)
             });
         }
     }
-    // The bracket's end past the crossing: within reach / 2^46 of it.
     bracket.iter().enumerate().map(|(i, b)| b.map(|[_, _, end, _]| along(pts[i], dirs[i], end))).collect()
 }
 
@@ -847,7 +670,6 @@ mod tests {
     use super::*;
     use ink_core::graph::{Graph, Var};
 
-    /// A unit cube, |p|_inf - 1, as a tape.
     fn cube() -> Arc<Tape> {
         let mut g = Graph::new();
         let [x, y, z] = [Var::X, Var::Y, Var::Z].map(|v| g.var(v));
@@ -864,11 +686,6 @@ mod tests {
 
     #[test]
     fn a_vertex_where_no_branch_can_turn_is_smooth_without_its_gradients() {
-        // A gyroid's sheet, its wall |g| - 0.3 cut by a slab: over a box
-        // on the wall away from the slab's faces nothing can turn (the abs
-        // reads a value away from 0, the max picks the wall), so its point's
-        // gradients are not read. Beside the slab's face they are, and a
-        // crease where the wall meets it is found.
         let mut g = Graph::new();
         let [x, y, z] = [Var::X, Var::Y, Var::Z].map(|v| g.var(v));
         let [sx, sy, sz] = [x, y, z].map(|v| g.un(ink_core::graph::UnOp::Sin, v));
@@ -890,18 +707,15 @@ mod tests {
             let tape = &tape;
             let ctx = &ctx;
             let reads = &reads;
-            move || {
+            move |ch: &[u8], live: &[bool]| {
                 reads.set(reads.get() + 1);
-                ink_core::eval::eval_interval_grad_every(tape, ctx, p.map(ink_core::interval::I::point))
+                ink_core::eval::eval_interval_grad_live(tape, ctx, p.map(I::point), ch, live)
             }
         };
-        let around = |p: V3, r: f64| -> [ink_core::interval::I; 3] { std::array::from_fn(|a| ink_core::interval::I::new(p[a] - r, p[a] + r)) };
-        // On the wall: g = 0.3 at (x, 0, 0) where sin x = 0.3.
+        let around = |p: V3, r: f64| -> [I; 3] { std::array::from_fn(|a| I::new(p[a] - r, p[a] + r)) };
         let on = [0.3f64.asin(), 0.0, 0.0];
         assert!(!creased_at(&tape, &ctx, around(on, 1e-3), at(on)), "the wall is smooth");
         assert_eq!(reads.get(), 0, "its gradients were read");
-        // Where the wall meets the slab's top: sin x + sin 1 cos x = 0.3
-        // at (x, 0, 1).
         let s1 = 1f64.sin();
         let edge = [(0.3 / (1.0 + s1 * s1).sqrt()).asin() - s1.atan2(1.0), 0.0, 1.0];
         assert!(creased_at(&tape, &ctx, around(edge, 1e-3), at(edge)), "the wall meets the slab's face in a crease");
@@ -909,9 +723,6 @@ mod tests {
 
     #[test]
     fn a_creased_corner_samples_its_triangles_centre_only_where_its_quarter_point_finds_no_surface() {
-        // A cube's corners, every one creased: each reads the surface a
-        // quarter of the way into its triangle, which finds the cube's face
-        // there, and so never moves the triangle's centre onto it.
         let how = How { res: 0.2, limit: Limit::GRID, tol: None, tol_per_res: 0.25, bend: None, export: false };
         let (tape, ctx) = (cube(), Ctx::new(0.0, vec![]));
         let v = make(&tape, &[], &ctx, [-1.2; 3], [1.2; 3], how);
@@ -924,8 +735,6 @@ mod tests {
         let grads = |p: &[V3]| ink_core::eval::eval_grads(&tape, &ctx, p);
         let normals = corner_normals(&m, &values, &grads, &vec![true; m.verts.len()], v.res);
         assert_eq!(normals, v.normals[..], "the normals as made");
-        // Each start: its value, the steps out to a crossing (two samples
-        // each) and those closing in on it.
         let starts = 3 * m.tris.len();
         let per = samples.get() as f64 / starts as f64;
         assert!(per <= 7.0, "{per} samples a corner");
@@ -933,13 +742,10 @@ mod tests {
 
     #[test]
     fn a_point_is_moved_onto_the_surface_in_a_few_samples() {
-        // Points beside a ball, inside and out, each moved along a line
-        // tilted off its normal (the field curves along it): each lands
-        // past the surface, within reach / 2^46 of it, in a few samples.
         let samples = std::cell::Cell::new(0);
         let ball = |p: &[V3]| -> Vec<f64> {
             samples.set(samples.get() + p.len());
-            p.iter().map(|q| ink_core::v3::norm(*q) - 1.0).collect()
+            p.iter().map(|q| norm(*q) - 1.0).collect()
         };
         let (mut pts, mut dirs) = (Vec::new(), Vec::new());
         for k in 0..200 {
@@ -956,7 +762,7 @@ mod tests {
         assert!(per <= 24.0, "{per} samples a point");
         for (k, p) in on.iter().enumerate() {
             let p = p.unwrap_or_else(|| panic!("point {k} found no surface"));
-            let (start, end) = (ink_core::v3::norm(pts[k]) - 1.0, ink_core::v3::norm(p) - 1.0);
+            let (start, end) = (norm(pts[k]) - 1.0, norm(p) - 1.0);
             assert!(end == 0.0 || (end > 0.0) != (start > 0.0), "point {k} stops short of the surface");
             assert!(end.abs() <= reach * 2f64.powi(-46), "point {k} is {end:e} from the surface");
         }
@@ -964,9 +770,6 @@ mod tests {
 
     #[test]
     fn a_cube_is_shaded_flat_to_its_edges() {
-        // Every corner normal is its face's axis exactly, also at the
-        // vertices on the cube's edges and corners (where the field's
-        // gradient there would take one side).
         let how = How { res: 0.2, limit: Limit::GRID, tol: None, tol_per_res: 0.25, bend: None, export: false };
         let v = make(&cube(), &[], &Ctx::new(0.0, vec![]), [-1.2; 3], [1.2; 3], how);
         assert_eq!(v.normals.len(), 3 * v.tris.len());
@@ -982,12 +785,6 @@ mod tests {
 
     #[test]
     fn shading_turns_at_every_crease_however_shallow_and_nowhere_else() {
-        // A 24-sided prism: its sides meet at 15 degrees. Each corner of a
-        // side's triangles takes the normal of a side it is on: at a vertex
-        // on a crease, the side its triangle lies on (one side's gradient
-        // there would shade the next side 15 degrees off); elsewhere, the
-        // vertex's side or (a triangle simplified across a crease, within
-        // tol of both sides) its triangle's.
         let mut g = Graph::new();
         let [x, y, z] = [Var::X, Var::Y, Var::Z].map(|v| g.var(v));
         let step = std::f64::consts::TAU / 24.0;
@@ -1007,7 +804,6 @@ mod tests {
         let f = g.max(r, az);
         let how = How { res: 0.05, limit: Limit::GRID, tol: None, tol_per_res: 0.25, bend: None, export: false };
         let v = make(&Arc::new(Tape::new(&g, f)), &[], &Ctx::new(0.0, vec![]), [-1.2; 3], [1.2; 3], how);
-        // The side a point is on, and whether it is on a crease.
         let side = |p: V3| {
             let s = p[1].atan2(p[0]) / step;
             (s.floor() as i64, (s - s.round()).abs() < 1e-6)
@@ -1034,7 +830,6 @@ mod tests {
             }
         }
         assert!(checked > 100, "{checked}");
-        // A ball: smooth, so each vertex has one normal, its own.
         let mut g = Graph::new();
         let [x, y, z] = [Var::X, Var::Y, Var::Z].map(|v| g.var(v));
         let (xx, yy, zz) = (g.mul(x, x), g.mul(y, y), g.mul(z, z));
@@ -1053,8 +848,6 @@ mod tests {
 
     #[test]
     fn an_abs_creases_shading_and_a_min_of_one_surface_twice_does_not() {
-        // An octahedron, |x| + |y| + |z| - 1: its faces meet where an abs
-        // turns, at 109 degrees; each corner takes its face's normal.
         let mut g = Graph::new();
         let axes = [Var::X, Var::Y, Var::Z].map(|v| g.var(v));
         let a = axes.map(|a| g.un(ink_core::graph::UnOp::Abs, a));
@@ -1075,8 +868,6 @@ mod tests {
                 assert!(dot > 0.99, "{n:?} at {q:?}");
             }
         }
-        // A ball as min(f, 2 f): the min never decides, but both sides'
-        // normals are one: each vertex has one normal.
         let mut g = Graph::new();
         let [x, y, z] = [Var::X, Var::Y, Var::Z].map(|v| g.var(v));
         let (xx, yy, zz) = (g.mul(x, x), g.mul(y, y), g.mul(z, z));
@@ -1097,13 +888,6 @@ mod tests {
 
     #[test]
     fn a_pocket_and_its_rim_are_shaded_flat_to_their_edges() {
-        // A block with a pocket cut down into it, extruded as std's
-        // extrude-z is (an emax of its outline's field and the slab's):
-        // the floor meets the walls at a concave crease. Over a box round a
-        // vertex there, the bounds of the outline's gradient (an emax's
-        // too) hold 0, so they cannot show the wall and floor apart; at the
-        // vertex they are. Each floor corner takes the floor's normal, not
-        // the wall's the field's gradient at a vertex on the crease takes.
         let mut g = Graph::new();
         let [x, y, z] = [Var::X, Var::Y, Var::Z].map(|v| g.var(v));
         let abs = |g: &mut Graph, v, half: f64| {
@@ -1112,18 +896,12 @@ mod tests {
             let h = g.constant(half);
             g.sub(a, h)
         };
-        // The block: |x| <= 1, |y| <= 0.31, -0.5 <= z <= top, its top
-        // between the grid's samples too: round the pocket a rim little
-        // more than a cell wide, as a bin's wall is.
         let top = 0.5137;
         let centre = g.constant((top - 0.5) / 2.0);
         let zc = g.sub(z, centre);
         let (bx, by, bz) = (abs(&mut g, x, 1.0), abs(&mut g, y, 0.31), abs(&mut g, zc, (top + 0.5) / 2.0));
         let block = g.max(bx, by);
         let block = g.max(block, bz);
-        // The pocket: std's rounded-rect-2d, 1.6 by 0.5 with corners of
-        // radius 0.2, extruded from a floor between the grid's samples (on
-        // one, its vertices would lie on it exactly) up through the top.
         let (qx, qy) = (abs(&mut g, x, 0.6), abs(&mut g, y, 0.05));
         let outline = g.bin(ink_core::graph::BinOp::Emax, qx, qy);
         let r = g.constant(0.2);
@@ -1137,9 +915,6 @@ mod tests {
         let f = g.max(block, cut);
         let how = How { res: 0.05, limit: Limit::GRID, tol: None, tol_per_res: 0.25, bend: None, export: false };
         let v = make(&Arc::new(Tape::new(&g, f)), &[], &Ctx::new(0.0, vec![]), [-1.2; 3], [1.2; 3], how);
-        // The floor, and the block's top round the pocket's rim (a convex
-        // crease: a long top triangle may reach over the pocket, within
-        // tol, its inner point nearer the pocket's wall than the top).
         for (face, least) in [(at, 10), (top, 4)] {
             let mut on = 0;
             for (f, t) in v.tris.iter().enumerate() {
@@ -1158,13 +933,6 @@ mod tests {
 
     #[test]
     fn a_flared_foot_is_shaded_flat_on_its_bottom() {
-        // A Gridfinity bin's foot: a rounded rectangle growing 1 mm per mm
-        // up from its flat bottom (its outline less clamp(z), as the
-        // catalog writes it) for half its height, then straight. Over a
-        // box round a vertex on the bottom's edge the clamp may take either
-        // side, so the bounds of the side's gradient hold the bottom's
-        // direction too; at the vertex they are one side's. Each bottom
-        // corner takes the bottom's normal.
         let mut g = Graph::new();
         let [x, y, z] = [Var::X, Var::Y, Var::Z].map(|v| g.var(v));
         let abs = |g: &mut Graph, v, half: f64| {
@@ -1207,11 +975,6 @@ mod tests {
 
     #[test]
     fn a_change_of_paint_is_cut_where_it_steps() {
-        // A cube with a round label on its x faces: paint 1 inside y^2 + z^2
-        // < 0.25, 0 outside. No triangle spans the two paints (its corners
-        // and centre have one; the cut is a chord of the circle, within its
-        // sagitta of it), yet away from the label the faces are still
-        // simplified to large triangles.
         let tape = cube();
         let mut g = Graph::new();
         let (y, z) = (g.var(Var::Y), g.var(Var::Z));
@@ -1236,19 +999,13 @@ mod tests {
             cut += c.iter().any(|q| (q[1] * q[1] + q[2] * q[2] - 0.25).abs() < 1e-5) as usize;
         }
         assert!(cut > 100, "{cut} triangles meet at the label's edge");
-        let long = |t: &[u32; 3]| (0..3).map(|e| ink_core::v3::norm(ink_core::v3::sub(v.verts[t[e] as usize], v.verts[t[(e + 1) % 3] as usize]))).fold(0.0, f64::max);
+        let long = |t: &[u32; 3]| (0..3).map(|e| norm(sub(v.verts[t[e] as usize], v.verts[t[(e + 1) % 3] as usize]))).fold(0.0, f64::max);
         assert!(v.tris.iter().any(|t| long(t) > 1.0), "simplified");
-        // and without paint, the cube's faces are a few triangles each
         assert!(make(&tape, &[], &ctx, [-1.2; 3], [1.2; 3], how).tris.len() < v.tris.len() / 4);
     }
 
     #[test]
     fn a_stroke_finer_than_res_is_drawn() {
-        // A cube at res 0.2 with a stripe 0.07 wide (a third of res) painted
-        // across its faces at y in [0.03, 0.10], lying along the cells' rows
-        // and between their samples: without splitting the edges it crosses
-        // no triangle has the stripe's paint and it vanishes. Its area on
-        // the +x face (2 x 0.07) is drawn, sharp: no triangle spans two paints.
         let tape = cube();
         let mut g = Graph::new();
         let y = g.var(Var::Y);
@@ -1272,7 +1029,7 @@ mod tests {
             let at = [c[0], c[1], c[2], centre].map(p);
             assert!(at.iter().all(|&q| (q - at[0]).abs() <= PAINT_STEP), "a triangle spans the stripe's edge: {at:?} at {c:?}");
             if centre[0] > 0.99 && at[3] > 0.5 {
-                area += 0.5 * ink_core::v3::norm(ink_core::v3::normal(c));
+                area += 0.5 * norm(normal(c));
             }
         }
         assert!((area - 0.14).abs() < 0.01, "the stripe's area on +x {area}, not 0.14");
@@ -1280,10 +1037,6 @@ mod tests {
 
     #[test]
     fn a_stroke_across_a_face_drawn_whole_is_drawn() {
-        // A cube 20 across at res 0.2 with a stripe 0.07 wide painted across
-        // its faces at y in [0.03, 0.10]: its faces are drawn whole in
-        // regions, but not across the stripe, whose paint is not one value
-        // there, so its area on the +x face (20 x 0.07) is drawn, sharp.
         let mut g = Graph::new();
         let [x, y, z] = [Var::X, Var::Y, Var::Z].map(|v| g.var(v));
         let [ax, ay, az] = [x, y, z].map(|v| {
@@ -1315,7 +1068,7 @@ mod tests {
             let at = [c[0], c[1], c[2], centre].map(p);
             assert!(at.iter().all(|&q| (q - at[0]).abs() <= PAINT_STEP), "a triangle spans the stripe's edge: {at:?} at {c:?}");
             if centre[0] > 9.99 && at[3] > 0.5 {
-                area += 0.5 * ink_core::v3::norm(ink_core::v3::normal(c));
+                area += 0.5 * norm(normal(c));
             }
         }
         assert!(v.unresolved.whole > 0 && (area - 1.4).abs() < 0.01, "{} regions drawn whole; the stripe's area on +x {area}, not 1.4", v.unresolved.whole);
@@ -1323,14 +1076,6 @@ mod tests {
 
     #[test]
     fn paint_among_many_parts_is_read_near_each_part_only() {
-        // A ring of 16 balls 1.15 apart, each its own colour, painted as
-        // catalog parts are (each channel the nearest part's, a chain of
-        // selects over every part's field: the paint's tapes read all 16).
-        // Meshing reads
-        // each paint on its tape simplified to the parts near each block,
-        // and at a few points per triangle sampled; a mesh reading every
-        // part at every point (paint on whole tapes), or each edge's ends
-        // again per edge and pass, took a mecanum wheel from 37 to 80 s.
         let mut g = Graph::new();
         let [x, y, z] = [Var::X, Var::Y, Var::Z].map(|v| g.var(v));
         let ball = |g: &mut Graph, k: usize| {
@@ -1372,12 +1117,6 @@ mod tests {
 
     #[test]
     fn a_surface_has_the_paint_beneath_it() {
-        // A block standing out of a cube's +x face, one body, painted 1
-        // inside the block and 0 outside: the block's own surface, where its
-        // field is zero, is all 1 and the cube's all 0 (read at the surface
-        // the paint would flip from vertex to vertex on the block, whose
-        // vertices lie a little either side of it). Not simplified, so
-        // every vertex as sampled.
         let mut g = Graph::new();
         let [x, y, z] = [Var::X, Var::Y, Var::Z].map(|v| g.var(v));
         let abs = |g: &mut Graph, v| {
@@ -1410,7 +1149,6 @@ mod tests {
             n += 1;
         }
         assert!(n > 50, "{n} vertices on the block");
-        // every vertex read in the material, at edges and corners too
         for (q, at) in v.verts.iter().zip(&v.paint_at) {
             assert!(ink_core::eval::eval_point(&tape, &ctx, *at) < 0.0, "{q:?} read outside, at {at:?}");
         }
@@ -1419,9 +1157,7 @@ mod tests {
         }
     }
 
-    /// 40 x 40 plates at res 2, z from `lo` to `hi` each, as one body, the
-    /// first painted 1 and the rest 0: its vertices on the faces (within
-    /// 19 of the axis), by side (below z = 0, above), each checked to read 1.
+    /// 40 x 40 plates at res 2 as one body, the first painted 1: face vertices by side, each checked to read 1.
     fn a_plate_reads_its_own_paint(plates: &[(f64, f64)]) -> [usize; 2] {
         let mut g = Graph::new();
         let [x, y, z] = [Var::X, Var::Y, Var::Z].map(|v| g.var(v));
@@ -1462,12 +1198,8 @@ mod tests {
 
     #[test]
     fn a_sheet_thinner_than_the_step_or_beside_another_solid_has_its_own_paint() {
-        // 0.1 thick: both faces read inside it, not past the far face.
         let faces = a_plate_reads_its_own_paint(&[(-0.05, 0.05)]);
         assert!(faces.iter().all(|&n| n > 100), "{faces:?} vertices on the faces");
-        // 0.01 thick, and another plate from 0.16 up (the gap between them
-        // finer than the cells, so the sheet's top face is not meshed): its
-        // bottom face reads inside it, not in the other plate.
         let faces = a_plate_reads_its_own_paint(&[(-0.005, 0.005), (0.16, 2.0)]);
         assert!(faces[0] > 100, "{faces:?} vertices on the faces");
     }

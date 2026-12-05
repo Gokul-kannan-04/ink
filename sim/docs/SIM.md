@@ -91,6 +91,7 @@ ink require examples/beam.ink
   ; the motion's worst moment when the study is asked (DYNAMICS.md, A study's load from the motion)
   (gravity 0 0 -9.81m/s2)                             ; m/s^2, needs density
   (res 1)                                         ; grid cell size in mm (default: size / 100)
+  (refine root 0.25)                               ; smaller cells where the field root is negative
   (support-margin 2))                             ; mm; stress peaks this close to rigid fixes are reported apart
 
 (study hot
@@ -107,27 +108,27 @@ by sampling the field, so lattices and material fields need no mesh. The
 grid's planes lie at multiples of `res` from the origin, so a face or a
 region's edge on one is exact. Two cells share a node only where their
 material touches, so the sides of a gap at least half a cell wide move
-apart. Cells cannot hold a feature thinner than two of them across, of
-material or of air: a cell's field across thin material holds it as if
-it filled the cell (a fin, a web or a ligament too stiff, its stress and
-motion unread), and across thin air moves its two sides as one (a slit
-or a clearance shut, a slit's hinge held by one cell). Each cut cell's
-samples measure the feature they lie in, its chord through their phase
-(the run of material, or of air, along the field's gradient), and a cell
-holding one thinner than two of its cells is split into cells half as
-big, sampled again, and those still holding one again, until each
-feature is two cells across, to an eighth of a cell: the solve says how many
-(`cells_refined`) and how fine (`refined_res`). A cell under 3% material (a
-sliver) is left out once splitting is done (`dropped_sliver_volume_mm3`),
-and one beside a split cell its size is split as it is: a sliver is one
-at the size of the cells round it. A sliver left out is sorted on the
-coarse grid by what it joins, as material the samples miss is: a cluster
-touching one connected group of kept cells whose every sliver lies within
-a sample of kept material is the part's own skin, and a tip of them
-changes nothing; a foil, web or ligament of slivers joining kept cells in
-two places apart on the grid, running beside them over more than a tip's
-cells, or joining none, leaves every claim on the solve unknown, naming
-the place.
+apart. A cell holding a feature thinner than two cells across (a fin, a
+web, a slit, a clearance) is split, down to an eighth of a cell, until
+the feature is two cells across: the solve says how many
+(`cells_refined`) and how fine (`refined_res`).
+
+Use `(refine field h)` to resolve a local feature, such as a fillet.
+Each material cell whose box may intersect the negative side of `field`
+splits in half until its side is at most `h` (a positive length in mm),
+down to an eighth of the base cell size. Where regions overlap, the
+smallest cell size wins. The rest of the part uses the base grid and
+its usual automatic refinement. If the requested splits exceed the
+cell budget, the solve asks for a smaller region or a larger local cell size.
+
+A cell under 3% material is a sliver. A sliver is kept on its own
+field, carried by a neighbouring cell of the same material, or left out;
+`dropped_sliver_volume_mm3` counts what is left out. A skin of slivers
+along kept material changes nothing. Where what is left out, or material
+between the cells' samples, is a foil, web or ligament that changes what
+the part is, or joins pieces the mesh holds apart, every claim on the
+solve is `unknown`, naming the place; so is a claim on a load acting on
+material left out.
 
 A piece disconnected from every fix or convection surface is included in
 transient heat: its initial temperature and heat capacity determine its
@@ -137,62 +138,28 @@ study with fixes among them. The solve reports the dropped
 volume (`dropped_floating_volume_mm3`). Study claims and claims that
 read its sampled fields answer `unknown` and name the missing volume.
 
-A feature still thinner than two of the finest cells (or where the
-split cells would outnumber the grid's) is reported ("a feature thinner than 2 of its cells is
-left"), and no claim on the solve is decided; refine (`res`). Except within
-two of the finest cells of where its phase is resolved: a taper's edge
-(a wedge, a blade's trailing edge, the air at a notch's root) is thinner
-than any cells next to it, and its error there is the finest cells'
-own, which a claim's coarser grids measure (Study claims). A cell takes
-one value of each material property (E or k, nu, the yield claims read,
-the density where the solve reads one: modes, heat over time, gravity;
-and 1/E or 1/k, what cells stacked in series sum, so a dip toward 0 or a
-film far below its neighbours is judged as the cells average it),
-so a material feature thinner than the cells (an insulating layer, a
-stiffer strip) would be lost alike on every grid a claim checks. A cell
-whose properties are not one value across it (by the fields' bounds over
-its box) is split as a thin feature is, unless its variation is one the
-grids measure (its range over boxes a quarter, a half and the whole of
-the cell growing as a smooth property's does, at least linearly and at
-most quadratically, read as a claim's three grids read a value) or it is
-one interface between materials each two cells thick beside it, each
-reaching the step (along an axis, to within a cell of the finest
-cells; at the finest, at any angle). A cell holding two materials takes
-their laminate's element: each one's share of the cell and the face's
-normal, measured along lines through its samples; its stiffness the two
-in series across the face and side by side along it; each material's
-stress its own strain (the cell's, with the jump the face makes) times
-its own stiffness. A flat face along the cells is so held where it lies
-on every grid (a soft band 0.2 mm off planes 2 mm apart reads its stress
-to 1e-5, where one stiffness per cell read it 5.3% low on all three). A
-face oblique to the cells, or curved, is not: where it crosses a row of
-nodes, the node takes the soft side's stretch into the stiff cells
-beside it, an error that does not shrink with the cells (a soft band in
-a pulled bar turned 1 degree read 3.5 MPa against 2.45), so a claim on
-the solve is unknown, saying so; a face at a small angle, its cells
-still in layers, is not refused. A cell holding a third material takes
-its centre's values. A film can still pass beside other
-variation inside its own finest cell; a stiff one so hidden reads its
-stress and safety factor low by about its E over the E beside it, since
-stress is read point by point, not averaged.
-One left so at the finest cells is reported ("a material thinner than 2
-of its cells is left") and no claim on it is decided, holding or failing
-(the layer lost, or filling a cell its centre lies in). A material's
-face on a cell's face splits nothing, and a layer whose value lies
-between its neighbours' is not seen (the cell's range is theirs). A gap the
-cells' samples cannot part at all is glued shut. Where the part does
-not join the gap's sides round within the cells about it
-(a slit, a saw cut, a clearance; not a corner, a groove under a cell deep
-or a notch's root, whose error shrinks with the cells), the solve says
-so ("glued shut": the gap's width, where, and the cells that part it): it
-solved the part with the gap filled, and decides no claim on it,
-holding or failing (Study claims). A gap's sides join only where bounds show the material solid
-across it; pieces that meet flush (a lattice set on its skins, a union
-of boxes) are, as everywhere in ink. Where neither that nor air is shown
-(a hairline under any sample), the solve decides no claim either. A notch sharper than about 15 degrees
-is glued at every cell size, so claims on it stay unknown. Some parts'
-solves stop converging on fine cells (a bracket with bores held under
-washers, below 1 mm cells): their claims are then unknown. Results:
+A feature still thinner than two of the finest cells is reported ("a
+feature thinner than 2 of its cells is left"), and no claim on the solve
+is decided; refine (`res`). A taper's edge (a wedge, a blade's trailing
+edge, a notch's root) is the exception: its error is the finest cells'
+own, which a claim's three grids measure (Study claims). A cell takes
+one value of each material property; a cell where they vary more than
+the grids measure is split alike, and one holding a face between two
+materials takes their laminate (exact for a face along the cells). A
+face between materials oblique to the cells, or curved, leaves the
+solve's claims unknown, saying so; a material layer thinner than two of
+the finest cells is reported ("a material thinner than 2 of its cells is
+left") and no claim on it is decided. Not seen, and not said: a stiff
+film beside other variation inside one finest cell (its stress read low
+by about its E over the E beside it), and a layer whose value lies
+between its neighbours'. A gap the cells cannot part is glued shut:
+where that joins the gap's sides (a slit, a saw cut, a clearance) the
+solve says so ("glued shut": its width, where, and the cells that part
+it) and decides no claim on it; so too where neither material nor air is
+shown across it (a hairline under any sample). A notch sharper than
+about 15 degrees is glued at every cell size. Some parts' solves stop
+converging on fine cells (a bracket with bores held under washers, below
+1 mm cells): their claims are then unknown. Results:
 
 - maximum displacement, or maximum and minimum temperature;
 - peak von Mises stress, or peak heat flux, with where (`at`), and
@@ -210,7 +177,9 @@ washers, below 1 mm cells): their claims are then unknown. Results:
   claim's allowance over the read widens by it (Study claims). It (`max_von_mises_mpa`, what `max-stress` and
   the safety factor read) leaves out the support margin of each fix
   that holds rigidly (`excludes` names them; a symmetry plane has none),
-  whose own peak is `max_von_mises_near_supports_mpa` (Supports);
+  whose own peak is `max_von_mises_near_supports_mpa` (Supports), and
+  the stress as near a sharp inside corner load passes, whose own peak
+  is `max_von_mises_near_corners_mpa` (Sharp corners);
 - the material as solved (`material`): E, nu, yield. An elastic study
   gives its Poisson's ratio, or a material that has it: none is assumed. Ink checks E in 1e-4..1.2e6 MPa, yield in
   0.001..100000 MPa, and Poisson's ratio strictly between -1 and 0.5.
@@ -274,6 +243,12 @@ washers, below 1 mm cells): their claims are then unknown. Results:
   receipt and the headline results in words (it does not combine with
   `--points` or `--render`);
 - the largest rotation (static elastic), solver statistics, warnings;
+- `sources`, the fingerprint of the files the solve read, as `ink
+  check` gives it: an answer shown beside a model is matched to it by
+  this;
+- `solved_at_t_s`, the moment solved: the one asked (`--t`), or, for a
+  load that reads the model, the moment it is largest (`run_with` says
+  which); the geometry, fixes and loads are all of this moment;
 - `accuracy: null`: every number is an estimate, as a claim on a study
   is (a claim compares three grids: Study claims).
 
@@ -287,6 +262,32 @@ and its reason under `outside`, `[row, why]`. `--render out.png` colours the par
 by stress or temperature, deformed, in render's views, with the colour
 scale under them (the quantity, its unit and range, and how much the
 displacement is exaggerated).
+
+`--setup` sets the study up and solves nothing: the cells, holds and
+loads a solve would have, stopped where its solve starts (no multigrid,
+solve, buckling or reading off). It answers `setup_only: true`, `sources`
+(as `ink check`'s, which a solve gives too), `solved_at_t_s` (the moment
+set up: `--t`, or where a load reading the model is largest), and the receipt in the
+solve's keys, its numbers the solve's to the bit: `loads` (each `total`,
+`moment_nmm`, `pressure_error_fraction`, `kind`, `landed`), `fixes` (each
+entry a solve's `reactions` entry less what it took: `name`, `dofs`,
+`holds`, `landed`), `part_centroid_mm`, `material`, `bodies`, `grid`,
+`surface_measures`, `solver.setup_ms` and the setup's warnings. Nothing a
+solve finds is there: no `results`, `reactions`, imbalance, free motions
+or convergence. A setup is cached apart from the solves, by what it reads
+as a solve is: set up again with none of
+those changed, it is served (`solver.cached` true, `setup_ms` the
+first's), and a solve neither reads nor leaves one. But every study a `study-field` in the
+file reads (in any study's shape, material or loads, not only the one
+set up) is solved, and cached, as the file loads, before `ink solve`
+runs, as for any command on the file; so the study set up is itself
+solved and cached when another study in the file reads its field. With
+`--plain`, in words; it does not combine with `--points`, `--render`,
+`--size` or `--keys`, which read the solved field, and is refused for
+them before the file is loaded.
+Set up first, it takes what the solve's setup takes (`setup_ms`):
+seconds for most studies, a minute or more for a model whose cells are
+slow to sample.
 
 - **Elastic studies are linear** (small displacements and rotations).
   Above 5 degrees of rotation (`max_rotation_deg`) the study and its
@@ -312,70 +313,30 @@ displacement is exaggerated).
   out a buckle in the reflected part. The modeled portion's own factor
   still counts on a reduced model, even under this exclusion.
 - **Linear buckling**: `(min-buckling-factor study > k)` on a static
-  elastic study claims the least factor on its loads that buckles it,
-  the lowest lambda of K phi = -lambda K_G phi (K_G the geometric
-  stiffness of the solved stress), found by LOBPCG on the solver's
-  multigrid at one to three static solves' work. `(study-field s
-  displacement (mode 1))` reads its buckling mode, 1 mm at its peak. On
-  4 cells across, Euler's columns read within 1.5%; a plate pressed in
-  its plane on 2 cells through it, 2.5% low; a tube of radius 20 times
-  its wall, 6% under thin shell theory, which leaves out the wall's
-  shear. It is linear: imperfections lower a real part's buckling load,
+  elastic study claims the least factor on its loads that buckles it
+  (linear buckling: the lowest lambda of K phi = -lambda K_G phi, K_G the
+  geometric stiffness of the solved stress), at one to three static
+  solves' work. `(study-field s displacement (mode 1))` reads its
+  buckling mode, 1 mm at its peak. On 4 cells across, Euler's columns
+  read within 1.5%; a plate pressed in its plane on 2 cells through it,
+  2.5% low; a tube of radius 20 times its wall, 6% under thin shell
+  theory. It is linear: imperfections lower a real part's buckling load,
   a thin shell's to half or less, so claim a margin; a load that follows
-  the surface (a fluid's pressure) is taken as fixed in direction. With
-  `(mirror name x 0)`, the other half is the reflection of the material,
-  physical supports and loads. The static solution holds normal displacement
-  at the cut. Its stress is kept for every buckling search. A symmetric
-  mode holds normal displacement there, and an antisymmetric mode holds
-  the two tangential components. The elastic and prestress energies of
-  the reflected problem are invariant under the same reflections, so
-  the modes split into these independent sets, including repeated modes.
-  The solver checks every combination on up to three perpendicular cuts,
-  and takes the lowest ends of the factor bands. The returned mode is the
-  one with the lowest computed factor. As elsewhere these factors are
-  finite-cell estimates. `sectors_solved` counts the searches and
-  `symmetric_factor` gives the original portion's factor when finite.
-  `antisymmetric_axes` lists the odd reflections for the returned mode.
-  A free rigid rotation with no prestress force on any degree of freedom
-  leaves the factor unchanged. For a turn that couples to the stress,
-  the solver minimizes the geometric energy over its amplitude, or reports
-  an unresolved factor if positive restoring energy cannot be established.
-  The factor is a band (`band`): its mode's
-  Rayleigh quotient, never under the lowest factor, down to what the
-  eigensolve's residual allows (it stops at 1%). That low end takes the
-  mode found as the lowest and reads its residual through a multigrid
-  stand-in for the stiffness's inverse, so it is checked by what assumes
-  neither: the stiffness plus the loads' geometric stiffness at that
-  factor must be positive definite, which conjugate gradients on a
-  random right-hand side either meet a direction against (a proof that
-  the loads at that factor buckle the part, whatever the preconditioner)
-  or converge without, to a hundred-thousandth of it (every mode has a
-  part in a random vector far over that). It is checked at the low end
-  found, or at 100 times the loads where that is more: the low end is
-  then 100, what was checked. Where it fails the low end is the largest
-  of its halves that passes. This is a numerical check to a
-  tolerance, not a count of the matrix's negative pivots; a claim
-  decides on the band widened by its grid error, an estimate as that is. Where the eigensolve cannot resolve a
-  factor to 1%, the factor is unknown, saying so; where it bounds the
-  least factor above 1000 it stops there, and a factor that moves that
-  far between grids is left unknown by its grid error. Where its search
-  finds no direction the loads compress (a bar pulled), it found no
-  mode, which is not none: its factor is "at least" the largest its
-  search excluded (above 1000, about 20 steps, three times a static
-  solve), with no top. A pulled bar's clamp compresses its corners,
-  which buckle at about 16,000 times its load, past where it stopped:
-  `> 3` holds on it, `> 1e6` is `unknown`, `< 10` fails. That bound,
-  like every factor's low end, takes the mode the search found as the
-  lowest, which is not proven. Where no cell's stress is compressive at
-  all, nothing can buckle: the factor is none, with no search
-  (`iterations` 0). Where the only compression is under a roundoff
-  allowance, there is no search either, and `low` is finite: the least
-  stress that buckles a member the grid holds, over that compression
-  (a rule of thumb for struts, plates and torsion, a thousand or more).
-  One stress per cell is read, as the search reads it: compression that
-  varies inside a cell is seen by neither. A clamp
-  thicker than a cell compresses its outer cells slightly, and then the
-  search decides.
+  the surface (a fluid's pressure) is taken as fixed in direction. The
+  factor is a band (`band`), resolved to 1% and checked at its low end; a
+  claim decides on the band widened by its grid error. Where the factor
+  cannot be resolved to 1% it is unknown, saying so; above 1000 the
+  search stops. Where no direction is compressed (a bar pulled) the factor
+  is "at least" what was checked, 100 times the loads, with no top: on a
+  pulled bar `> 3` holds, `> 1e6` is `unknown`, `< 10` fails. Where no
+  cell's stress is compressive, the factor is none (`iterations` 0). One
+stress per cell is read: compression varying inside a cell is not seen.
+With
+  `(mirror name x 0)` the reflected half's symmetric and antisymmetric
+  modes are each searched, up to three perpendicular cuts:
+  `sectors_solved` counts the searches, `symmetric_factor` gives the
+  modelled portion's factor, and `antisymmetric_axes` lists the odd
+  reflections of the mode returned.
 - **`(modes n)`** on an elastic study with a density finds its lowest n
   natural frequencies instead of a static response: each mode's frequency
   in Hz and its effective mass fractions (along and about x, y, z). Loads
@@ -532,6 +493,35 @@ lies inside a region a fix holds (it goes straight into the reaction).
 Where the support's own stress matters, model its contact (a pin, a pad)
 rather than a rigid fix.
 
+Sharp corners. A sharp inside corner (a crease: a round under about 0.4
+of the claim's cells is one to them) has an unbounded elastic stress
+wherever load passes it, and the stress beside it grows as the cells
+shrink toward it. Load passes one where a cell within its margin is
+strained (each point it reads, each material's stress there over that
+material's own stiffness: a laminate's each layer's) by more than a
+billionth of the part's most strained cell, or reads no number, or,
+where the yield strength is a field, where its stress over its strength
+(each material's own, at each point; none above 0, or no number, taken
+as load) is over a billionth of the part's most; past a
+rigid hold, where nothing moves, a corner's cells read about 1e-14 of it,
+and one no load passes is no singularity: it is read with the part. A
+corner load passes leaves `max-stress <` and `min-safety-factor >`
+claims unknown, naming it; the stress within its margin, the support
+margin and at least two of the claim's own cells, alike on each grid of
+the claim's ladder (each point nearer left out, and every point past it
+read, whatever cell holds it), is read apart, as a fix's: `max_von_mises_mpa` and the claims are on the rest,
+which converges as the cells shrink, and `max_von_mises_near_corners_mpa`
+is the peak within the margins found. A claim that leaves them out on
+purpose, `(excluding sharp-corners)`, is on that rest. The surface is
+surveyed for corners only when a stress is read (a coarser grid of a
+claim's on the surface meshed at the claim's own cells too), and only as
+far as the reading needs: first for any corner load passes, the most
+strained first, and then about each place a value is read, until no
+corner left unsurveyed could reach it. A corner turning less than about
+20 degrees between the two facets nearest it is not found (a peak read on
+one is still refused, below), nor are two faces facing each other (a
+slot's walls, drafted up to 4 degrees each) one.
+
 **Materials.** `(material name)` gives typical properties as data (`E`,
 `nu`, `density`, `yield`, `k`, `capacity`) from ../kernel/std/materials.ink (`ink
 std --section materials` lists them). Each has one name: another spelling
@@ -594,10 +584,14 @@ The metrics a study claim reads:
 ```
 
 A claim never answers past what its metric leaves out. Each thing left
-out is listed under `excludes` (`key`; `value_if_counted`, the metric's
+out of a value (none of a measurement the solve cannot give: material
+dropped, a solve unfinished) is listed under `excludes` (`key`; `value_if_counted`, the metric's
 value were it counted: the claim's own `value` where counting it moves
 nothing, `null` for an unmeasured possible effect or an unbounded value; `what`; `at`): `support-margin`, the
-stress within a rigid fix's margin, and `buckling`, a buckle (a linear
+stress within a rigid fix's margin; `sharp-corners`, the stress within
+the margin of a sharp inside corner load passes (unbounded, and said at
+the first found, the most strained; one no load passes is read with the
+part, and leaves nothing out); and `buckling`, a buckle (a linear
 buckling factor whose band reaches 1, or none resolved; on stress, safety
 factor, displacement and compliance); `yield-between-reads`, the bound of the cells not of one material
 (on safety factor); `rigid-motions`, a supported modal study's free
@@ -681,7 +675,9 @@ distance to its surface. `ink solve` gives the peak's surface
 thin feature), each other grid splits its cells where that one would,
 as deep, so their cells differ there as their sizes do; a coarser one
 may leave features thin that the finer resolved, which only widens
-|x - x2|. Grids whose finest cells are not each at least twice the
+|x - x2|. An explicit `(refine field h)` also uses the same split depth
+on the coarser comparison grids, so they preserve the size ratio in that
+region. Grids whose finest cells are not each at least twice the
 last's (split to the same cells) are no such three. Its `estimate`
 gives its cells and grid error, `grid_error` the error as a number. This is a check,
 not a proof: two grids blind to the same feature agree. It costs each
@@ -763,9 +759,15 @@ the more the neighbour's the less free material its own cell holds
 behind it: the reading does not jump as the edge crosses a cell's
 plane. Free material thinner than 3% of a cell that no cell beside can
 carry (a sliver between a hold and the part's face) is held with the
-fix, and the study says how much. Where the edge falls in a cell still
-moves the reading by the grid's own error, which the three grids
-measure. A fix that holds one direction alone says what
+fix, and the study says how much. A retained sliver can carry material
+along a partial support in its free directions. If too little free
+material can carry traction there and no cell can lend it, the support
+uses a finite penalty on its held directions, including where a retained
+lip crosses a cell boundary. Loads along the held directions on such a
+lip can leave claims unknown, including gravity and forces on its side
+faces. Where the edge falls
+in a cell still moves the reading by the grid's own error, which the three
+grids measure. A fix that holds one direction alone says what
 it is: `(support)` for a physical restraint (a roller, a guide, a seat),
 or the cut is declared, `(mirror name axis coordinate)`. A cut of
 symmetry leaves out the buckling modes antisymmetric about it, so one

@@ -2,15 +2,13 @@ use super::{Graph, Node, NodeId, Var};
 use rustc_hash::FxHashMap as HashMap;
 
 impl Graph {
-    /// The hash of `n`'s expression (`shapes`).
     pub(super) fn shape_of(&self, n: Node) -> u128 {
         let h = |a: NodeId| self.shapes[a as usize];
         let mut f = Fingerprint::default();
         match n {
             Node::Const(v) => f.word(1).f64(v),
-            // Not its number: a param's number is where the model declared
-            // or imported it, so an expression's form (and its tape's
-            // fingerprint) is the same in any model that imports it.
+            // Not its number: a param's number is where the model declared it, so an
+            // expression's form is the same in any model that imports it.
             Node::Var(Var::Param(_)) => f.word(2),
             Node::Var(v) => f.word(3).word(match v {
                 Var::X => 0,
@@ -46,17 +44,10 @@ impl Graph {
         f.value()
     }
 
-    /// The hash of n's expression (`shapes`).
     pub(crate) fn shape(&self, n: NodeId) -> u128 {
         self.shapes[n as usize]
     }
 
-    /// Content hash of the expressions at `roots`, with parameters replaced by
-    /// their values: equal hashes mean equal functions of x, y, z, t (up to
-    /// hash collisions), wherever and however they were built. Stable across
-    /// runs and machines; for caching results. Construction names (tags)
-    /// count only `with_names`: they matter to provenance (named faces), not
-    /// to values.
     pub fn fingerprint(&self, roots: &[NodeId], params: &[f64], with_names: bool, fp: &mut Fingerprint) {
         let h = self.fingerprints(roots, params, with_names);
         for r in roots {
@@ -64,9 +55,6 @@ impl Graph {
         }
     }
 
-    /// `fingerprint`'s content hash of each node the `roots` reach, for a
-    /// key with structure: a record writes each of its fields' hashes in
-    /// the slot the field fills.
     pub fn fingerprints(&self, roots: &[NodeId], params: &[f64], with_names: bool) -> std::collections::HashMap<NodeId, u128> {
         let ids = self.reach(roots, false, true);
         let mut h: HashMap<NodeId, u128> = HashMap::with_capacity_and_hasher(ids.len(), Default::default());
@@ -74,7 +62,7 @@ impl Graph {
             if let Node::Tag(_, a) = self.nodes[id as usize]
                 && !with_names
             {
-                h.insert(id, h[&a]); // names are transparent
+                h.insert(id, h[&a]);
                 continue;
             }
             let mut f = Fingerprint::default();
@@ -90,15 +78,14 @@ impl Graph {
                 Node::Un(op, a) => f.word(4).word(op as u64).key(h[&a]),
                 Node::Bin(op, a, b) => f.word(5).word(op as u64).key(h[&a]).key(h[&b]),
                 Node::Select(c, a, b) => f.word(6).key(h[&c]).key(h[&a]).key(h[&b]),
-                // Whether provenance stops at the name counts too: it changes
-                // which names a face reports.
+                // Whether provenance stops at the name counts too: it changes which names a
+                // face reports.
                 Node::Tag(t, a) => f.word(7).str(&self.tag_names[t as usize]).word(self.opaque.contains(&t) as u64).key(h[&a]),
                 Node::Grid(g, m, c) => {
                     self.grids[g as usize].fingerprint(f.word(8).word(m as u64));
                     c.iter().for_each(|n| _ = f.key(h[n]));
                     &mut f
                 }
-                // Its value is made from these (Graph::read).
                 Node::Read(g, path, _, at) => {
                     self.grids[g as usize].fingerprint(f.word(11));
                     f.word(self.paths[path as usize].len() as u64);
@@ -128,8 +115,8 @@ pub const fn mix64(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// A bijective mix of 128 bits, each output bit depending on every input
-/// bit: spreads FNV's weak low bits.
+/// A bijective mix of 128 bits, each output bit depending on every input bit:
+/// spreads FNV's weak low bits.
 const fn mix128(z: u128) -> u128 {
     let (lo, hi) = (z as u64, (z >> 64) as u64);
     let hi = mix64(hi ^ mix64(lo));
@@ -137,9 +124,8 @@ const fn mix128(z: u128) -> u128 {
     (hi as u128) << 64 | lo as u128
 }
 
-/// A deterministic 128-bit hash (FNV-1a over bytes, then a final mix), for
-/// content keys that must be stable across runs: at 128 bits, two contents
-/// never share a key by chance.
+/// FNV-1a over bytes, then a final mix: at 128 bits, two contents never share a
+/// key by chance.
 #[derive(Clone, Copy, Debug)]
 pub struct Fingerprint(u128);
 
@@ -153,7 +139,6 @@ impl Fingerprint {
     pub fn word(&mut self, w: u64) -> &mut Self {
         self.raw(&w.to_le_bytes())
     }
-    /// Another hash (a node's, a key).
     pub fn key(&mut self, k: u128) -> &mut Self {
         self.raw(&k.to_le_bytes())
     }
@@ -163,7 +148,7 @@ impl Fingerprint {
     pub fn str(&mut self, s: &str) -> &mut Self {
         self.word(s.len() as u64).raw(s.as_bytes())
     }
-    /// Bytes as they are: the caller frames them (a length before them).
+    /// The caller frames them (a length before them).
     pub fn raw(&mut self, bytes: &[u8]) -> &mut Self {
         for b in bytes {
             self.0 = (self.0 ^ *b as u128).wrapping_mul(0x0000000001000000000000000000013b);

@@ -1,14 +1,11 @@
-//! Reaction providers and access to whole reactions and support shares.
-
 use crate::model::Num;
-use crate::providers::{FIXED_SHORTFALL, Shared, unseparated};
+use crate::providers::{FIXED_SHORTFALL, Shared, unmeasured, unseparated};
 use crate::supports::Support;
 use crate::{Ctx, Model, Moment, Serve, V3, command, model, split};
 use ink_core::graph::{NodeId, Var};
 use ink_lang::{Doc, Form, ParamProvider, Reader, Refused, Steps, Xf};
 use std::sync::Arc;
 
-/// A frame compiled, with the params it reads (of `n`).
 pub(super) fn compiled(r: &mut Reader, x: &Xf, n: usize) -> (Arc<[Num; 12]>, Vec<usize>) {
     let gr = r.graph();
     let entries: [NodeId; 12] = std::array::from_fn(|k| if k < 9 { x.r[k / 3][k % 3] } else { x.t[k - 9] });
@@ -16,22 +13,15 @@ pub(super) fn compiled(r: &mut Reader, x: &Xf, n: usize) -> (Arc<[Num; 12]>, Vec
     (Arc::new(entries.map(|e| Num::of(gr, e))), reads)
 }
 
-/// The form keeping one reaction's provider: its index among the shared
-/// model's reactions, the frame its claim names (compiled, with the params
-/// it reads), and the six params it sets; or, split among supports, six for
-/// each, and its path's joint's drive.
 #[derive(Clone)]
 pub(super) struct Reacting {
     pub(super) shared: Arc<Shared>,
     pub(super) index: usize,
-    /// Its place among the reactions claims ask for: its steps' key.
     pub(super) claim: usize,
     pub(super) frame: Option<(Arc<[Num; 12]>, Vec<usize>)>,
     pub(super) owns: Vec<usize>,
     pub(super) supports: Vec<Support>,
     pub(super) drive: Option<split::Drive>,
-    /// Said by `(supports ...)`: no expression reads its shares, and a located shaft's thrust, which is in
-    /// none of them, is its bearings' to carry (split::split_located), not a force nothing carries.
     pub(super) named: bool,
 }
 
@@ -66,13 +56,8 @@ impl ParamProvider for Reacting {
         false
     }
 
-    /// Its real force and moment at t, in its frame; none where it is not
-    /// this motion's (Model::reaction_refusal). What a stepped claim reads
-    /// as its steps read it, round, comes with its band (Reacting::band).
     fn provide(&self, params: &mut [f64], t: f64) -> Result<Option<String>, Refused> {
         let model = &self.shared.model()?.0;
-        // What a simulation's springs move it carries: not the rigid
-        // model's reaction.
         if let Some(sim) = self.shared.springs() {
             let moved = model.carried_by(self.index, &sim?.model().sprung_bodies());
             if !moved.is_empty() {
@@ -87,11 +72,13 @@ impl ParamProvider for Reacting {
         if let Some(why) = model.reaction_refused(self.index, &m) {
             return Err(why);
         }
+        if let Some(why) = model.reaction_loss_unknown(self.index, &self.read(model, params, t, model.span).0) {
+            return Err(Refused::from(why));
+        }
         for (k, v) in self.owns.iter().zip(self.values(&m, params, t)?.0) {
             params[*k] = v;
         }
-        let unsettled: Vec<&str> = model.unsettled.iter().chain(&model.unsettled_carried).map(String::as_str).collect();
-        Ok((!unsettled.is_empty()).then(|| format!("masses it rests on are not measured to 2%: {}", unsettled.join("; "))))
+        Ok(unmeasured(model.unsettled.iter().chain(&model.unsettled_carried)))
     }
 
     fn reads(&self) -> Option<Vec<usize>> {
@@ -101,74 +88,41 @@ impl ParamProvider for Reacting {
         Some(out)
     }
 
-    /// Its own steps (Model::steps_for): no other claim's follow them.
     fn steps(&self, params: &[f64], span: (f64, f64)) -> Option<Result<Steps, Refused>> {
         Some(self.shared.model().map(|(m, _)| self.served(params, |s| m.steps_for(span, s))))
     }
 
-    /// Where its steps read groups it carries at rest, round: their bound
-    /// on its force (each component, in any frame) and on its moment about
-    /// its frame's origin (the moment about each group's axis point and
-    /// that force's arm from there), and its value so read, the band's
-    /// centre.
-    fn band(&self, params: &[f64], t: f64) -> Option<(Vec<f64>, Vec<f64>)> {
+    fn band(&self, params: &[f64], t: f64, span: Option<(f64, f64)>) -> Option<(Vec<f64>, Vec<f64>)> {
         let (model, _) = self.shared.model().ok()?;
-        let (m, shakes) = self.read(model, params, t);
-        if shakes.is_empty() {
+        let (m, shakes) = self.read(model, params, t, span);
+        if model.reaction_loss_unknown(self.index, &m).is_some() {
+            let (centre, _) = self.values(&m, params, t).ok()?;
+            return Some((vec![f64::INFINITY; centre.len()], centre));
+        }
+        let coupled = self.coupled(model, &m, params, t, span, |b| b.1);
+        if shakes.is_empty() && coupled.iter().flatten().all(|x| *x == 0.0) {
             return None;
         }
-        let w = &m.reactions[self.index];
-        // A split's map is from the moment about its path's frame's origin.
-        let o: V3 = match &self.frame {
-            Some((frame, _)) => std::array::from_fn(|k| frame[9 + k].at(&Ctx::new(t, params.to_vec()))),
-            None => std::array::from_fn(|k| w.frame[9 + k]),
-        };
-        let force: f64 = shakes.iter().map(|s| s.0).sum();
-        let moment: f64 = shakes.iter().map(|&(f, mo, at)| mo + f * ink_core::v3::norm(std::array::from_fn(|k| at[k] - o[k]))).sum();
         let (centre, map) = self.values(&m, params, t).ok()?;
-        let widths = match map {
-            None => [force; 3].into_iter().chain([moment; 3]).collect(),
-            // Each share is linear in the reaction: its width is its row's
-            // reach over the reaction's band.
-            Some(map) => map.iter().flatten().map(|row| (0..6).map(|j| row[j].abs() * if j < 3 { force } else { moment }).sum()).collect(),
-        };
-        Some((widths, centre))
+        let (force, moment) = shaken_band(&shakes, self.origin(&m, params, t, map.is_some()));
+        Some((with_coupled(spread(map.as_deref(), force, moment), &coupled), centre))
     }
 
-    /// Where a fixed-effort drive's required effort differs from its rating
-    /// within the rounding of its load (its effort claim unknown there), the
-    /// motion is that drive's to that rounding: its reaction is known to
-    /// the shortfall's share of its own rounding either way (Model::
-    /// shortfall), each component's, through its split each share's.
     fn error(&self, params: &[f64], t: f64) -> Option<Vec<f64>> {
         let (model, _) = self.shared.model().ok()?;
         let m = model.at(t);
-        let share = model.shortfall(self.index, &m).max(0.0);
-        let w = &m.reactions[self.index];
-        let (nf, nm) = w.rounding();
-        let frame: [f64; 12] = match &self.frame {
-            Some((frame, _)) => frame.each_ref().map(|n| n.at(&Ctx::new(t, params.to_vec()))),
-            None => w.frame,
-        };
-        let (force, moment) = (share * nf, share * (nm + nf * ink_core::v3::norm([frame[9], frame[10], frame[11]])));
-        let rounding = |j: usize| if j < 3 { force } else { moment };
-        // And what its bodies' measured masses, centres and inertias can move each component by (Moment::mass_reach).
         let (_, map) = self.values(&m, params, t).ok()?;
-        let widths: Vec<f64> = match map {
-            None => m.mass_reach(self.index, &frame).iter().enumerate().map(|(j, x)| rounding(j) + x).collect(),
-            Some(map) => {
-                let rows: Vec<[f64; 6]> = map.iter().flatten().copied().collect();
-                let mass = m.mass_reach_mapped(self.index, &rows);
-                rows.iter().zip(mass).map(|(row, x)| (0..6).map(|j| row[j].abs() * rounding(j)).sum::<f64>() + x).collect()
-            }
+        let (force, moment) = model.reaction_rounding(self.index, &m, self.origin(&m, params, t, map.is_some()));
+        let mass = match &map {
+            None => m.mass_reach(self.index, &self.frame_at(&m, params, t)).to_vec(),
+            Some(map) => m.mass_reach_mapped(self.index, &map.iter().flatten().copied().collect::<Vec<_>>()),
         };
+        let widths: Vec<f64> = spread(map.as_deref(), force, moment).iter().zip(mass).map(|(r, x)| ink_core::interval::add_up(*r, x)).collect();
+        let widths = with_coupled(widths, &self.coupled(model, &m, params, t, model.span, |b| b.0));
         widths.iter().any(|x| *x != 0.0).then_some(widths)
     }
 
-    /// The bodies moving with its path that it does not carry, once the
-    /// model is built (Reaction::moves_with).
     fn note(&self) -> Option<String> {
-        // Carriages of one record sharing as a rigid table say so.
         let parts: Vec<(split::Carries, &str)> = self.supports.iter().map(|s| (s.carries, s.rating.as_str())).collect();
         let guides: Vec<&str> = self.supports.iter().filter(|s| s.carries == split::Carries::Guide).map(|s| s.path.as_str()).collect();
         let table = split::table(&parts).then(|| format!("the shares of {} {}", guides.join(", "), split::TABLE));
@@ -182,8 +136,6 @@ impl ParamProvider for Reacting {
                 r.moves_with.join(", ")
             )
         });
-        // A carriage's moments rest on where its slide's drive pulls, which
-        // no part named says, nor a coupling pulling along its own line.
         let line = (self.drive.is_some_and(|d| !d.turn)
             && self.supports.iter().any(|s| s.carries == split::Carries::Guide)
             && !self.supports.iter().any(|s| s.carries == split::Carries::Axial)
@@ -203,21 +155,49 @@ impl ParamProvider for Reacting {
     }
 }
 
+fn spread(map: Option<&[[[f64; 6]; 6]]>, force: f64, moment: f64) -> Vec<f64> {
+    match map {
+        None => [force; 3].into_iter().chain([moment; 3]).collect(),
+        Some(map) => map.iter().flatten().map(|row| spread_row(row, force, moment)).collect(),
+    }
+}
+
+fn with_coupled(mut widths: Vec<f64>, coupled: &[[f64; 6]]) -> Vec<f64> {
+    widths.iter_mut().zip(coupled.iter().flatten()).for_each(|(w, c)| *w = ink_core::interval::add_up(*w, *c));
+    widths
+}
+
+fn spread_row(row: &[f64; 6], force: f64, moment: f64) -> f64 {
+    ink_core::interval::sum_up((0..6).map(|j| model::times_up(row[j].abs(), if j < 3 { force } else { moment })))
+}
+
 impl Reacting {
-    /// Its moment as its claims' steps over the file's span read it, the
-    /// groups they read at rest read round, with each one's bound
-    /// (Model::shaken); outside the span, every body as measured.
-    fn read(&self, model: &Model, params: &[f64], t: f64) -> (Arc<Moment>, Vec<(f64, f64, V3)>) {
-        match model.span {
+    fn coupled(&self, model: &Model, m: &Moment, params: &[f64], t: f64, span: Option<(f64, f64)>, which: fn((f64, f64)) -> f64) -> Vec<[f64; 6]> {
+        if self.supports.is_empty() {
+            return Vec::new();
+        }
+        split::coupled_widths(&self.parts(model, m, params, t, false), |path| which(model.coupled_band(path, m, span)))
+    }
+
+    fn frame_at(&self, m: &Moment, params: &[f64], t: f64) -> [f64; 12] {
+        match &self.frame {
+            Some((frame, _)) => frame.each_ref().map(|n| n.at(&Ctx::new(t, params.to_vec()))),
+            None => m.reactions[self.index].frame,
+        }
+    }
+
+    fn origin(&self, m: &Moment, params: &[f64], t: f64, mapped: bool) -> V3 {
+        let frame = if mapped { m.reactions[self.index].frame } else { self.frame_at(m, params, t) };
+        [frame[9], frame[10], frame[11]]
+    }
+
+    fn read(&self, model: &Model, params: &[f64], t: f64, span: Option<(f64, f64)>) -> (Arc<Moment>, Vec<(f64, f64, V3)>) {
+        match span {
             Some(s) if s.0 <= t && t <= s.1 => self.served(params, |serve| model.shaken(s, Some(serve), self.index, t)),
-            // At one moment its groups are read as they are; what is not known of them is still not.
             _ => (model.at(t), model.unknown_at(self.index, t)),
         }
     }
 
-    /// `f` given what its steps serve: its reaction, itself, and the frame
-    /// its components are followed in at each moment (read at `params`):
-    /// its claim's, or its first support's.
     fn served<T>(&self, params: &[f64], f: impl FnOnce(&Serve) -> T) -> T {
         let followed = self.frame.as_ref().or(self.supports.first().map(|s| s.given.as_ref().unwrap_or(&s.load)));
         let frame = |t: f64| -> [f64; 12] {
@@ -228,19 +208,21 @@ impl Reacting {
         f(&serve)
     }
 
-    /// What it sets at moment m: its force and moment (Reacting::wrench), or
-    /// each support's share in its frame, with the map from the reaction to
-    /// them (split::split); Err where the split is refused.
     fn values(&self, m: &Moment, params: &[f64], t: f64) -> Result<(Vec<f64>, Option<Vec<[[f64; 6]; 6]>>), String> {
         if self.supports.is_empty() {
             let (f, mo) = self.wrench(m, params, t);
             return Ok((f.into_iter().chain(mo).collect(), None));
         }
         let model = &self.shared.model()?.0;
+        let parts = self.parts(model, m, params, t, false);
+        let (shares, map, _) = split::split_located(&m.reactions[self.index], &parts, self.drive, self.named).map_err(|why| format!("its split among its supports: {why}"))?;
+        Ok((shares.into_iter().flatten().collect(), Some(map)))
+    }
+
+    fn parts<'a>(&'a self, model: &Model, m: &Moment, params: &[f64], t: f64, in_load_frame: bool) -> Vec<split::Part<'a>> {
         let ctx = Ctx::new(t, params.to_vec());
         let at = |f: &(Arc<[Num; 12]>, Vec<usize>)| f.0.each_ref().map(|n| n.at(&ctx));
-        let parts: Vec<split::Part> = self
-            .supports
+        self.supports
             .iter()
             .map(|s| {
                 let load = at(&s.load);
@@ -249,18 +231,14 @@ impl Reacting {
                     carries: s.carries,
                     pulls: s.pulls,
                     load,
-                    given: s.given.as_ref().map_or(load, at),
+                    given: if in_load_frame { load } else { s.given.as_ref().map_or(load, at) },
                     coupled: model.coupled_on(&s.path, m),
                     rating: &s.rating,
                 }
             })
-            .collect();
-        let (shares, map, _) = split::split_located(&m.reactions[self.index], &parts, self.drive, self.named).map_err(|why| format!("its split among its supports: {why}"))?;
-        Ok((shares.into_iter().flatten().collect(), Some(map)))
+            .collect()
     }
 
-    /// Its force and moment at moment m, in its claim's frame (the frame
-    /// read at t and `params`), else its path's.
     fn wrench(&self, m: &Moment, params: &[f64], t: f64) -> (V3, V3) {
         let w = &m.reactions[self.index];
         match &self.frame {
@@ -273,21 +251,14 @@ impl Reacting {
     }
 }
 
-/// A reaction the design divides among supports, `(reaction PATH (by S ...))`, for a caller that reads what
-/// each support carries off a run of its own (ink-effort's facts): the path, and the supports' paths in order.
 pub struct Divided {
     pub path: String,
     pub supports: Vec<String>,
-    /// Of each support, whether it is a radial part that carries thrust too (its record's `thrust`,
-    /// double-direction: a deep-groove ball bearing): one of those that may locate the shaft.
     pub locates: Vec<bool>,
-    /// Of each support, whether it is a guide's carriage (moment ratings): its share is a force across its
-    /// load frame's x, its travel, and a moment about each of its axes.
     pub guides: Vec<bool>,
     by: Reacting,
 }
 
-/// Every reaction the design divides among supports, once each (a path divided twice among the same parts is one).
 pub fn divided(doc: &Doc) -> Vec<Divided> {
     let mut out: Vec<Divided> = Vec::new();
     for by in doc.forms::<Reacting>().filter(|r| !r.supports.is_empty()) {
@@ -302,69 +273,91 @@ pub fn divided(doc: &Doc) -> Vec<Divided> {
 }
 
 impl Divided {
-    /// What each support carries at moment t of `run`, as it is there (no group read round), `(fx fy fz mx my
-    /// mz)` in its load frame about its origin, N and N mm, the design's params at `params`: the claim's own
-    /// split (Reacting::values), each share in the frame its rating acts in. None where the run does not
-    /// carry its path's reaction; Err where the reaction or the split is refused.
-    ///
-    /// With them, the thrust its radial parts that locate the shaft carry among them, where they are what
-    /// carries it (split::split_located): it is in none of their shares, since statics does not say which.
     pub fn shares(&self, run: &command::Read, t: f64, params: &[f64]) -> Option<Result<(Vec<[f64; 6]>, Option<f64>), String>> {
         let index = run.model.reactions.iter().position(|r| r.path == self.path)?;
         let m = run.model.at(t);
         if let Some(why) = run.model.reaction_refused_lossless(index, &m) {
             return Some(Err(why.why));
         }
-        let ctx = Ctx::new(t, params.to_vec());
-        let parts: Vec<split::Part> = self
-            .by
-            .supports
-            .iter()
-            .map(|s| {
-                let load = s.load.0.each_ref().map(|n| n.at(&ctx));
-                split::Part { path: &s.path, carries: s.carries, pulls: s.pulls, load, given: load, coupled: run.model.coupled_on(&s.path, &m), rating: &s.rating }
-            })
-            .collect();
+        let parts = self.by.parts(&run.model, &m, params, t, true);
         Some(
             split::split_located(&m.reactions[index], &parts, self.by.drive, true)
-                .map(|(shares, _, thrust)| (shares, thrust))
+                .map(|(shares, _, thrust)| (shares, thrust.map(|t| t.0)))
                 .map_err(|why| format!("its split among its supports: {why}")),
         )
     }
 
-    /// What each change its reaction's masses may make (Moment::mass_w: each body's measured moment
-    /// anywhere in its proven bounds) moves each support's share and the locating thrust by, at moment t:
-    /// the split of the reaction so changed less the split as read, the split being linear in it. Empty
-    /// where `shares` gives none.
     pub fn share_moves(&self, run: &command::Read, t: f64, params: &[f64]) -> Vec<(Vec<[f64; 6]>, f64)> {
         let Some(index) = run.model.reactions.iter().position(|r| r.path == self.path) else { return Vec::new() };
         let m = run.model.at(t);
-        let ctx = Ctx::new(t, params.to_vec());
-        let parts: Vec<split::Part> = self
-            .by
-            .supports
-            .iter()
-            .map(|s| {
-                let load = s.load.0.each_ref().map(|n| n.at(&ctx));
-                split::Part { path: &s.path, carries: s.carries, pulls: s.pulls, load, given: load, coupled: run.model.coupled_on(&s.path, &m), rating: &s.rating }
-            })
-            .collect();
+        let parts = self.by.parts(&run.model, &m, params, t, true);
         let w = &m.reactions[index];
         let Ok((base, _, thrust)) = split::split_located(w, &parts, self.by.drive, true) else { return Vec::new() };
+        let o = [w.frame[9], w.frame[10], w.frame[11]];
         m.mass_w[index]
             .iter()
             .filter_map(|(df, dm)| {
+                if !model::known_change(df, dm) {
+                    return Some((vec![[f64::INFINITY; 6]; base.len()], f64::INFINITY));
+                }
                 let moved = model::Wrench::of(std::array::from_fn(|k| w.force[k] + df[k]), std::array::from_fn(|k| w.moment[k] + dm[k]), w.frame);
-                let (shares, _, t2) = split::split_located(&moved, &parts, self.by.drive, true).ok()?;
+                let (shares, ..) = split::split_located(&moved, &parts, self.by.drive, true).ok()?;
                 let d = shares.iter().zip(&base).map(|(a, b)| std::array::from_fn(|i| a[i] - b[i])).collect();
-                Some((d, t2.unwrap_or(0.0) - thrust.unwrap_or(0.0)))
+                Some((d, thrust_move(thrust.as_ref().map(|t| &t.1), o, df, dm)))
             })
             .collect()
     }
 }
 
-/// What each change its masses may make (Moment::mass_w) moves joint `path`'s reaction by at moment t of
-/// `run`, force and moment in `local` (as `reaction_in`), or in its path's own frame with none.
+fn thrust_move(row: Option<&[f64; 6]>, o: [f64; 3], df: &[f64; 3], dm: &[f64; 3]) -> f64 {
+    row.map_or(0.0, |row| {
+        let odf = ink_core::v3::cross(o, *df);
+        (0..3).map(|k| row[k] * df[k] + row[3 + k] * (dm[k] - odf[k])).sum::<f64>().abs()
+    })
+}
+
+impl Divided {
+    pub fn share_bounds(&self, run: &command::Read, t: f64, params: &[f64]) -> Option<[(Vec<[f64; 6]>, f64); 2]> {
+        let index = run.model.reactions.iter().position(|r| r.path == self.path)?;
+        let m = run.model.at(t);
+        let parts = self.by.parts(&run.model, &m, params, t, true);
+        let w = &m.reactions[index];
+        let (_, map, thrust) = split::split_located(w, &parts, self.by.drive, true).ok()?;
+        let o = [w.frame[9], w.frame[10], w.frame[11]];
+        let spread = |(force, moment): (f64, f64), which: fn((f64, f64)) -> f64| {
+            let coupled = split::coupled_widths(&parts, |path| which(run.model.coupled_band(path, &m, run.span)));
+            let shares = map.iter().zip(&coupled).map(|(rows, c)| std::array::from_fn(|i| ink_core::interval::add_up(spread_row(&rows[i], force, moment), c[i]))).collect();
+            (shares, thrust.map_or(force, |(_, row)| spread_row(&row, force, moment)))
+        };
+        Some([spread(run.model.reaction_rounding(index, &m, o), |b| b.0), spread(shaken_at(run, index, t, o), |b| b.1)])
+    }
+}
+
+pub fn reaction_band(run: &command::Read, path: &str, t: f64, local: Option<&[f64; 12]>) -> (f64, f64) {
+    use ink_core::interval::add_up;
+    let Some((r, o)) = about(run, path, t, local) else { return (0.0, 0.0) };
+    let (rf, rm) = reaction_rounding(run, path, t, local);
+    let (sf, sm) = shaken_at(run, r, t, o);
+    (add_up(rf, sf), add_up(rm, sm))
+}
+
+pub fn reaction_rounding(run: &command::Read, path: &str, t: f64, local: Option<&[f64; 12]>) -> (f64, f64) {
+    let Some((r, o)) = about(run, path, t, local) else { return (0.0, 0.0) };
+    run.model.reaction_rounding(r, &run.model.at(t), o)
+}
+
+fn about(run: &command::Read, path: &str, t: f64, local: Option<&[f64; 12]>) -> Option<(usize, V3)> {
+    let r = run.model.reactions.iter().position(|r| r.path == path)?;
+    let frame = run.model.at(t).reactions[r].frame;
+    Some((
+        r,
+        match local {
+            Some(l) => std::array::from_fn(|i| frame[3 * i] * l[9] + frame[3 * i + 1] * l[10] + frame[3 * i + 2] * l[11] + frame[9 + i]),
+            None => [frame[9], frame[10], frame[11]],
+        },
+    ))
+}
+
 pub fn reaction_moves(run: &command::Read, path: &str, t: f64, local: Option<&[f64; 12]>) -> Vec<([f64; 3], [f64; 3])> {
     let Some(index) = run.model.reactions.iter().position(|r| r.path == path) else { return Vec::new() };
     let m = run.model.at(t);
@@ -372,6 +365,9 @@ pub fn reaction_moves(run: &command::Read, path: &str, t: f64, local: Option<&[f
     m.mass_w[index]
         .iter()
         .map(|(df, dm)| {
+            if !model::known_change(df, dm) {
+                return ([f64::INFINITY; 3], [f64::INFINITY; 3]);
+            }
             let w = model::Wrench::of(*df, *dm, frame);
             match local {
                 Some(l) => w.in_local(l),
@@ -381,33 +377,27 @@ pub fn reaction_moves(run: &command::Read, path: &str, t: f64, local: Option<&[f
         .collect()
 }
 
-/// How far joint `path`'s reaction at moment t of `run` may be from the one read: over a span the solver
-/// reads bodies that spin as if round, at rest, and says the most their departure from round can move the
-/// reaction's force (N) and its moment (N mm) at any angle of their spin (`ink effort`'s `bound`). (0, 0)
-/// with no span, where nothing is read so.
 pub fn reaction_bound(run: &command::Read, path: &str, t: f64) -> (f64, f64) {
     let Some(r) = run.model.reactions.iter().position(|r| r.path == path) else { return (0.0, 0.0) };
-    // (With no span, what is not known of the groups it carries, which is so at every moment.)
-    let (w, shakes) = match run.span {
-        Some(span) => run.model.shaken(span, None, r, t),
-        None => (run.model.at(t), run.model.unknown_at(r, t)),
+    let frame = run.model.at(t).reactions[r].frame;
+    shaken_at(run, r, t, [frame[9], frame[10], frame[11]])
+}
+
+fn shaken_at(run: &command::Read, r: usize, t: f64, o: V3) -> (f64, f64) {
+    let shakes = match run.span {
+        Some(span) => run.model.shaken(span, None, r, t).1,
+        None => run.model.unknown_at(r, t),
     };
-    let w = &w.reactions[r];
-    let o = [w.frame[9], w.frame[10], w.frame[11]];
-    let far = |p: [f64; 3]| (0..3).map(|i| (p[i] - o[i]).powi(2)).sum::<f64>().sqrt();
-    (shakes.iter().map(|s| s.0).sum(), shakes.iter().map(|&(f, mo, p)| mo + f * far(p)).sum())
+    shaken_band(&shakes, o)
+}
+
+pub(crate) fn shaken_band(shakes: &[(f64, f64, [f64; 3])], o: [f64; 3]) -> (f64, f64) {
+    use ink_core::interval::{add_up, sum_up};
+    let far = |p: [f64; 3]| model::arm(p, o);
+    (sum_up(shakes.iter().map(|s| s.0)), sum_up(shakes.iter().map(|&(f, mo, p)| add_up(mo, model::times_up(f, far(p))))))
 }
 
 impl Divided {
-    /// The books of this division at moment t of `run`: what its supports were given, summed, against what
-    /// the joint needs held. Each share turned from its support's load frame into the world; the joint's
-    /// reaction as the model has it. (the force given, the force needed, the moment given about the world's
-    /// origin, the moment needed, the thrust the locating supports carry among them, which is in no share).
-    /// A check of the split's own arithmetic, by adding up what it handed out. None or Err as `shares`.
-    ///
-    /// With them, the joint's own axis in the world and whether it turns: what the joint's drive carries along
-    /// it (a motor's torque about a turn's axis, a slide's force along it) is no support's.
-    #[allow(clippy::type_complexity)]
     pub fn books(&self, run: &command::Read, t: f64, params: &[f64]) -> Option<Result<([[f64; 3]; 4], Option<(bool, [f64; 3])>), String>> {
         let index = run.model.reactions.iter().position(|r| r.path == self.path)?;
         let (shares, _) = match self.shares(run, t, params)? {
@@ -432,15 +422,11 @@ impl Divided {
         Some(Ok(([force, needed.force, moment, needed.moment], axis)))
     }
 
-    /// What support `k` of this division was given at moment t, `(fx fy fz mx my mz)` in its load frame (`shares`).
     pub fn given(&self, run: &command::Read, t: f64, params: &[f64], k: usize) -> Option<[f64; 6]> {
         self.shares(run, t, params)?.ok().map(|(shares, _)| shares[k])
     }
 }
 
-/// What the rest of the model exerts on what joint `path` carries at moment t of `run`, as it is there: its
-/// force and moment in the joint's frame, N and N mm (`(reaction PATH)`). None where the run carries no
-/// reaction of that path; Err where it is refused.
 pub fn reaction(run: &command::Read, path: &str, t: f64) -> Option<Result<([f64; 3], [f64; 3]), String>> {
     let index = run.model.reactions.iter().position(|r| r.path == path)?;
     let m = run.model.at(t);
@@ -450,13 +436,10 @@ pub fn reaction(run: &command::Read, path: &str, t: f64) -> Option<Result<([f64;
     })
 }
 
-/// A placement's 12 numbers (R row major, then T) at `ctx`: its params' values and its moment.
-pub fn placement_at(doc: &Doc, x: &ink_lang::Xf, ctx: &Ctx) -> [f64; 12] {
+pub fn placement_at(doc: &Doc, x: &Xf, ctx: &Ctx) -> [f64; 12] {
     std::array::from_fn(|k| Num::of(&doc.g, if k < 9 { x.r[k / 3][k % 3] } else { x.t[k - 9] }).at(ctx))
 }
 
-/// `reaction`, about a frame placed in the joint's frame (`local`, R row major then T) and in its axes: a
-/// frame a part on the joint declares (`(reaction PATH (frame-of PATH NAME))`).
 pub fn reaction_in(run: &command::Read, path: &str, t: f64, local: &[f64; 12]) -> Option<Result<([f64; 3], [f64; 3]), String>> {
     let index = run.model.reactions.iter().position(|r| r.path == path)?;
     let m = run.model.at(t);
@@ -466,6 +449,32 @@ pub fn reaction_in(run: &command::Read, path: &str, t: f64, local: &[f64; 12]) -
     })
 }
 
-/// What a reaction carrying a routed belt's part says of its friction.
 const UNPAIRED: &str = "a routed belt's loss is friction at the parts power enters it by (DYNAMICS.md, Couplings), in the reactions carrying them; \
      what reacts it through the belt's other parts' supports, shares the belt's bending sets, is not found and not in them";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::split::{Carries, Drive, Part, split_located};
+
+    #[test]
+    fn a_thrust_about_nothing_moves_by_the_whole_change() {
+        const I: [f64; 12] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+        let on_axis = |z: f64| {
+            let mut f = I;
+            f[11] = z;
+            f
+        };
+        let bearings: Vec<Part<'static>> =
+            [0.0, 80.0].iter().map(|&z| Part { path: "b", carries: Carries::Radial, pulls: true, load: on_axis(z), given: on_axis(z), coupled: None, rating: "608" }).collect();
+        let turn = Some(Drive { turn: true, axis: 2 });
+        let w = model::Wrench::of([0.0, -100.0, 1e-10], [4000.0, 0.0, 0.0], I);
+        let (_, _, thrust) = split_located(&w, &bearings, turn, true).unwrap();
+        let (df, dm) = ([0.0, 0.0, -2e-10], [0.0; 3]);
+        let moved = model::Wrench::of([0.0, -100.0, 1e-10 - 2e-10], [4000.0, 0.0, 0.0], I);
+        let (_, _, after) = split_located(&moved, &bearings, turn, true).unwrap();
+        assert_eq!(after.unwrap().0 - thrust.unwrap().0, 0.0, "the sizes' difference is none");
+        let by = thrust_move(thrust.as_ref().map(|t| &t.1), [0.0; 3], &df, &dm);
+        assert!((by - 2e-10).abs() < 1e-20, "{by:e}");
+    }
+}

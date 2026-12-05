@@ -1,19 +1,8 @@
-//! Bodies, assemblies and relations built from their clauses: a body's
-//! shape and attributes, an assembly's instances, and the relations between
-//! their parts.
-
 use super::*;
 
-/// The kernel's own clauses of a relation (zone, claim, data) and of an
-/// instance (its joint and limits): never `(optional ...)`, in either place.
 const KERNEL_CLAUSES: &[&str] = &["zone", "claim", "data", "turn", "slide", "limits", "speed-limits"];
 
 impl Doc {
-    /// A body or an assembly named `n` from its clauses, its arguments
-    /// taking `env`, in the names of the file it is written in; added to
-    /// the document. `passed`: where the arguments were passed (the claims
-    /// an assembly's joints add are there). A body's clauses read only its
-    /// arguments: not the instances of an assembly it is built for.
     pub(super) fn build(
         &mut self,
         n: String,
@@ -25,8 +14,6 @@ impl Doc {
         body: bool,
         at: &Sexp,
     ) -> R<()> {
-        // The file that defines it: where it is written, or where the
-        // arguments it is built with were passed.
         let file = passed.as_ref().map_or(def.file.clone(), |p| p.0.clone());
         let (name, defined) = (n.clone(), of.is_none());
         let building = if body {
@@ -44,26 +31,25 @@ impl Doc {
                 clauses: Vec::new(),
                 file: file.clone(),
                 mass: None,
+                scope: def.scope,
             };
             Some(Building { asm, later: Vec::new(), passed, mass: Vec::new(), read: Vec::new() })
         };
         let local = std::mem::replace(&mut self.local_assembly, building.as_ref().map(|b| Rc::from(b.asm.name.as_str())));
         let parent = std::mem::replace(&mut self.building, building);
         let args = std::mem::replace(&mut self.args, env);
-        let saved = (std::mem::replace(&mut self.file, def.file.clone()), std::mem::replace(&mut self.scope, def.scope));
-        let r = (|| {
-            let clauses = self.expand_for(&def.clauses)?;
+        let r = self.in_def(def, |me| {
+            let clauses = me.expand_for(&def.clauses)?;
             if body {
-                return self.body_clauses(n, of, params, &clauses, at).map(Some);
+                return me.body_clauses(n, of, params, &clauses, at).map(Some);
             }
             let later = clauses.iter().filter_map(|c| match c.list() {
                 Some([h, i, ..]) if h.sym() == Some("instance") => i.sym().map(str::to_string),
                 _ => None,
             });
-            self.building.as_mut().unwrap().later = later.collect();
-            self.assembly_clauses(&clauses).map(|_| None)
-        })();
-        (self.file, self.scope) = saved;
+            me.building.as_mut().unwrap().later = later.collect();
+            me.assembly_clauses(&clauses).map(|_| None)
+        });
         self.args = args;
         self.local_assembly = local;
         let b = std::mem::replace(&mut self.building, parent);
@@ -75,21 +61,39 @@ impl Doc {
             None => {
                 let b = b.unwrap();
                 self.assemblies.push(b.asm);
-                // Built again with other arguments, it places the bodies its
-                // definition weighed.
                 let get = |k: &str| b.mass.iter().find(|m| m.0 == k);
                 if let (Some((_, mass, at)), true) = (get("mass"), defined) {
-                    let saved = (std::mem::replace(&mut self.file, def.file.clone()), std::mem::replace(&mut self.scope, def.scope));
-                    let r = self.assembly_mass(at, &name, mass, get("mass-params").map(|m| &m.1));
-                    (self.file, self.scope) = saved;
-                    r?;
+                    self.in_def(def, |me| me.assembly_mass(at, &name, mass, get("mass-params").map(|m| &m.1)))?;
                 }
             }
         }
         Ok(())
     }
 
-    /// A body from its clauses (expanded): one shape, attributes, frames.
+    fn in_def<T>(&mut self, def: &ArgDef, f: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = (std::mem::replace(&mut self.file, def.file.clone()), std::mem::replace(&mut self.scope, def.scope));
+        let r = f(self);
+        (self.file, self.scope) = saved;
+        r
+    }
+
+    fn strictly<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.g.strict = true;
+        let r = f(self);
+        self.g.strict = false;
+        r
+    }
+
+    fn claim_site(&self, c: &Sexp) -> (Rc<str>, u32, Scope) {
+        self.building.as_ref().unwrap().passed.clone().unwrap_or((self.file.clone(), c.line, self.scope))
+    }
+
+    pub(super) fn warn_once(&mut self, w: String) {
+        if !self.load_warnings.contains(&w) {
+            self.load_warnings.push(w);
+        }
+    }
+
     fn body_clauses(&mut self, n: String, of: Option<String>, params: Vec<(String, String)>, clauses: &[Sexp], at: &Sexp) -> R<Body> {
         let what = "body clauses are (shape expr), (attr key value), (frame name F) or (mark name (vec g r) ...)";
         let mut shape = None;
@@ -108,12 +112,11 @@ impl Doc {
                     shape = Some(self.field(e, &mut self.arg_env())?);
                 }
                 Some("attr") => {
-                    let [_, k, v] = parts else { return Err(self.err(c, "usage: (attr key value)")) };
+                    let [_, k, e] = parts else { return Err(self.err(c, "usage: (attr key value)")) };
                     let k = self.name_of(k)?;
                     if attrs.iter().any(|(a, _)| *a == k) {
                         return Err(self.err(c, format!("duplicate attr '{k}'")));
                     }
-                    let e = v;
                     let mut v = self.eval(e, &mut self.arg_env())?;
                     let q = match k.as_str() {
                         "density" => Some(Quantity::Density),
@@ -125,8 +128,6 @@ impl Doc {
                     if let Some(q) = q {
                         self.fits(&mut v, e, q, &format!("attr {k}"))?;
                     }
-                    // A part's tolerance is the accuracy its claims are
-                    // checked to (claims::finest): a constant length.
                     if k == "tolerance" {
                         let t = match &v {
                             Value::Field(f, _) => self.g.as_const(*f),
@@ -140,11 +141,7 @@ impl Doc {
                             ));
                         }
                     }
-                    // A look is read once, here: clients take look::Look,
-                    // never the layout.
                     let v = look::read(&mut self.g, &k, v).map_err(|e| self.err(c, format!("attr {k}: {e}")))?;
-                    // A density is g/mm^3: a number in another unit is
-                    // refused here, not read a million times off.
                     match (k.as_str(), &v) {
                         ("density", Value::Field(f, _)) => density = Some((c, *f)),
                         ("density", other) => return Err(self.err(c, format!("attr density expects a number or a field, got a {}", other.kind()))),
@@ -155,10 +152,6 @@ impl Doc {
                         }
                         _ => {}
                     }
-                    // A material is something physics can look up: a name
-                    // in std/materials.ink (or data). Free text would make
-                    // every study reading it fail far from here. Another
-                    // spelling of a material is refused, naming it.
                     if let (true, Value::Str(m)) = (k == "material", &v)
                         && materials::lookup(m).is_none()
                     {
@@ -173,15 +166,12 @@ impl Doc {
                             of.as_deref().unwrap_or(&n),
                             materials::names().join(" ")
                         );
-                        if !self.load_warnings.contains(&w) {
-                            self.load_warnings.push(w);
-                        }
+                        self.warn_once(w);
                     }
                     attrs.push((k, v));
                 }
                 Some("frame") => frames.push(self.frame_clause(c, &frames)?),
                 Some("mark") => marks.extend(self.mark_clause(c, parts)?),
-                // A function's call is a shape written bare.
                 head => {
                     let shape = head.filter(|h| self.function(h).is_some()).map(|h| format!("write (shape ({h} ...))"));
                     return Err(self.err_hint(c, what, self.top_form_hint(c, "a body").or(shape)));
@@ -192,14 +182,11 @@ impl Doc {
         if let Some((at, f)) = density {
             self.guard_magnitude(at, f, Some(shape), materials::DENSITY)?;
         }
-        // The body's name is a construction name too (provenance: faces of this body).
         let shape = self.g.tag(&n, shape);
         self.published_mass(at, &n, of.as_deref(), shape, &mut attrs)?;
-        Ok(Body { name: n, params, of, shape, attrs: Attrs::new(attrs), frames, marks, file: self.file.clone() })
+        Ok(Body { name: n, params, of, shape, attrs: Attrs::new(attrs), frames, marks, file: self.file.clone(), scope: self.scope })
     }
 
-    /// `(mark NAME CURVE ...)`: curves drawn on the part, each CURVE `(vec
-    /// g r)`, where field g is 0 inside field r < 0, or a vec of them.
     fn mark_clause(&mut self, c: &Sexp, parts: &[Sexp]) -> R<Vec<(String, NodeId, NodeId)>> {
         let usage = "usage: (mark NAME CURVE ...): curves drawn on the part (a sheet's bend lines: (mark bend (sheet-bend-lines S))), \
                      each CURVE (vec g r), where field g is 0 inside field r < 0, or a vec of them (none: (vec)); `ink slice --out` writes them on layer NAME";
@@ -227,9 +214,6 @@ impl Doc {
         Ok(out)
     }
 
-    /// What an instance named `iname` places for `(CHILD ARG ...)`: the
-    /// body or assembly CHILD built with the arguments' values (once per
-    /// distinct values), named after this instance's path.
     fn instantiate(&mut self, c: &Sexp, iname: &str, child: &str, args: &[Sexp]) -> R<String> {
         let body = self.body(child).is_some();
         let Some(def) = self.arg_defs.get(child).cloned() else {
@@ -252,10 +236,7 @@ impl Doc {
         }
         let inputs = &mut self.building.as_mut().unwrap().asm.coordinate_inputs;
         inputs.extend(vals.iter().filter_map(|(v, _)| if let Value::Field(f, _) = v { Some(*f) } else { None }));
-        // A load with coordinates: each number the target's own instances
-        // pass is its value plus a param at 0 (Coord); an argument left to its default is passed as that.
-        let b = self.building.as_ref().unwrap();
-        let coordinates = self.coordinates_of.as_deref() == Some(b.asm.name.as_str()) && b.asm.of.is_none() && self.import_depth == 0;
+        let coordinates = self.building_target();
         if coordinates && vals.len() < def.params.len() {
             let (env, texts) = self.def_args(&def, child, vals, c)?;
             vals = env.into_iter().zip(texts).map(|((_, v), (_, text))| (v, text)).collect();
@@ -266,15 +247,9 @@ impl Doc {
                 let said = said.clone();
                 let name = format!("{iname}.{p}");
                 let param = |d: &mut Doc, what: &str| {
-                    d.add_param(Param { name: format!("{what}{name}"), default: 0.0, tol: None });
-                    (d.params.len() - 1, d.g.var(Var::Param(d.params.len() as u32 - 1)))
+                    let k = d.add_param(Param { name: format!("{what}{name}"), default: 0.0, tol: None });
+                    (k, d.g.var(Var::Param(k as u32)))
                 };
-                // A value that is its coordinate's own (a simulated motion:
-                // Reader::as_coordinate), passed itself, is that coordinate
-                // (once): what else reads it moves along it too. An argument
-                // that otherwise reads such a value (twice it, its negative,
-                // a sum), or passes it again, is no coordinate of its own:
-                // passed as it is, it moves along that one.
                 let own = self.coordinate_params.iter().find(|(x, _)| *x == f).map(|&(_, k)| k);
                 let reads_own = self.coordinate_params.iter().any(|&(_, k)| self.g.depends_on(f, |x| x == Var::Param(k as u32)));
                 if reads_own && (own.is_none() || self.coords.iter().any(|c| Some(c.param) == own)) {
@@ -285,14 +260,13 @@ impl Doc {
                     None => param(self, "coordinate "),
                 };
                 if self.states && self.g.depends_on(f, |x| x == Var::T) {
-                    // At t0: e, at speed rate and acceleration acc.
                     let ((kr, rate), (ka, acc)) = (param(self, "rate of coordinate "), param(self, "acceleration of coordinate "));
                     let t0 = match self.state_t {
                         Some(k) => self.g.var(Var::Param(k as u32)),
                         None => {
-                            self.add_param(Param { name: "moment of the state".into(), default: 0.0, tol: None });
-                            self.state_t = Some(self.params.len() - 1);
-                            self.g.var(Var::Param(self.params.len() as u32 - 1))
+                            let k = self.add_param(Param { name: "moment of the state".into(), default: 0.0, tol: None });
+                            self.state_t = Some(k);
+                            self.g.var(Var::Param(k as u32))
                         }
                     };
                     let t = self.g.var(Var::T);
@@ -312,16 +286,12 @@ impl Doc {
             }
         }
         let (env, texts) = self.def_args(&def, child, vals, c)?;
-        // An assembly also produces claims at the argument site. Two
-        // equal sets of arguments in different imports may have different
-        // time spans, even when the arguments equal the template defaults.
-        let b = self.building.as_ref().unwrap();
-        let passed = b.passed.clone().unwrap_or((self.file.clone(), c.line, self.scope));
+        let passed = self.claim_site(c);
         let key = (child.to_string(), format!("{env:?}"), (!body).then_some(passed.2));
         if let Some(n) = self.built.get(&key) {
             return Ok(n.clone());
         }
-        let name = format!("{}/{iname}", b.asm.name);
+        let name = format!("{}/{iname}", self.building.as_ref().unwrap().asm.name);
         self.calls.push((child.to_string(), self.file.clone(), c.line));
         let r = self.build(name.clone(), Some(child.to_string()), &def, env, texts, Some(passed), body, c);
         self.calls.pop();
@@ -333,7 +303,10 @@ impl Doc {
         Ok(name)
     }
 
-    /// The values of the arguments of the body or assembly being read.
+    fn building_target(&self) -> bool {
+        self.building.as_ref().is_some_and(|b| self.coordinates_of.as_deref() == Some(b.asm.name.as_str()) && b.asm.of.is_none())
+    }
+
     pub(super) fn arg_env(&self) -> Env {
         self.args.clone()
     }
@@ -354,7 +327,6 @@ impl Doc {
                     if iname.contains('/') || asm.instances.iter().any(|i| i.name == iname) {
                         return Err(self.err(&parts[1], format!("instance name '{iname}' is invalid or duplicated")));
                     }
-                    // (CHILD ARG ...): an assembly given arguments.
                     let (head, args) = match parts[2].list() {
                         Some([h, args @ ..]) => (h, args),
                         _ => (&parts[2], &[][..]),
@@ -369,17 +341,10 @@ impl Doc {
                             .chain(self.assemblies.iter().filter(|a| a.of.is_none()).map(|a| a.name.as_str()));
                         return Err(self.err_hint(head, format!("no body or assembly named '{child}' (define it before the assembly)"), closest(&child, names)));
                     }
-                    // In a load with coordinates, an instance the target places by its child's name alone passes that
-                    // child's default arguments: they are its coordinates as written ones are (a pose held at the
-                    // defaults is a pose, as `(hoist 0)` is).
-                    let held = self.coordinates_of.is_some()
-                        && self.import_depth == 0
-                        && self.building.as_ref().is_some_and(|b| self.coordinates_of.as_deref() == Some(b.asm.name.as_str()) && b.asm.of.is_none())
-                        && self.arg_defs.get(&child).is_some_and(|d| !d.params.is_empty());
+                    let held = self.building_target() && self.arg_defs.get(&child).is_some_and(|d| !d.params.is_empty());
                     if parts[2].list().is_some() || held {
                         child = self.instantiate(&parts[2], &iname, &child, args)?;
                     }
-                    // (fact ...) clauses say nothing of where it is placed.
                     let mut facts = Vec::new();
                     let (at, joint, on, met) = self.instance_placement(c, &iname, &child, &parts[3..], &mut facts)?;
                     let b = self.building.as_mut().unwrap();
@@ -391,7 +356,6 @@ impl Doc {
                     self.building.as_mut().unwrap().read.clear();
                     let f = self.frame_clause(c, &frames)?;
                     let read = std::mem::take(&mut self.building.as_mut().unwrap().read);
-                    // Exactly an instance's frame: the language's frame-of (not a function of that name) and nothing more.
                     let its = match parts[2].head_args() {
                         Some(("frame-of", [_, its])) if self.scoped("frame-of").is_none() && read.len() == 1 => {
                             let mut part = self.building.as_ref().unwrap().asm.name.as_str();
@@ -423,12 +387,12 @@ impl Doc {
                     let mut r = Reader::in_env(self, self.arg_env());
                     let kept = package.clause(&mut r, c, head, &parts[1..])?;
                     let reads = r.into_reads();
-                    let (file, line, scope) = self.building.as_ref().unwrap().passed.clone().unwrap_or((self.file.clone(), c.line, self.scope));
+                    let (file, line, scope) = self.claim_site(c);
                     self.building.as_mut().unwrap().asm.clauses.push(OwnedClause { package: package.name(), head, kept, reads, file, line, scope });
                 }
                 Some("attr") => {
                     let usage = "an assembly's attrs are its published (attr mass M) and (attr mass-params (read-json FILE)), FILE a JSON object of param values";
-                    let [_, k, v] = parts else { return Err(self.err_hint(c, "usage: (attr key value)", Some(usage.into()))) };
+                    let [_, k, e] = parts else { return Err(self.err_hint(c, "usage: (attr key value)", Some(usage.into()))) };
                     let k = self.name_of(k)?;
                     if !matches!(k.as_str(), "mass" | "mass-params") {
                         return Err(self.err_hint(c, format!("an assembly has no attr '{k}'"), Some(usage.into())));
@@ -436,7 +400,6 @@ impl Doc {
                     if self.building.as_ref().unwrap().mass.iter().any(|m| m.0 == k) {
                         return Err(self.err(c, format!("duplicate attr '{k}'")));
                     }
-                    let e = v;
                     let mut v = self.eval(e, &mut self.arg_env())?;
                     if k == "mass" {
                         self.fits(&mut v, e, Quantity::Mass, "attr mass")?;
@@ -449,8 +412,6 @@ impl Doc {
         Ok(())
     }
 
-    /// The body or assembly a relation's end (an instance name, or a path
-    /// into a sub-assembly, read so far) places.
     fn end_child(&self, path: &str) -> Result<String, String> {
         let mut segs = path.split('/');
         let first = segs.next().unwrap_or_default();
@@ -466,13 +427,6 @@ impl Doc {
         Ok(child)
     }
 
-    /// The attributes of the body at a relation's end, as a record (`c`
-    /// the relate form, for errors): numbers at load (params' values,
-    /// which a run ranging one refuses the relation's claims over:
-    /// AssertDef::fixed), strings, lists of them and data. The end is a
-    /// body: an assembly's attributes are no one shape's. An attribute no
-    /// record holds (a field of x y z, a function, a frame) is an error,
-    /// never left out.
     fn end_attrs(&mut self, c: &Sexp, path: &str) -> R<Value> {
         let ch = self.end_child(path).map_err(|e| self.err(c, e))?;
         let Some(body) = self.body(&ch) else {
@@ -486,11 +440,7 @@ impl Doc {
         Ok(Value::Data(Data::new(serde_json::Value::Object(m))))
     }
 
-    /// Attribute `k`'s value `v` (end_attrs) as data.
     fn attr_json(&mut self, c: &Sexp, path: &str, k: &str, v: &Value) -> R<serde_json::Value> {
-        // One that is no number at load (a colour painted by x y z, a density solved from a published mass)
-        // stays in the record as text saying so: a kind that reads it as a number is refused there, and one
-        // that does not (a mesh reading "gear") is not stopped by it.
         let number = |me: &mut Self, f: NodeId| -> R<serde_json::Value> {
             let why = match me.load_number(c, f) {
                 Ok(Some(x)) => {
@@ -511,13 +461,8 @@ impl Doc {
         })
     }
 
-    /// The shape of a relation's end (an instance name, or a path into a
-    /// sub-assembly, read so far) in its own coordinates: its body's, or
-    /// the union of its assembly's bodies.
     fn end_shape(&mut self, path: &str) -> Result<NodeId, String> {
         let child = self.end_child(path)?;
-        // The child by its name, which is a path where it was built with
-        // arguments (`pair/p`), not an instance path to resolve.
         if let Some(b) = self.body(&child) {
             return Ok(b.shape);
         }
@@ -527,8 +472,6 @@ impl Doc {
         Ok(self.reduce(BinOp::Min, &shapes))
     }
 
-    /// The ends of a contact or relation: instance names, or paths into
-    /// sub-assemblies, read so far.
     fn relation_ends(&self, a: &Sexp, b: &Sexp, usage: &str) -> R<(String, String)> {
         let (pa, pb) = (self.name_of(a)?, self.name_of(b)?);
         let asm = &self.building.as_ref().unwrap().asm;
@@ -538,22 +481,11 @@ impl Doc {
         Ok((pa, pb))
     }
 
-    /// `(relate A B KIND)`: KIND, a function, called with A's and B's
-    /// placements in this assembly's coordinates, gives a `(relation ...)`:
-    /// its zone is intended overlap, as a contact's; each of its claims is
-    /// the value claim `relate:ASSEMBLY/A~B/NAME`, stated where the
-    /// assembly's arguments were passed, else here (as limits are). An end
-    /// written `(PATH FRAME)` is read at FRAME, a frame in its own
-    /// coordinates: the kind gets its placement composed with FRAME and its
-    /// shape in FRAME's coordinates, and its zone there is put back in the
-    /// end's own.
     fn relate(&mut self, c: &Sexp, parts: &[Sexp]) -> R<()> {
         let usage = "(relate A B KIND): KIND a function of A's and B's frames (in this assembly's coordinates) and their shapes (each in \
                      its own coordinates) giving a (relation ...), as std's kinds do, e.g. (relate pinion wheel (gear-mesh 15 45 1)); an \
                      end (PATH FRAME) is read at FRAME, a frame in its own coordinates (a gear whose axis is not its z)";
         let [_, a, b, kind] = parts else { return Err(self.err_hint(c, "bad relate", Some(usage.into()))) };
-        // An end's FRAME is in its part's own coordinates: a frame the part
-        // declares, by name, or one written there.
         let end = |me: &mut Self, s: &Sexp| -> R<(Sexp, Option<Xf>)> {
             let Some(l) = s.list() else { return Ok((s.clone(), None)) };
             let [p, f] = l else { return Err(me.err_hint(s, "a relation's end is a path or (PATH FRAME)", Some(usage.into()))) };
@@ -584,8 +516,6 @@ impl Doc {
         let ((fa, sa), (fb, sb)) = (read(self, &pa, &la)?, read(self, &pb, &lb)?);
         let before: HashSet<usize> = self.materialized.borrow().keys().copied().collect();
         let (moved, banded) = (self.load_t.len(), self.covered.len());
-        // A kind of six arguments also reads its ends' bodies' attributes,
-        // a record each (a gear's declared teeth and module, say).
         let takes = match &f {
             Callable::Closure(c) => c.params.len(),
             Callable::User(_, d) => d.params.len(),
@@ -600,10 +530,6 @@ impl Doc {
             Value::Relation(r) => r,
             other => return Err(self.err_hint(kind, format!("KIND gave a {}, not a (relation ...)", other.kind()), Some(usage.into()))),
         };
-        // What the kind found at load of a part's shape (its bounds) is the
-        // part's at one value: its claims name the parts' relation at each.
-        // Over a motion that is not a box's, which holds over every moment
-        // at once: refused.
         if self.load_t.len() > moved {
             return Err(self.err_hint(
                 kind,
@@ -611,9 +537,6 @@ impl Doc {
                 Some("relate the parts where neither moves, or claim what the relation means directly".into()),
             ));
         }
-        // A ranged param it fixed at load, or found a box over the band
-        // of, is this relation's claims' to answer for, not the file's: a
-        // run ranging it refuses them alone (AssertDef::fixed).
         let fixed: Vec<usize> = {
             let mut m = self.materialized.borrow_mut();
             let mut new: Vec<usize> = m.keys().copied().filter(|k| !before.contains(k) && self.has_range(*k)).collect();
@@ -624,7 +547,7 @@ impl Doc {
             new
         };
         let asm = self.building.as_ref().unwrap().asm.name.clone();
-        let (file, line, scope) = self.building.as_ref().unwrap().passed.clone().unwrap_or((self.file.clone(), c.line, self.scope));
+        let (file, line, scope) = self.claim_site(c);
         let mut claims = Vec::new();
         for (n, v, lo, hi, tol) in &r.claims {
             let name = format!("relate:{asm}/{pa}~{pb}/{n}");
@@ -663,16 +586,6 @@ impl Doc {
         Ok(())
     }
 
-    /// CLAUSES with each `(optional CLAUSE)` replaced by what CLAUSE expands
-    /// to (a `for`'s clauses) where a package this ink loads owns it, and
-    /// left out where none does (a mesh's coupling, a stepper's stiffness:
-    /// the kernel stands without them). A kernel clause (KERNEL_CLAUSES, of
-    /// either kind, `for`'s included) in it is an error: it is never optional. One no loaded
-    /// package owns warns where some loaded package reads clauses of this
-    /// kind (HEADS, a package's list of them), since there it can only be a
-    /// misspelling or a package this ink lacks, and dropping it would drop
-    /// that package's check; where none does (the kernel's ink), nothing
-    /// could read it.
     pub(super) fn optional_clauses(
         &mut self,
         clauses: &[Sexp],
@@ -719,9 +632,7 @@ impl Doc {
                                 x.line,
                                 loaded.join(", ")
                             );
-                            if !self.load_warnings.contains(&w) {
-                                self.load_warnings.push(w);
-                            }
+                            self.warn_once(w);
                         }
                     }
                     _ => return Err(self.err_hint(&x, "(optional CLAUSE) is for a package's clause, not the kernel's", Some(usage.into()))),
@@ -731,8 +642,6 @@ impl Doc {
         Ok(out)
     }
 
-    /// `(relation NAME [(zone WHAT ZA [ZB])] (claim NAME VALUE LO HI) ...
-    /// [(data KEY VALUE ...)] [CLAUSE ...])`: what a kind gives `relate`.
     pub(super) fn eval_relation(&mut self, e: &Sexp, args: &[Sexp], env: &mut Env) -> R<Value> {
         let usage = "(relation NAME [(zone WHAT ZA [ZB])] (claim NAME VALUE LO HI [(accuracy x)]) ... \
                      [(data KEY VALUE ...)] [CLAUSE ...] [(optional CLAUSE)]), the value of a kind for (relate A B KIND): overlap of A and B \
@@ -805,7 +714,6 @@ impl Doc {
         Ok(Value::Relation(Rc::new(r)))
     }
 
-    /// `(fact WHAT [FRAME] VALUE)` in an instance of `child`.
     pub(super) fn stated(&mut self, c: &Sexp, child: &str) -> R<Stated> {
         let usage = "usage: (fact WHAT [WHERE] VALUE) in an instance: a number the design states about the part placed there; WHERE one of its frames, or a path to a part under it or to one of that part's frames (rotor, rotor/shaft)";
         let (what, place, value) = match &c.list().unwrap()[1..] {
@@ -833,19 +741,12 @@ impl Doc {
                 return Err(self.err(place.unwrap(), format!("'{part}' has no frame or instance '{segment}'. {}", choices(segment, "Its frames and instances", names))));
             }
         }
-        // Built so that no operation in it with no result is folded or dropped to a plain 0 (Graph::strict).
-        self.g.strict = true;
-        let v = self.eval(value, &mut self.arg_env());
-        self.g.strict = false;
+        let v = self.strictly(|me| me.eval(value, &mut me.arg_env()));
         let (field, unit) = self.fact_value(v?, value)?;
         Ok(Stated { what, under, frame, value: field, unit, file: self.file.clone(), line: c.line })
     }
 
-    /// A fact's number and unit from value `v` of `at`.
     fn fact_value(&mut self, v: Value, value: &Sexp) -> R<(NodeId, Option<&'static str>)> {
-        // No unit for what is no quantity, for a sum with a bare term, or for a temperature difference (a rating's
-        // temperature is a point on a scale).
-        // What is a quantity times a power of angle is that quantity, the angle in radians (units::Said::read).
         let (unit, times) = match &v {
             Value::Field(_, Some(said)) if said.explicit_when.is_none() && !std::ptr::eq(said.unit, &units::DIFFERENCE) => {
                 said.read().map_or((None, 1.0), |(q, k)| (Some(q.unit()), k))
@@ -854,10 +755,10 @@ impl Doc {
         };
         let mut field = self.as_field(v, value)?;
         if times != 1.0 {
-            self.g.strict = true;
-            let k = self.g.constant(times);
-            field = self.g.mul(field, k);
-            self.g.strict = false;
+            field = self.strictly(|me| {
+                let k = me.g.constant(times);
+                me.g.mul(field, k)
+            });
         }
         if self.g.depends_on(field, |v| matches!(v, Var::X | Var::Y | Var::Z | Var::T)) {
             return Err(self.err(value, "a fact is a number or params, not a field of x y z or t"));
@@ -865,8 +766,6 @@ impl Doc {
         Ok((field, unit))
     }
 
-    /// What one entry of a part's `derives` says without building it (`formula` builds it): the fact it works
-    /// out, and the facts its function's parameters name, which it reads.
     pub fn derived_reads(entry: &Value) -> Option<(String, Vec<String>)> {
         let Value::Vec(entry) = entry else { return None };
         let [Value::Str(what), Value::Fn(f), ..] = &entry[..] else { return None };
@@ -878,11 +777,6 @@ impl Doc {
         Some((what.to_string(), params.iter().map(|p| p.to_string()).collect()))
     }
 
-    /// One entry of a part's `(attr derives (vec (vec NAME FN UNIT ...) ...))`, for a tool that works it out when
-    /// asked (ink-ratings): the fact NAME is FN of the facts its parameters name, each read as the quantity of the
-    /// UNIT written for it (`1N`, `1rpm`; a bare `1`: a pure number). FN is called once, here, on new variables,
-    /// one a parameter (`place` names them), so its value is ink's own arithmetic with its units, ranges and numbers
-    /// that are none; where FN gives `(vec VALUE OK WHY)`, VALUE holds only where OK is 1, and WHY says why not.
     pub fn formula(&mut self, entry: &Value, place: &str) -> Result<Formula, String> {
         let bad = || format!("{place}: (attr derives ...) is a vec of (vec NAME FN UNIT ...), FN a function of the facts its parameters name, with a unit for each");
         let Value::Vec(entry) = entry else { return Err(bad()) };
@@ -909,9 +803,7 @@ impl Doc {
             args.push(Value::Field(self.g.var(Var::Param(k as u32)), said));
         }
         let said = |e: InkError| format!("{place}: '{what}' ({}:{}): {}", file, at.line, e.message);
-        self.g.strict = true;
-        let v = self.call(f, args, &at);
-        self.g.strict = false;
+        let v = self.strictly(|me| me.call(f, args, &at));
         let (v, only) = match v.map_err(said)? {
             Value::Vec(parts) => match &parts[..] {
                 [v, ok, Value::Str(why)] => (v.clone(), Some((self.as_field(ok.clone(), &at).map_err(said)?, why.to_string()))),
@@ -920,7 +812,6 @@ impl Doc {
             v => (v, None),
         };
         let (value, unit) = self.fact_value(v, &at).map_err(said)?;
-        // A fact's number is not known at load: a function that decided on one there decided on nothing.
         if let Some((param, _, _)) = reads.iter().find(|r| self.materialized(r.1).is_some()) {
             return Err(format!("{place}: '{what}' ({file}:{}) decides on '{param}' at load, before any fact is stated: use select, or (vec VALUE OK WHY)", at.line));
         }

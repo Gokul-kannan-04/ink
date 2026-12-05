@@ -1,6 +1,4 @@
-//! Steps 9 and 10: what is read off the solution: the surface points stresses are
-//! read at, reactions, each cell's stress or flux, the supports a stress
-//! peak keeps clear of, buckling, and the held values at held nodes.
+//! What is read off the solution: surface stress points, reactions, cell fields, supports, buckling, held values.
 
 use crate::buckle::buckle;
 use crate::cells::{SimCell, place};
@@ -23,96 +21,77 @@ use super::rigid::{Rigid, mechanisms};
 use super::study::Study;
 use super::{SolveError, flat_normal_hold, thin_normal_restraint};
 
-/// The surface points stress peaks are read at: each facet's centroid,
-/// in the cell holding it if that is at least half material, else in
-/// the one half that cell's size under it if that is (read at its
-/// nearest point). Facets half a cell apart, of the cells there: a split
-/// grid cell's surface is meshed again at half its finest child's size.
+/// Each facet's centroid, read in the cell holding it if at least half material, else in the one under it.
 pub(super) struct SurfaceReads {
-    /// Each facet's cell and place in it.
     pub(super) points: Vec<(u32, V3)>,
-    /// And the cell it lies in, where the peak value is read (`own`).
+    /// The cell the point lies in, where a value (not a gradient) is read.
     pub(super) own: Vec<(u32, V3)>,
     pub(super) normals: Vec<V3>,
-    /// A facet in a field fix's region: that fix's axes and value there.
     pub(super) held: Vec<Option<(u8, [f64; 3])>>,
-    /// Each held one's fix and point (its value read again at another
-    /// moment: `over_time`).
     pub(super) held_from: Vec<Option<(usize, V3)>>,
 }
 
 pub(super) fn surface_reads(model: &Model, sys: &System, surf: &mut Surfaces) -> SurfaceReads {
     let Model { st, holds, mesh, .. } = *model;
     let Study { s, ctx, ref grid, ref distributing, .. } = *st;
-    let field = &holds.field;
-    let held_geometry = &mesh.held_geometry;
     type Held = Option<((u8, [f64; 3]), (usize, V3))>;
-    let (points, own, normals, held): (Vec<(u32, V3)>, Vec<(u32, V3)>, Vec<V3>, Vec<Held>) = {
+    let mut pts: Vec<((u32, V3), (u32, V3), V3, Held)> = {
         let facets = surf.facets.get_or_insert_with(|| st.whole_surface(&surf.split));
         let finest_level = sys.cells.iter().map(|c| c.level).max().unwrap_or(0);
-        // (a facet in a field fix's region: that fix's axes and value there)
         let held_at = |at: V3| {
-            field.iter().filter(|&&fi| !distributing[fi]).find_map(|&fi| {
+            holds.field.iter().filter(|&&fi| !distributing[fi]).find_map(|&fi| {
                 let fx = &s.fixes[fi];
                 let RegionSel::Field(rt) = &fx.region else { return None };
                 (eval::eval_point(rt, ctx, at) <= 0.0).then(|| (((0..3).fold(0u8, |m, d| if fx.dofs[d] { m | 1 << d } else { m }), st.values_at(fx, &[at])[0]), (fi, at)))
             })
         };
-        let mut pts: Vec<((u32, V3), (u32, V3), V3, Held)> = facets
+        facets
             .par_iter()
             .filter_map(|fc| {
-                // (a cell under half full is read from the one under it, where
-                // that holds free material: under a lip thinner than half a
-                // cell beyond a hold's face lies a cell all held, whose field
-                // is the held value, and the lip's face read 0 where its
-                // compliance said it moved 0.0009 mm)
-                let free = |ci: usize| !held_geometry[ci].as_deref().is_some_and(|g| g.0[0] == 0.0);
+                // A cell under half full reads from the one under it, unless that one is all held (its field
+                // is the held value) and its own holds free material.
+                let free = |ci: usize| !mesh.held_geometry[ci].as_deref().is_some_and(|g| g.0[0] == 0.0);
                 let read = |takes: &dyn Fn(usize) -> bool| surface_cell(&sys.cells, &|i| model.cells_at(&sys.cells, i), grid, finest_level, fc.at, fc.normal, takes);
                 let (under, own) = (read(&|ci| sys.cells[ci].frac >= 0.5), read(&|_| true));
                 let stress = match (under, own) {
                     (Some(u), Some(o)) if u.0 != o.0 && !free(u.0) && free(o.0) => Some(o),
                     (u, _) => u,
                 }?;
-                // (A value, not a gradient, is read in the cell the point
-                // lies in, its field the solve's own there: carried out from
-                // the cell under it, a bar heated over its last mm read its
-                // end 0.7 K high on 0.7 mm cells, that cell's slope, where
-                // the heat curves the field flat, carried 0.3 mm on.)
+                // A value, not a gradient, is read in the cell the point lies in: carried from the cell under
+                // it, that cell's slope misread a curving field (0.7 K high on a heated bar's end).
                 let own = own.unwrap_or(stress);
                 Some(((stress.0 as u32, stress.1), (own.0 as u32, own.1), fc.normal, held_at(fc.at)))
             })
-            .collect();
-        pts.sort_by_key(|p| p.0.0);
-        let mut out = (Vec::with_capacity(pts.len()), Vec::with_capacity(pts.len()), Vec::with_capacity(pts.len()), Vec::with_capacity(pts.len()));
-        for (a, o, b, c) in pts {
-            out.0.push(a);
-            out.1.push(o);
-            out.2.push(b);
-            out.3.push(c);
-        }
-        out
+            .collect()
     };
-    let held_from = held.iter().map(|h| h.map(|h| h.1)).collect();
-    SurfaceReads { points, own, normals, held: held.into_iter().map(|h| h.map(|h| h.0)).collect(), held_from }
+    pts.sort_by_key(|p| p.0.0);
+    let mut out = SurfaceReads {
+        points: Vec::with_capacity(pts.len()),
+        own: Vec::with_capacity(pts.len()),
+        normals: Vec::with_capacity(pts.len()),
+        held: Vec::with_capacity(pts.len()),
+        held_from: Vec::with_capacity(pts.len()),
+    };
+    for (point, own, normal, held) in pts {
+        out.points.push(point);
+        out.own.push(own);
+        out.normals.push(normal);
+        out.held.push(held.map(|h| h.0));
+        out.held_from.push(held.map(|h| h.1));
+    }
+    out
 }
 
-/// What each fix pushes back with (`reactions`, and its moments about the
-/// origin), and the free motions' amplitudes.
 pub(super) struct Reactions {
     pub(super) reactions: Vec<(String, [f64; 3])>,
     pub(super) reaction_moments: Vec<[f64; 3]>,
     pub(super) free_motions: Vec<(String, Vec<(String, f64)>)>,
+    pub(super) free_motion_fixes: Vec<usize>,
     pub(super) amplitudes: Vec<Option<Vec<f64>>>,
 }
 
-// 9. Reactions: what each hold's energy pushes its held value with,
-// uw^T u + ww w (w = g + Phi q, q = C^+ (B^T u - Phi^T ww g) the
-// amplitudes it moves by along its free motions, reported): a penalty's
-// beta A (w - u), Nitsche's the free material's traction on its
-// boundary with the held, with gamma (w - u) (`hold`). Each scaled as
-// its cell's material is.
-// (From what loads the material each holds still, which its field
-// never saw: `held_load`.)
+// Reactions: uw^T u + ww w per hold (w = g + Phi q, q = C^+ (B^T u - Phi^T ww g) its free motions'
+// amplitudes), each scaled as its cell's material, plus what loads its held material (`held_load`).
 pub(super) fn reactions(model: &Model, sys: &System, u: &[f64], freed: &[Freed], loads: &Loads) -> Reactions {
     let Model { st, holds, lent, mesh, .. } = *model;
     let Study { s, ndof, ne, ref grid, ref distributing, .. } = *st;
@@ -122,16 +101,17 @@ pub(super) fn reactions(model: &Model, sys: &System, u: &[f64], freed: &[Freed],
     let mut reactions: Vec<(String, [f64; 3])> = s.fixes.iter().zip(held_load).map(|(f, w)| (f.name.clone(), w.map(|v| -v))).collect();
     let mut reaction_moments: Vec<[f64; 3]> = held_moment.iter().map(|m| m.map(|v| -v)).collect();
     let mut free_motions = Vec::new();
+    let mut free_motion_fixes = Vec::new();
     let mut amplitudes: Vec<Option<Vec<f64>>> = vec![None; s.fixes.len()];
     for fr in freed.iter() {
         let k = fr.b.len();
         let btu: Vec<f64> = fr.b.iter().zip(&fr.moved).map(|(b, m)| dot(b, u) - m).collect();
         let q: Vec<f64> = (0..k).map(|i| (0..k).map(|j| fr.cpinv[i * k + j] * btu[j]).sum()).collect();
         let fx = &s.fixes[fr.fix];
-        free_motions.push((fx.name.clone(), fx.free.iter().map(|m| m.describe()).zip(q.clone()).collect::<Vec<_>>()));
+        free_motions.push((fx.name.clone(), fx.free.iter().map(|m| m.describe()).zip(q.iter().copied()).collect::<Vec<_>>()));
+        free_motion_fixes.push(fr.fix);
         amplitudes[fr.fix] = Some(q);
     }
-    // (a distributing hold's: W P (v - u), its terms')
     for fr in freed.iter() {
         for (g, v) in fr.mean.iter().flat_map(|m| &m.held) {
             let c = v - dot(g, u);
@@ -170,7 +150,6 @@ pub(super) fn reactions(model: &Model, sys: &System, u: &[f64], freed: &[Freed],
             }
         }
     }
-    // (and the traction lent to the cell beside a piece: `Lent`)
     for l in lent.iter() {
         let nodes = sys.cells[final_of[l.to] as usize].nodes;
         let (ctr, size) = place(grid, &sys.cells[final_of[l.from] as usize]);
@@ -181,10 +160,9 @@ pub(super) fn reactions(model: &Model, sys: &System, u: &[f64], freed: &[Freed],
             add_axis_moment(ndof, &mut reaction_moments[l.fix], pos, a, force);
         }
     }
-    Reactions { reactions, reaction_moments, free_motions, amplitudes }
+    Reactions { reactions, reaction_moments, free_motions, free_motion_fixes, amplitudes }
 }
 
-// 10. Cell-centre stress (or heat flux).
 pub(super) fn field_of(st: &Study, sys: &System, c: &SimCell, u: &[f64]) -> [f64; 6] {
     let Study { s, ref grid, .. } = *st;
     let d = sys.dofs(c);
@@ -225,9 +203,7 @@ pub(super) fn field_of(st: &Study, sys: &System, c: &SimCell, u: &[f64]) -> [f64
     out
 }
 
-/// The supports a stress peak keeps clear of: each cell's nearest fix
-/// within the support margin (`NO_FIX`: none), and which fixes are planes
-/// (a mirror's, or a thin flat restraint), cuts, or may be.
+/// Each cell's nearest non-plane fix within the support margin (`NO_FIX`: none), and which fixes are planes or cuts.
 pub(super) struct Supports {
     pub(super) near_support: Vec<u16>,
     pub(super) possible_cuts: Vec<(usize, usize, f64)>,
@@ -246,8 +222,7 @@ pub(super) fn supports(model: &Model, sys: &System, surf: &mut Surfaces) -> Supp
     let mut unstated_holds = Vec::new();
     let mut cuts = Vec::new();
     let planes: Vec<bool> = {
-        let facets = surf.facets.get_or_insert_with(|| st.whole_surface(&surf.split));
-        let samples = surf.samples.get_or_insert_with(|| st.sample_faces(facets));
+        let (facets, samples) = surf.sampled(st, false);
         let mut held_volume = vec![0.0; s.fixes.len()];
         for cl in clamps.iter() {
             held_volume[cl.fix] += cl.vol;
@@ -265,10 +240,8 @@ pub(super) fn supports(model: &Model, sys: &System, surf: &mut Surfaces) -> Supp
                     return false;
                 }
                 if fx.boundary == Boundary::Unspecified && fx.value.iter().all(|v| matches!(v, Held::Number(0.0))) {
-                    // Held at nothing along one direction only, as a cut of symmetry holds its plane's
-                    // normal, and not said to be a physical support (`(support)`, or a pivot or a slide
-                    // it leaves free, which only a support has): it may be a cut. A whole flat face so
-                    // held is solved as one too (`possible_cuts`); any other is only said.
+                    // Held at zero on one direction and not said to be a support: it may be a symmetry cut;
+                    // a whole flat face so held is solved as one (`possible_cuts`), any other only said.
                     let one_way = fx.normal || fx.dofs.iter().filter(|d| **d).count() == 1;
                     match flat_normal_hold(fx, facets, samples, ctx, h) {
                         Some((axis, at)) => possible_cuts.push((i, axis, at)),
@@ -290,10 +263,30 @@ pub(super) fn supports(model: &Model, sys: &System, surf: &mut Surfaces) -> Supp
     Supports { near_support, possible_cuts, unstated_holds, cuts, planes }
 }
 
-/// Where each fix holds (`Report::fix_footprints`): the part's surface in its
-/// region (a facet the region takes whole by its corners, one it takes in
-/// part by its share's centre), and the material it holds (its clamps'). A
-/// region with no surface, inside the part, is placed by its held cells.
+/// `near_support` for `at` alone: a fix's plane-ness (which reads the part's surface) is asked only of
+/// a fix some point is near, as surveying every cell took a minute.
+pub(super) fn near_support_at(model: &Model, at: &[V3], surf: &mut Surfaces) -> Vec<bool> {
+    let st = model.st;
+    let Study { s, ctx, ndof, h, .. } = *st;
+    let mut near = vec![false; at.len()];
+    if ndof != 3 {
+        return near;
+    }
+    for (k, fx) in s.fixes.iter().enumerate().filter(|(_, fx)| !matches!(fx.boundary, Boundary::Mirror { .. })) {
+        let by: Vec<bool> = fx.region.near(ctx, at, s.support_margin.max(2.0 * h)).into_iter().zip(&near).map(|(by, was)| by && !was).collect();
+        if !by.contains(&true) {
+            continue;
+        }
+        let volume: f64 = model.holds.clamps.iter().filter(|cl| cl.fix == k).map(|cl| cl.vol).sum();
+        let (facets, samples) = surf.sampled(st, false);
+        if !thin_normal_restraint(fx, volume, facets, samples, ctx, h) {
+            near.iter_mut().zip(by).for_each(|(n, by)| *n |= by);
+        }
+    }
+    near
+}
+
+/// Where each fix holds: the surface in its region, else (inside the part) its held cells.
 pub(super) fn fix_footprints(model: &Model, sys: &System, surf: &mut Surfaces) -> Vec<Option<Footprint>> {
     let st = model.st;
     let Study { s, ctx, h, ref grid, .. } = *st;
@@ -306,8 +299,7 @@ pub(super) fn fix_footprints(model: &Model, sys: &System, surf: &mut Surfaces) -
         g.weigh(ctr, cl.vol);
         g.volume += cl.vol;
     }
-    let facets = surf.facets.get_or_insert_with(|| st.whole_surface(&surf.split));
-    let samples = surf.samples.get_or_insert_with(|| st.sample_faces(facets));
+    let (facets, samples) = surf.sampled(st, false);
     s.fixes
         .iter()
         .zip(held)
@@ -337,8 +329,7 @@ pub(super) fn fix_footprints(model: &Model, sys: &System, surf: &mut Surfaces) -
         .collect()
 }
 
-// Each cell's material share inside regions that hold it entirely
-// (every dof, no free motion: a load there moves nothing).
+// Each cell's material share held on every dof with no free motion: a load there moves nothing.
 pub(super) fn fully_held(model: &Model, sys: &System) -> Vec<f64> {
     let Study { s, ndof, ref grid, .. } = *model.st;
     let (clamps, clamp_cells) = (&model.holds.clamps, &model.mesh.clamp_cells);
@@ -352,8 +343,6 @@ pub(super) fn fully_held(model: &Model, sys: &System) -> Vec<f64> {
     held
 }
 
-/// Linear buckling's results: the factor, of the loads reversed, of the
-/// part as modeled (cut at its mirrors), and how many parity sectors.
 pub(super) struct Buckled {
     pub(super) buckle_out: Option<crate::report::Buckle>,
     pub(super) buckle_reversed: Option<crate::report::Buckle>,
@@ -361,11 +350,7 @@ pub(super) struct Buckled {
     pub(super) parity_sectors: usize,
 }
 
-// Linear buckling of every static elastic solve: what its loads times
-// which factor buckle it. Said where the loads may reach it, or where
-// the eigensolve gives no factor (its claims then leave nothing out
-// they cannot see). Its stress must be a solution's: not after a solve
-// that broke down or stopped short.
+// Linear buckling of a static elastic solve; its stress must be a converged solution's.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn buckling(
     model: &Model,
@@ -395,26 +380,21 @@ pub(super) fn buckling(
         let (mut b, shapes) = buckle(sys, &mg, u, cell_field, held_geometry, h, final_pos, rotations.iter().map(|&i| &holds[i]));
         *mode_shapes = shapes;
         parity_sectors = 1;
-        // The same of the loads reversed: their solution is this one's, negated. (Not of a part cut at
-        // a mirror, whose sectors each take their own.)
+        // Loads reversed: this solution negated (not for a mirror-cut part, whose sectors each take their own).
         if s.both_ways && cuts.is_empty() {
             let (back, stress): (Vec<f64>, Vec<[f64; 6]>) = (u.iter().map(|v| -v).collect(), cell_field.iter().map(|f| f.map(|v| -v)).collect());
             buckle_reversed = Some(buckle(sys, &mg, &back, &stress, held_geometry, h, final_pos, rotations.iter().map(|&i| &holds[i])).0);
         }
         if !cuts.is_empty() {
             modeled_buckle = Some(b.clone());
-            // An incomplete base load cannot supply the prestress for the
-            // reflected part. Keep the native factor for inspection.
             if !incomplete.is_empty() {
                 b.failure = Some("the reflected part needs a resolved base study".into());
-            } else if let Some(why) = measures.iter().find_map(SurfaceMeasure::unseen) {
+            } else if let Some((m, why)) = measures.iter().find_map(|m| m.unseen().map(|why| (m, why))) {
                 b.failure = Some(format!("the reflected part's prestress is unresolved: {why}"));
+                b.unseen = Some(Box::new(m.clone()));
             }
-            // Each reflected load and material distribution gives K and KG
-            // commuting with each orthogonal reflection. Their common +/-1
-            // subspaces exhaust all displacements, including repeated modes.
-            // Freeze u and its stresses. Change only the homogeneous trace
-            // penalty in K. All physical support terms stay in every sector.
+            // K and KG commute with each mirror reflection, so their +/-1 subspaces exhaust all displacements:
+            // per sector, freeze u and its stresses and flip only the trace penalty; supports stay in every sector.
             drop(mg);
             sys.lowrank.truncate(support_terms);
             let releases = std::mem::take(&mut sys.lowrank);
@@ -436,7 +416,7 @@ pub(super) fn buckling(
                             for j in 0..8 {
                                 for d in 0..3 {
                                     let sign = if flip == s.fixes[fi].dofs[d] { -1.0 } else { 1.0 };
-                                    // (By columns: row i * 3 + d, column j * 3 + d.)
+                                    // Column-major: row i * 3 + d, column j * 3 + d.
                                     ke[(j * 3 + d) * 24 + i * 3 + d] += sign * clamps[k].t.mass[i * 8 + j];
                                 }
                             }
@@ -452,10 +432,7 @@ pub(super) fn buckling(
                         odd_axes |= 1 << axis;
                     }
                 }
-                // A shared even motion has zero amplitude in an odd sector.
-                // Leave that fix's original penalty intact by omitting its
-                // low-rank release. Off-plane supports keep all releases.
-                // (a distributing hold's: its terms holding them too)
+                // A shared even motion has zero amplitude in an odd sector: omit its low-rank release there.
                 sys.lowrank = freed
                     .iter()
                     .flat_map(|fr| match (&fr.mean, shared_free[fr.fix] & odd_axes == 0) {
@@ -496,13 +473,8 @@ pub(super) fn buckling(
     Ok(Buckled { buckle_out, buckle_reversed, modeled_buckle, parity_sectors })
 }
 
-// What is read at the nodes inside held material: the held value on
-// the axes it holds, moved by its free motions (they carry the free
-// field's extension past the region's edge, for the cells it cuts: read
-// there, a region held at 100 C read 101.4 C). A cell all of whose
-// nodes are held reads them (`Solution::cell_values`), its stress too;
-// a cell the edge cuts reads its free field (with the held values, a
-// bar's cells beside a 0.01 mm held layer read 9.87 MPa of 10).
+// Held nodes read the held value moved by its free motions, carrying the free field's extension past the
+// region's edge; only cells whose nodes are all held read their stress from it.
 pub(super) fn held_reads(model: &Model, sys: &System, u: &[f64], amplitudes: &[Option<Vec<f64>>], cell_field: &mut [[f64; 6]]) -> Vec<(u32, [f64; 3])> {
     let st = model.st;
     let Study { s, ndof, .. } = *st;

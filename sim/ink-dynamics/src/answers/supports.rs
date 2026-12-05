@@ -1,12 +1,6 @@
-//! Reaction shares and friction at supports.
-
-use super::{asserts_at, claims_at_moment, every_claim_at, every_value, load_error, near, turned, values_at};
+use super::{READ, asserts_at, claims_at_moment, every_claim_at, every_value, load_error, near, turned, values_at};
 use ink_lang::claims::Status;
 
-/// A shaft on two 608ZZ bearings 60 mm apart (at 10 and 70 mm), pulled 100
-/// N across its axis 40 mm past the second, its weight W at 60: by statics
-/// over their spacing the second carries (100 x 100 + 50 W) / 60, the
-/// first the rest, the other way (each bearing's y is the world's -z).
 #[test]
 fn a_shaft_on_two_bearings_by_hand() {
     let src = format!(
@@ -19,7 +13,6 @@ fn a_shaft_on_two_bearings_by_hand() {
         (require b2 (value (nth (nth s 1) 1) < 0))
         (require b2-across (value (abs (nth (nth s 1) 0)) < 1N))"#
     );
-    // Each holds over its masses' band; the values by hand are read raw.
     let c = claims_at_moment(&src, 0.0);
     assert!(c.iter().all(|x| x.1 == Status::Holds), "{c:?}");
     let c = claims_at_moment(&turned(&src), 0.0);
@@ -44,18 +37,8 @@ const SHAFT: &str = r#"(import "std") (gravity 0 0 -9.81m/s2)
       (instance b3 brg.bearing (at (move 0 0 40) axis))
       (instance shaft shaft axis (turn z 0)))"#;
 
-/// How far the shaft's measured centre may lie from its middle: an
-/// integral over cells, the grid's own rounding (its forces move by its
-/// weight times this over the bearings' span).
 const CENTRE: f64 = 0.01;
 
-/// Two radial bearings under a 20 N pull along the shaft and 1e12 N across
-/// it at the tip: statics leaves the 20 N to neither, however large the
-/// load across (it once hid under 1e-8 of it, 1e4 N). By hand: the
-/// bearings carry 1e12 x 100 / 60 and 1e12 x 160 / 60 N across, the
-/// arithmetic's rounding about 1e-16 of those; 20 N is past it by 1e14,
-/// so the split is refused. The same with the shaft turned 30 degrees about
-/// the world's z, its load across in the world's x and y with the pull.
 #[test]
 fn a_radial_load_cannot_excuse_an_unsupported_axial_load() {
     let ask = |src: &str, force: &str| {
@@ -66,18 +49,13 @@ fn a_radial_load_cannot_excuse_an_unsupported_axial_load() {
     };
     let c = ask(SHAFT, "0 -20N -1e12N");
     assert!(c.1 == Status::Unknown && c.2.contains("cannot carry") && c.2.contains(", 20.000000) N"), "{c:?}");
-    // Across: 1e12 (cos 30, sin 30, 0); along, the axis (-sin 30, cos 30, 0), -20 N of it.
     let (c30, s30) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
     let turned = SHAFT.replace("(rot-x -90)", "(rot-x -90) (rot-z 30)");
     let c = ask(&turned, &format!("{}N {}N 0", 1e12 * c30 + 20.0 * s30, 1e12 * s30 - 20.0 * c30));
     assert!(c.1 == Status::Unknown && c.2.contains("cannot carry") && c.2.contains("name the thrust bearing"), "{c:?}");
-    // With no pull along the shaft, the split stands.
     assert_eq!(ask(SHAFT, "0 0 -1e12N").1, Status::Holds);
 }
 
-/// What the split refuses: an axial force no named part carries (two radial
-/// bearings), shares statics leaves open (three on one shaft), a part whose
-/// record rates nothing, a rating its record lacks.
 #[test]
 fn a_split_the_model_does_not_determine_is_refused() {
     let at = |load: &str, by: &str| {
@@ -102,9 +80,6 @@ fn a_split_the_model_does_not_determine_is_refused() {
         (require c (value (carriage-static-ratio (vec 0 0 1N 0 0 0) g) < 1))"#,
     );
     assert!(lacking.contains("no key 'C0-N'"), "{lacking}");
-    // A base bolted on a moving carriage, the carriage named its support:
-    // nothing along the rail carries the base's pull, and the path has no
-    // joint whose drive would.
     let bolted = claims_at_moment(
         r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s)
         (import "../tests/fixtures/dynamics/carriage.ink" as car)
@@ -121,11 +96,6 @@ fn a_split_the_model_does_not_determine_is_refused() {
     assert!(bolted.1 == Status::Unknown && bolted.2.contains("the path has no joint") && !bolted.2.contains("thrust bearing"), "{bolted:?}");
 }
 
-/// An MGN12H on its rail, moved 150 + 50 sin(2 pi t) mm by its slide's drive,
-/// a 1.5 kg block on it 100 mm across the rail: at 0.25 s (a = -1.974 m/s^2)
-/// it carries the 1.554 kg's weight, the block's roll m g 100 and yaw -m a
-/// 100 about its frame; its slide's drive the pull along the rail; its
-/// static ratio is MR's, 1471.5 / 38220.
 #[test]
 fn a_rail_carriage_under_an_offset_load_by_hand() {
     let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s)
@@ -142,7 +112,6 @@ fn a_rail_carriage_under_an_offset_load_by_hand() {
         (require mx (value (nth w 3) > 0))
         (require mz (value (nth w 5) > 0))
         (require static (value (carriage-static-ratio w car.spec) < 0.5))"#;
-    // The readings as the model computes them (`turned`); a holding claim answers its band's worst edge.
     let read = claims_at_moment(&turned(src), 0.25);
     let of = |n: &str| read.iter().find(|x| x.0 == n).unwrap_or_else(|| panic!("no claim {n}: {read:?}")).3;
     let a = 50.0 * (2.0 * std::f64::consts::PI).powi(2) / 1000.0;
@@ -153,16 +122,6 @@ fn a_rail_carriage_under_an_offset_load_by_hand() {
     near(of("static"), 1471.5 / 38220.0, 1e-6 * 0.0385, "the static ratio");
 }
 
-/// A belt's tension from what it passes, installed and locked (Gates'
-/// Formulas 5 and 6): a 2 kg carriage it moves 100 sin(2 pi t) mm pulls m a
-/// = 7.896 N at 0.25 s, half of it on each of two equal spans, so 53.948 N
-/// on 50 N of pretension, 0.26575 of the DOLD HTD3 9 mm belt's 203 N working
-/// tension; a flywheel (spin-inertia 1e7 g mm^2) it turns 45 sin(2 pi t)
-/// degrees takes J alpha = 310.06 N mm, on a 10 mm pitch radius 31.006 N,
-/// all of it with no pretension (its slack span slack). The flywheel's
-/// torque is read from its own driven joint: a pulley's reaction where an
-/// undeclared belt turns it sums the belt's pull (moves_with) and is
-/// unknown.
 #[test]
 fn a_belt_drive_by_hand() {
     let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s)
@@ -174,7 +133,6 @@ fn a_belt_drive_by_hand() {
         (assembly root (instance a (axis (* 100 (sin (* 360deg/s t))))) (instance d (drive (* 90 (sin (* 360deg/s t))))))
         (require pulled (value (belt-tension-ratio (belt-tension (nth (reaction root/a/c) 0) 50N) belt) < 0.5))
         (require turned (value (belt-tension (/ (nth (reaction root/d/f) 5) 10mm) 0) < 100N))"#;
-    // The readings as the model computes them (`turned`); a holding claim answers its band's worst edge.
     let read = claims_at_moment(&turned(src), 0.25);
     let of = |n: &str| read.iter().find(|x| x.0 == n).unwrap_or_else(|| panic!("no claim {n}: {read:?}")).3;
     let w2 = (2.0 * std::f64::consts::PI).powi(2);
@@ -182,12 +140,6 @@ fn a_belt_drive_by_hand() {
     near(of("turned"), 1e7 * 1e-6 * 45.0f64.to_radians() * w2 / 10.0, 1e-9 * 31.0, "the turning belt's tension");
 }
 
-/// Split shares carry the reaction's band: two bearings 40 mm apart under
-/// ROTOR_FAST's 6000 rpm disc, 73.0 N of it turning, read round over its
-/// span (its weight alone, none of it along their x). Each carries half: a
-/// claim its force along x stays under 30 N fails (36.49 N at 0 s), one
-/// under 45 holds over the band, its worst case 36.54 N (half of m e w^2,
-/// within the band's own rounding).
 #[test]
 fn a_split_share_carries_the_reactions_band() {
     let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
@@ -204,16 +156,9 @@ fn a_split_share_carries_the_reactions_band() {
     assert_eq!(of("under-30").1, Status::Fails, "{:?}", of("under-30"));
     assert_eq!(of("under-45").1, Status::Holds, "{:?}", of("under-45"));
     let x = every_value(src, "under-45");
-    // (36.54 from what departs, the rest from what is not known of the disc and its masses' proven
-    // bounds: 0.37. It repeats about its own line but for what is cut from it.)
     assert!((x - 36.905).abs() < 0.05, "a banded share's hold: its worst case {x}");
 }
 
-/// A stepped claim holding gives the moment it came nearest to failing:
-/// under an upper bound its greatest value, over a lower its least (a
-/// bearing's load under its rating was given at its lightest). A pendulum's
-/// pin force along z over its swing: `< L` gives the mirror of `(neg fz) >
-/// -L`.
 #[test]
 fn a_holding_claim_gives_its_value_nearest_to_failing() {
     let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
@@ -227,15 +172,11 @@ fn a_holding_claim_gives_its_value_nearest_to_failing() {
     assert!(under > 1.8 && (under + over).abs() < 1e-9 * under, "under {under}, over {over}");
 }
 
-/// A carriage driven by a screw: its nut, on the slide's axis 20 mm above
-/// the carriage's frame, carries the thrust along its own line (the slide's
-/// drive then none), so the guide carriage's pitch moment is the reaction's
-/// less the thrust's 20 mm arm; named alone, the guide takes the thrust as
-/// through its own origin.
 #[test]
 fn a_screws_nut_carries_a_slides_thrust_along_its_line() {
     let c = claims_at_moment(
-        r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s)
+        &turned(
+            r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s)
         (import "../tests/fixtures/dynamics/carriage.ink" as car)
         (def spec (get (read-json "../tests/fixtures/dynamics/ratings.json") "nut"))
         (body nut (shape (cylinder-z 14 40)) (attr density 7.85g/cm3) (frame load (at)))
@@ -253,6 +194,7 @@ fn a_screws_nut_carries_a_slides_thrust_along_its_line() {
         (require alone (value (nth (nth (reaction root/a/c (by root/a/c)) 0) 4) > -1e9N*mm))
         (require fx (value (nth r 0) > -1e9N))
         (require my (value (nth r 4) > -1e9N*mm))"#,
+        ),
         0.25,
     );
     let of = |n: &str| c.iter().find(|x| x.0 == n).unwrap_or_else(|| panic!("no claim {n}: {c:?}")).3;
@@ -262,11 +204,6 @@ fn a_screws_nut_carries_a_slides_thrust_along_its_line() {
     near(of("alone"), of("my"), 1e-9 * of("my").abs(), "the guide named alone");
 }
 
-/// Two UCF201 flange units, mounting faces 100 mm apart, flanges outward:
-/// each carries at its insert's centre (its load frame, 15 mm in from its
-/// face), so a 100 N pull 150 mm along the shaft puts 100 x 135 / 70 =
-/// 192.857 N on the far one and 92.857 N on the near (50 and 150 at their
-/// mounting faces).
 #[test]
 fn a_flange_unit_carries_at_its_insert() {
     let of = values_at(
@@ -283,11 +220,6 @@ fn a_flange_unit_carries_at_its_insert() {
     near(of("u1"), 100.0 * 135.0 / 70.0 - 100.0, 1e-9 * 192.9, "the near unit");
 }
 
-/// Two UCP201 pillow blocks 100 mm apart along a shaft 30.2 mm up (their
-/// shaft along their y): statically determinate, each carrying at its
-/// insert's centre with its load frame's z along the shaft (y the world's
-/// -z), so a 100 N load at 150 and the shaft's weight W at 75 put 150 +
-/// 0.75 W up on the far block and 50 - 0.25 W down on the near.
 #[test]
 fn a_pillow_block_pair_shares_a_shaft() {
     let of = values_at(
@@ -309,11 +241,6 @@ fn a_pillow_block_pair_shares_a_shaft() {
     near(of("u2-axial") + 1.0, 1.0, 1e-12, "nothing along the shaft");
 }
 
-/// A plate sliding on one rod on two LM8UU, an anti-rotation roller (a
-/// 6321K38 v-groove track roller, given an assembly round it) 30 mm to the
-/// side: no part carries along the slide's motion, so the drive takes all
-/// of fx and the roller nothing along x, and the bushings, 40 mm apart,
-/// carry the reaction's yaw as a couple, mz / 40 each.
 #[test]
 fn a_roller_carries_nothing_along_its_slide() {
     let of = values_at(
@@ -344,11 +271,6 @@ fn a_roller_carries_nothing_along_its_slide() {
     near(of("b1y"), -of("mz") / 40.0, 1e-9 * of("mz").abs(), "the near bushing's");
 }
 
-/// `(S FRAME)` gives the share in FRAME, carried at S's load frame: b1 of
-/// SHAFT under a 100 N load between its bearings (at 25 mm), asked in the
-/// world's axes at its centre, carries +R1 = 75 + W / 6 up the world's z;
-/// asked at its face-a (B / 2 along its bore), the same force, with its
-/// moment about that point.
 #[test]
 fn a_share_asked_in_a_frame_is_carried_where_the_part_carries() {
     let of = values_at(
@@ -373,10 +295,6 @@ fn a_share_asked_in_a_frame_is_carried_where_the_part_carries() {
     near(of("face-mx"), 3.5 * of("own-y"), 1e-9 * 263.0, "and its moment about the face");
 }
 
-/// A 51100 between two 608ZZ takes a 20 N push along the shaft, along its
-/// +z (housing washer toward shaft washer); loaded the other way it would
-/// have to pull, which a single-direction thrust bearing cannot: refused,
-/// never checked as a push.
 #[test]
 fn a_single_direction_thrust_bearing_is_never_pulled() {
     let at = |fy: f64| {
@@ -393,16 +311,11 @@ fn a_single_direction_thrust_bearing_is_never_pulled() {
         claims_at_moment(&src, 0.0).into_iter().find(|x| x.0 == "thz").unwrap()
     };
     let push = at(-20.0);
-    assert!(push.1 == Status::Holds && (push.3 - 20.0).abs() < 1e-9, "{push:?}");
+    assert!(push.1 == Status::Holds && (push.3 - 20.0).abs() < READ * 20.0, "{push:?}");
     let pull = at(20.0);
     assert!(pull.1 == Status::Unknown && pull.2.contains("root/th would pull what it carries by 20.000000 N") && pull.2.contains("pushes only"), "{pull:?}");
 }
 
-/// Two LMF10LUU flanged bushings on one rod, flanges 60 mm apart, sleeves
-/// outward: each carries at its centre, L/2 - H = 21.5 mm along its bore
-/// from its flange's face, so at -51.5 and +51.5, and 100 N at 60 puts
-/// 100 x 111.5 / 103 = 108.252 N on the far one, 8.252 on the near (50 and
-/// 150 at the flanges' faces).
 #[test]
 fn a_flanged_bushing_carries_at_its_centre() {
     let of = values_at(
@@ -422,9 +335,6 @@ fn a_flanged_bushing_carries_at_its_centre() {
     near(of("b1"), 100.0 * 111.5 / 103.0 - 100.0, 1e-9 * 108.3, "the near bushing");
 }
 
-/// A carriage and two screws' nuts on one slide (a dual-screw axis): their
-/// shares of the drive follow the screws' stiffness, so the split is
-/// refused, whichever nut is named first (the first named took it all).
 #[test]
 fn two_nuts_on_one_slide_are_undetermined() {
     for order in ["root/a/n1 root/a/n2", "root/a/n2 root/a/n1"] {
@@ -445,10 +355,6 @@ fn two_nuts_on_one_slide_are_undetermined() {
         let n = c.iter().find(|x| x.0 == "n").unwrap();
         assert!(n.1 == Status::Unknown && n.2.contains("undetermined (7 unknowns, 6 of them independent"), "{order}: {n:?}");
     }
-    // A second identical carriage: the rigid-table rule
-    // shares what the carriages carry, and leaves the nuts' shares as open
-    // as statics does; with one nut, statics fixes its share and the
-    // carriages share the rest.
     let table = |nuts: &str, by: &str| {
         let c = claims_at_moment(
             &format!(
@@ -472,14 +378,6 @@ fn two_nuts_on_one_slide_are_undetermined() {
     assert!(one.1 == Status::Holds && (one.3.abs() - 100.0).abs() < 1e-6, "one nut beside two carriages takes the push: {one:?}");
 }
 
-/// Two angular-contact bearings (a 7000AC's), both facing one way, under
-/// SHAFT's 100 N at 25 mm: each carries at its pressure centre, its load
-/// frame, pr tan 25 deg = 9 x 0.46631 = 4.197 mm toward its inner ring's
-/// high shoulder (NSK's effective load centre), so at 5.803 and 65.803, and
-/// the far one takes (100 x 19.197 + W x 54.197) / 60. Two tapered roller
-/// bearings (a 30202's) likewise, at NSK's a = 8.2 mm from the outer ring's
-/// back face (+z, T/2 = 5.875): 2.325 mm toward their inner rings' back
-/// faces.
 #[test]
 fn a_bearing_carries_at_its_pressure_centre() {
     let src = |e: f64| {
@@ -502,8 +400,6 @@ fn a_bearing_carries_at_its_pressure_centre() {
     }
 }
 
-/// A source-defined flange unit carries at its bearing's outer ring, not
-/// the retaining ring before it: 4461N18's outer ring spans 1.8 to 6.8 mm.
 #[test]
 fn a_source_flange_unit_carries_at_its_outer_ring() {
     let of = values_at(
@@ -514,10 +410,6 @@ fn a_source_flange_unit_carries_at_its_outer_ring() {
     near(of("z"), 4.3, 1e-9, "its load frame along the shaft");
 }
 
-/// On a slide, a carriage whose rail is turned 30 deg to the motion would
-/// move against what it carries: refused, saying so; a bushing set across
-/// the slide leaves the reaction to none, and the hint says what each part
-/// carries on a slide, not to name a thrust bearing.
 #[test]
 fn a_part_not_set_to_its_slide_is_refused() {
     let skew = claims_at_moment(
@@ -549,12 +441,6 @@ fn a_part_not_set_to_its_slide_is_refused() {
     assert!(across.1 == Status::Unknown && across.2.contains("on a slide a bushing carries across its bore") && !across.2.contains("thrust bearing"), "{across:?}");
 }
 
-/// std's `(slip R)`, how near a support is to sliding: a cart accelerating at half of g along its
-/// floor needs the floor to push it along with m a while m g presses it
-/// down, so its slip is a / g = 0.5, whatever its mass (validation P19's
-/// traction limit at mu = 1 is a slip of 1). Under a stated friction of 0.6
-/// it holds, at 0.4 it slides; dropped faster than g it lifts off, its slip
-/// infinite.
 #[test]
 fn a_support_slips_past_its_friction() {
     let src = |slide: &str, x: &str, mu: f64| {
@@ -569,9 +455,6 @@ fn a_support_slips_past_its_friction() {
     let half_g = "(* 0.5 4905 (/ t 1s) (/ t 1s))";
     let held = claims_at_moment(&src("x", half_g, 0.6), 0.5);
     let grips = held.iter().find(|c| c.0 == "grips").unwrap();
-    // It holds over its band, read at the band's edge: the slip's two
-    // parts' bands taken apart (each reading's band its own) put it within
-    // 0.0012 of the 0.5 it is exactly.
     assert!(grips.1 == Status::Holds && grips.3 > 0.5 && grips.3 < 0.5012, "{grips:?}");
     let raw = claims_at_moment(&turned(&src("x", half_g, 0.6)), 0.5);
     assert!((raw[0].3 - 0.5).abs() < 1e-9, "{raw:?}");
@@ -580,13 +463,6 @@ fn a_support_slips_past_its_friction() {
     assert!(lifted[0].1 == Status::Fails && lifted[0].3 > 1e300, "{lifted:?}");
 }
 
-/// Two MGN12H on one rail under a plate share as a rigid table on identical blocks, as HIWIN's
-/// and THK's catalogs size them (split.rs's test holds the formulas to
-/// their digits): the plate's weight off the rail's line is a roll both
-/// carry alike, the shares sum to the reaction (read on the values, which
-/// carry no band: each share's band is its own, so an identity between
-/// them is not settled as a claim), and the answer says what it rests on.
-/// An MGN12C beside an MGN12H is another block, refused.
 #[test]
 fn carriages_of_one_record_share_as_a_rigid_table() {
     let src = |second: &str| {
@@ -628,4 +504,33 @@ fn carriages_of_one_record_share_as_a_rigid_table() {
     }
     let mixed: Vec<_> = every_claim_at(&src("cc.carriage"), &[]).into_iter().filter(|c| mine.contains(&c.0.as_str()) && c.0 != "weight").collect();
     assert!(mixed.len() == 5 && mixed.iter().all(|c| c.1 == Status::Unknown && c.2.contains("undetermined")), "{mixed:?}");
+}
+
+#[test]
+fn a_tiny_loads_rounding_does_not_underflow() {
+    for scale in [1.0, 1e-50, 1e-100, 1e-200] {
+        let src = format!(
+            r#"(import "std") (gravity 0 0 0)
+            (body block (shape (box 10 10 10)) (attr density 1g/cm3))
+            (assembly root (instance b block (at) (turn z 0)))
+            (load a root/b (force {}N 0 0)) (load b root/b (force {}N 0 0)) (load c root/b (force {}N 0 0))
+            (require rx (value (nth (reaction root/b) 0) > -1e9N))"#,
+            scale,
+            scale * 1e-20,
+            -scale
+        );
+        let m = super::reacting(&src, &["root/b"], true).unwrap();
+        let at = m.at(0.0);
+        let (force, _) = m.reaction_rounding(0, &at, [0.0; 3]);
+        assert!(at.reactions[0].force[0] == 0.0 && (force / (2e-9 * scale) - 1.0).abs() < 1e-6, "{scale}: {force}");
+        let (_, status, why, x) = claims_at_moment(&src, 0.0).into_iter().find(|x| x.0 == "rx").unwrap();
+        if scale * 1e-20 >= 1e-100 {
+            // In range, the band (2e-59 N at 1e-50) is decided like any other.
+            assert!(status == Status::Holds && x <= 0.0 && x > -1e9, "{scale}: {status:?} {x} {why}");
+        } else {
+            // A load under 1e-100 N written (1e-120, or 1e-200 first): unknown, naming it (docs/CORE.md, Range).
+            let tiny = format!("{:e}", if scale < 1e-100 { scale } else { scale * 1e-20 });
+            assert!(status == Status::Unknown && why.contains(&tiny) && why.contains("outside ink's range"), "{scale}: {status:?} {why}");
+        }
+    }
 }

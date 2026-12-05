@@ -1,20 +1,20 @@
-//! PNG rendering and optional section cuts.
-
 use super::budget::SEEN;
 use super::mesh::{MeshHow, mesh_items};
 use super::mesh_output::{left_out_json, mesh_warnings, unresolved_json};
+use super::print::print_opts;
 use super::spatial::parse_v3;
 use super::target::{bounded_local, whole_placed_field};
 use crate::{Arc, Args, CliView, InkError, Item, J, Mesh, Session, Tape, V3, export, json, n, paint, render, union_bounds, v3};
 use ink::lang::look::Look;
 use rayon::prelude::*;
+use std::borrow::Cow;
 
 pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
     let out = a.get("out").map(str::to_string).unwrap_or(format!("out/{}.png", s.stem()));
     if !out.to_ascii_lowercase().ends_with(".png") {
         return Err(InkError::msg(format!("--out {out}: render writes a PNG; name the file .png")));
     }
-    let cameras = match a.get("view") {
+    let mut cameras = match a.get("view") {
         None => render::Camera::sheet(),
         Some(v) if v.trim_start().starts_with('[') => {
             let from = parse_v3(a, "view")?;
@@ -25,8 +25,6 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
             InkError::msg(format!("--view {v}: a view is {} or [x,y,z], the direction the camera looks from", names.join(", ")))
         })?],
     };
-    // Without a target or a root, the file's first assembly that no other
-    // places: its bodies as assembled, not every body at its origin.
     let tops: Vec<String> = match a.get("target").is_none() && s.doc.body("root").is_none() && s.doc.assembly("root").is_none() {
         true => s.doc.top_assemblies().into_iter().map(String::from).collect(),
         false => Vec::new(),
@@ -35,22 +33,27 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
         Some(t) => s.doc.items(t)?,
         None => s.items(a)?,
     };
+    let drawn = tops.first().map(String::as_str).or(a.get("target")).unwrap_or("root");
+    let hidden = hide(&mut items, drawn, a.opts.get("hide").map_or(&[], Vec::as_slice))?;
+    let clean = a.flag("clean")?;
+    let overhangs = match a.flag("highlight-overhangs")? || a.get("max-overhang").is_some() {
+        true => Some(print_opts(a)?),
+        false => None,
+    };
+    if overhangs.is_some() && a.get("view").is_none() {
+        cameras[1] = render::Camera::looking_from([1.0, -1.0, -0.8]).unwrap();
+    }
     let cut = match a.get("cut") {
         Some(c) => Some(cut_items(s, &mut items, c, cameras[0].eye)?),
         None => None,
     };
     let size = (a.f64("size")?.unwrap_or(1024.0) as usize).clamp(64, 4096);
-    // Meshes made again no finer than half a pixel: what is a pixel thick
-    // is drawn whole, and what is thinner is drawn dotted at any res (a pixel
-    // shows what is at its centre).
     let all: Vec<(V3, V3, f64)> = items.iter().filter_map(|it| s.item_bounds(it)).collect();
     let finest = union_bounds(&all).map_or(0.0, |(lo, hi)| render::mm_per_px(lo, hi, &cameras, size) / 2.0);
-    // Meshes for the picture, each vertex with how far it may be from the
-    // surface: sized by their boxes, as a picture shows them whole (a
-    // GLB's by their surfaces, for a viewer's zoom), within a GLB's budget.
     let (meshed, _) = mesh_items(s, a, &items, MeshHow { finest, by_area: false, ..SEEN })?;
     let worlds: Vec<Mesh> = meshed.iter().map(|m| m.world()).collect();
-    // The field's normals at the corners, turned as the instance is.
+    let z_min = worlds.iter().flat_map(|m| m.verts.iter().map(|v| v[2])).fold(f64::INFINITY, f64::min);
+    let overhang_cos = overhangs.map(|o| (o.max_angle_deg.to_radians().sin(), z_min + 0.5 * o.layer_h));
     let normals: Vec<Vec<[f32; 3]>> = meshed
         .iter()
         .map(|m| match &m.place {
@@ -69,8 +72,6 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
             Look::of(&attrs).transmission.map_or_else(Vec::new, |f| paint(s, [Some(f)], [0.0], &m.paint_at).concat())
         })
         .collect();
-    // Each opaque target's material, by its field: where two targets'
-    // surfaces meet, the one listed first shows (render::Object).
     let fields: Vec<Option<(Arc<Tape>, V3, V3)>> = meshed
         .iter()
         .zip(&transmission)
@@ -106,10 +107,8 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
             }),
         })
         .collect();
-    // Where each mesh may leave material out or close a gap (its
-    // unresolved regions), in the world: outlined in the picture.
     let marks: Vec<(V3, V3)> = meshed.iter().flat_map(|m| m.quality.unresolved.regions.iter().map(move |r| m.place.map_or((r.lo, r.hi), |p| p.aabb(r.lo, r.hi)))).collect();
-    let (img, w, hh, views) = render::render(&objs, &cameras, size, cut.as_ref().map(|c| (c.axis, c.at)), &marks);
+    let (img, w, hh, views) = render::render_with(&objs, &cameras, size, render::Options { section: cut.as_ref().map(|c| (c.axis, c.at)), left_out: &marks, overhang_cos, clean });
     export::write(&out, &export::png(w, hh, &img)).map_err(|e| InkError::msg(format!("cannot write {out}: {e}")))?;
     let vj: Vec<J> = views.iter().map(|v| json!({"view": v.name, "camera_from": v3(v.eye)})).collect();
     let legend: Vec<J> = meshed
@@ -122,12 +121,8 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
         .collect();
     let layout = match cameras.len() {
         1 => "one view".to_string(),
-        _ => "2x2: iso top-left, top top-right, front bottom-left, right bottom-right".to_string(),
+        _ => format!("2x2: {} top-left, {} top-right, {} bottom-left, {} bottom-right", cameras[0].name, cameras[1].name, cameras[2].name, cameras[3].name),
     };
-    // Drawn from a mesh at each target's res (legend): features thinner
-    // than res may merge or vanish. render::render hatches a face it finds
-    // on the cut plane, but finds none of a cut target's (a box cut through
-    // its middle shows no hatching), so docs/IR.md does not promise it.
     let mut r = json!({"out": out, "width": w, "height": hh, "layout": layout, "views": vj, "legend": legend});
     if let Some(t) = tops.first() {
         r["target"] = json!(t);
@@ -136,10 +131,15 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
             r["hint"] = json!(format!("No root, so this is '{t}', the first of the file's {} assemblies no other places. --target NAME draws another", tops.len()));
         }
     }
+    if !hidden.is_empty() {
+        r["hidden"] = json!(hidden);
+    }
+    if let (Some(o), Some((_, above))) = (overhangs, overhang_cos) {
+        r["overhangs"] = json!({"max_overhang": n(o.max_angle_deg), "above_z": n(above)});
+    }
     if let Some(c) = cut {
         r["cut"] = json!({"axis": AXES[c.axis], "at": n(c.at), "removed": c.removed});
     }
-    // What the picture leaves out, beside the picture (its red boxes there).
     let left = left_out_json(&meshed);
     if !left.is_empty() {
         r["left_out"] = json!(left);
@@ -153,26 +153,45 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
 
 const AXES: [&str; 3] = ["x", "y", "z"];
 
-/// A cut (`cut_items`): its axis, where, and which half went ("z > 25").
+fn hide(items: &mut Vec<Item>, drawn: &str, names: &[String]) -> Result<Vec<String>, InkError> {
+    let under = |path: &str, it: &Item| it.label.strip_prefix(path).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    let names_it = |name: &str, it: &Item| match name.contains('/') {
+        true => under(name, it),
+        false => it.label.split('/').any(|w| w == name) || it.instance.as_ref().is_some_and(|(body, _)| body == name),
+    };
+    let mut selectors = Vec::with_capacity(names.len());
+    for original in names {
+        let name = original.trim_matches('/');
+        let selector = if name.contains('/') && !items.iter().any(|it| under(name, it)) { Cow::Owned(format!("{drawn}/{name}")) } else { Cow::Borrowed(name) };
+        if !items.iter().any(|it| names_it(&selector, it)) {
+            let labels = items.iter().map(|it| it.label.as_str());
+            return Err(InkError {
+                hint: Some(ink::lang::choices(original, "Its targets", labels)),
+                ..InkError::msg(format!("--hide {original}: no target drawn is it or under it"))
+            });
+        }
+        selectors.push(selector);
+    }
+    let hidden = |it: &Item| selectors.iter().any(|n| names_it(n, it));
+    let labels: Vec<String> = items.iter().filter(|it| hidden(it)).map(|it| it.label.clone()).collect();
+    items.retain(|it| !hidden(it));
+    if items.is_empty() {
+        return Err(InkError::msg("--hide leaves nothing to draw: it hides every target"));
+    }
+    Ok(labels)
+}
+
 struct Cut {
     axis: usize,
     at: f64,
     removed: String,
 }
 
-/// `--cut AXIS[=AT]`: each target cut by the plane AXIS = AT (by default
-/// through the middle of the targets), the half on the camera's side
-/// removed (along an axis the camera looks across, iso's: +x, -y, +z).
-/// A target wholly on one side is kept as it is or left out (by its
-/// bounds, which are rounded outward, or `no_material` on the side kept:
-/// its face on the plane); one the plane crosses is its world field and
-/// the half-space's max.
 fn cut_items(s: &mut Session, items: &mut Vec<Item>, spec: &str, eye: V3) -> Result<Cut, InkError> {
     use ink::graph::Var;
     let usage = || InkError::msg(format!("--cut {spec}: give an axis x, y or z and, optionally, where: z=25 (else the middle)"));
     let (name, at) = spec.split_once('=').map_or((spec, None), |(n, v)| (n, Some(v)));
     let axis = AXES.iter().position(|&n| n == name.trim()).ok_or_else(usage)?;
-    // A cut may discard a whole item by its box before mesh planning.
     let mut bounds = Vec::with_capacity(items.len());
     for it in items.iter() {
         bounded_local(s, it)?;
@@ -181,10 +200,6 @@ fn cut_items(s: &mut Session, items: &mut Vec<Item>, spec: &str, eye: V3) -> Res
     let at = match at {
         Some(v) => ink::sexp::number_of(v.trim(), ink::units::Quantity::Length, "--cut").map_err(InkError::msg)?,
         None => {
-            // Each box is rounded outward by up to its cell: the targets'
-            // ends lie in lo..lo + cell and hi - cell..hi, their middle
-            // between those ends' middles, written as shortly as that
-            // allows.
             let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
             for (l, h, c) in bounds.iter().flatten() {
                 lo = [lo[0].min(l[axis]), lo[1].min(l[axis] + c)];
@@ -202,12 +217,9 @@ fn cut_items(s: &mut Session, items: &mut Vec<Item>, spec: &str, eye: V3) -> Res
     };
     let v = s.doc.g.var([Var::X, Var::Y, Var::Z][axis]);
     let c = s.doc.g.constant(at);
-    // Positive on the removed side.
     let half = if side > 0.0 { s.doc.g.sub(v, c) } else { s.doc.g.sub(c, v) };
     let mut kept = Vec::new();
     for (mut it, b) in std::mem::take(items).into_iter().zip(bounds) {
-        // How far into the removed half its nearest and farthest material
-        // reach, and its box on the side kept.
         let reach = b.map(|(mut lo, mut hi, _)| {
             let (p, q) = (side * (lo[axis] - at), side * (hi[axis] - at));
             if side > 0.0 {
@@ -242,7 +254,6 @@ fn cut_items(s: &mut Session, items: &mut Vec<Item>, spec: &str, eye: V3) -> Res
     Ok(Cut { axis, at, removed: format!("{} {} {at}", AXES[axis], if side > 0.0 { '>' } else { '<' }) })
 }
 
-/// The number in lo..hi with the fewest decimals, nearest its middle.
 fn shortest(lo: f64, hi: f64) -> f64 {
     let mid = (lo + hi) / 2.0;
     let wide = ((hi - lo).log10().ceil() as i32).clamp(-17, 17);
@@ -252,9 +263,6 @@ fn shortest(lo: f64, hi: f64) -> f64 {
         .unwrap_or(mid)
 }
 
-/// Whether interval bounds prove `tape` >= 0, no material, over lo..hi:
-/// over the box, else over its eighths where it does not settle, down to a
-/// 16th of it across. A face on the box's side is 0 there, not material.
 fn no_material(tape: &Tape, ctx: &ink::eval::Ctx, lo: V3, hi: V3) -> bool {
     use ink::interval::I;
     let mut boxes = vec![(lo, hi, 0)];

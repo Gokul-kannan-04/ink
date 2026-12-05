@@ -14,12 +14,9 @@ pub(super) enum Key {
     Frame([NodeId; 3]),
     Deriv(NodeId, NodeId, u8),
     Real(NodeId),
-    /// By its identity alone (see Graph::within).
     Within(u64),
     CornerReach(u32, NodeId, NodeId, NodeId),
-    /// A constant a dropped term made (Graph::exact_number), by its bits.
     Exact(u64),
-    /// A constant whose real value is not its float (Graph::real_constant), by a hash of its content.
     Inexact(u64),
 }
 
@@ -29,11 +26,9 @@ impl Graph {
     }
 
     pub(super) fn intern(&mut self, n: Node) -> NodeId {
-        // An inexact constant (`real_constant`) is its own node only in numbers of constants and params
-        // (a param's arithmetic on a written 16.7, which a value claim reads in real numbers, Doc's
-        // exact_value): as anything else's operand it is the shared constant of its float, so every
-        // other node is the one it would be without it. Either way its float is the same, and so is
-        // the expression's form (`shape_of`).
+        // An inexact constant is its own node only among numbers of constants and
+        // params; as any other operand it is the shared constant of its float, so every
+        // other node is the one it would be without it.
         let (ch, k) = n.children();
         let fixed = matches!(n, Node::Un(..) | Node::Bin(..) | Node::Select(..) | Node::Tag(..)) && ch[..k].iter().all(|&c| self.fixed[c as usize]);
         let n = if !fixed && ch[..k].iter().any(|c| self.reals.contains_key(c)) {
@@ -64,8 +59,8 @@ impl Graph {
         };
         let (ch, k) = n.children();
         if !self.domains.original.is_empty() && ch[..k].iter().any(|c| self.domains.original.contains_key(c)) {
-            // Aliases distinguish design reads, never mathematical variables.
-            // Every numerical node and tape still has one copy of each input.
+            // Aliases distinguish design reads, never mathematical variables: every
+            // numerical node and tape still has one copy of each input.
             let value = |c| self.numeric(c);
             let numeric = match n {
                 Node::Const(_) | Node::Var(_) => n,
@@ -138,7 +133,6 @@ impl Graph {
         self.partial.push(partial);
         let marked = match n {
             Node::Var(Var::Param(k)) => self.markers.contains(&k),
-            // Its fields are kept beside it (`corners`), not among its children.
             Node::CornerReach(ci, r, g, at) => {
                 let (a, b) = self.corners[ci as usize];
                 [a, b, r, g, at].iter().any(|&c| self.marked[c as usize])
@@ -158,8 +152,6 @@ impl Graph {
         id
     }
 
-    /// A constant: a number the model is built from (written, read from a
-    /// file, made in Rust), noted where outside the range.
     pub fn constant(&mut self, v: f64) -> NodeId {
         self.note(v, wild(v));
         self.number(v)
@@ -169,8 +161,7 @@ impl Graph {
         self.intern(Node::Const(if v == 0.0 { 0.0 } else { v }))
     }
 
-    /// Note `v` as the model's first number outside the range, if `outside`
-    /// (a 0 floats lost as -0, whose bits are not 0's).
+    /// A 0 floats lost as -0 has bits that are not 0's.
     pub fn note(&self, v: f64, outside: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         if outside {
@@ -178,14 +169,11 @@ impl Graph {
         }
     }
 
-    /// The first number noted outside the range.
     pub fn wild(&self) -> Option<f64> {
         let b = self.wild.load(std::sync::atomic::Ordering::Relaxed);
         (b != 0).then(|| f64::from_bits(b))
     }
 
-    /// `constant` for std's own implementation (norm2-up's 2^1000): not
-    /// the model's number, so not noted.
     pub fn own(&mut self, v: f64) -> NodeId {
         let id = self.number(v);
         if wild(v) {
@@ -194,8 +182,6 @@ impl Graph {
         id
     }
 
-    /// A fold `v` of the constants `args` (`vals`): noted where floats lost
-    /// it (`lost`), unless all of them are std's own.
     pub(super) fn folded(&mut self, v: f64, args: &[NodeId], vals: &[f64], scales: bool) -> NodeId {
         if args.iter().all(|a| self.owned.contains(a)) {
             return self.own(v);
@@ -212,18 +198,13 @@ impl Graph {
         self.intern(Node::Var(v))
     }
 
-    /// Param `k`, a marker (Graph::marked): what reads it is never folded
-    /// so as not to (an estimate's guard: a claim reading it is to know).
-    /// Made a marker before anything reads it, so every node that does is
-    /// marked.
+    /// Made a marker before anything reads it, so every node that does is marked.
     pub fn marker(&mut self, k: u32) -> NodeId {
         debug_assert!(!self.index.contains_key(&Key::Var(Var::Param(k))), "param {k} was read before it was a marker");
         self.markers.insert(k);
         self.var(Var::Param(k))
     }
 
-    /// A literal or an expression of fixed scalar inputs, evaluated in floats
-    /// unless one of those inputs is ranged. Real constructions keep bounds.
     pub fn fixed_scalar(&self, id: NodeId) -> bool {
         self.fixed[id as usize]
     }
@@ -235,9 +216,7 @@ impl Graph {
         self.constant_value(id)
     }
 
-    /// The folded numerical coefficient, independent of checks required to
-    /// use it. For inspecting a Jacobian's sparsity, for example. Use
-    /// `as_const` when replacing a design expression with a number.
+    /// Use `as_const` when replacing a design expression with a number.
     pub fn constant_value(&self, id: NodeId) -> Option<f64> {
         match self.nodes[id as usize] {
             Node::Const(v) => Some(v),
@@ -245,23 +224,15 @@ impl Graph {
         }
     }
 
-    /// Building, not rewriting: a field rewritten (variables put in,
-    /// nodes replaced, names removed) is remade by `rebuild`, whose rule
-    /// keeps spatial arithmetic real where its operands became constants.
-    ///
-    /// Constants fold, except into an undefined case: that stays an
-    /// operation, so it is reported where a value depends on it (an
-    /// evaluation's active path, `eval::undefined_cases`) like any other,
-    /// and not where the value is discarded (multiplied by a constant 0).
+    /// Constants fold, except into an undefined case: that stays an operation, so it
+    /// is reported where a value depends on it, not where it is discarded.
     pub fn un(&mut self, op: UnOp, a: NodeId) -> NodeId {
         let value = self.un_value(op, self.numeric(a));
         self.keeping_inputs(value, &[a])
     }
 
-    /// The 0 that dropping `of` leaves (0 times it, it less itself): where one reads x, y, z or
-    /// t, an exact 0 (`exact_number`), so what folds with it is exact or a band: 1e16 + (x - x +
-    /// 0.5) less 1e16 is 0.5, not 1e16 less 1e16 in floats, and so of t. Of constants and params
-    /// as written, the constant 0.
+    /// Where one reads x, y, z or t, an exact 0: 1e16 + (x - x + 0.5) less 1e16 is
+    /// 0.5, not 1e16 less 1e16 in floats.
     fn zero_of(&mut self, of: &[NodeId]) -> NodeId {
         match of.iter().all(|&n| self.fixed[n as usize]) {
             true => self.constant(0.0),
@@ -269,17 +240,10 @@ impl Graph {
         }
     }
 
-    /// Whether dropping `n` from an expression (0 times it, it less itself)
-    /// would hide a marker it reads (`marker`), or a number that may have
-    /// no result: a constants-and-params value with such an operation in it.
     pub(super) fn hides(&self, n: NodeId) -> bool {
         self.marked[n as usize] || (self.strict && self.fixed[n as usize] && self.partial[n as usize])
     }
 
-    /// Whether a number made of constants and params has an operation in
-    /// it that gives 0 where it has no result (`partial`): ask each such
-    /// operation over its operands' ranges (`undefined_un_over`,
-    /// `undefined_bin_over`; a sqrt, whether its operand is below 0).
     pub fn may_lack_a_result(&self, n: NodeId) -> bool {
         self.partial[n as usize]
     }
@@ -341,9 +305,8 @@ impl Graph {
                 Some(_) => self.intern(Node::Bin(op, a, b)),
             };
         }
-        // An exact 0 adds nothing and keeps what it meets real (a param beside it is read as a real
-        // number); times what has a result it is itself. An exact constant beside a param reads it
-        // as a real number, so floats never decide their sum.
+        // An exact 0 adds nothing and keeps what it meets real; an exact constant beside
+        // a param reads it as a real number, so floats never decide their sum.
         let (za, zb) = (ea && ca == Some(0.0), eb && cb == Some(0.0));
         match op {
             Add | Sub if zb => return self.real(a),
@@ -360,6 +323,8 @@ impl Graph {
             (false, true) if self.fixed[a as usize] => (self.real(a), b),
             _ => (a, b),
         };
+        // Keep folded fractions exact across motion scales, offsets, and clamps.
+        let (a, b) = (self.motion_fraction(a, b), self.motion_fraction(b, a));
         // An inexact constant is no identity: times a written 1.00000000000000001 is not the number itself.
         let plain = |n: NodeId| self.constant_value(n).filter(|_| !self.reals.contains_key(&n));
         let (ca, cb) = (plain(a), plain(b));
@@ -423,16 +388,13 @@ impl Graph {
             }
             Atan2 | Emax => {}
         }
-        // Commutative: operands in the order of their expressions' hashes
-        // (which read no param's number), then of their nodes (`tied`).
+        // Commutative: operands ordered by their expressions' hashes (which read no
+        // param's number), then by node (`tied`).
         let order = |n: NodeId| (self.shapes[n as usize], n);
         let (a, b) = if matches!(op, Add | Mul | Min | Max | Emax) && order(b) < order(a) { (b, a) } else { (a, b) };
         self.intern(Node::Bin(op, a, b))
     }
 
-    /// Whether `n` is a commutative operation whose operands' expressions
-    /// are alike up to the names in them (params, tags), so ordered by
-    /// node: Tape::new orders them by those names in the question.
     pub(crate) fn tied(&self, n: NodeId) -> bool {
         matches!(self.nodes[n as usize], Node::Bin(BinOp::Add | BinOp::Mul | BinOp::Min | BinOp::Max | BinOp::Emax, a, b) if a != b && self.shapes[a as usize] == self.shapes[b as usize])
     }
@@ -442,19 +404,21 @@ impl Graph {
             let chosen = if v < 0.0 { a } else { b };
             return self.keeping_inputs(chosen, &[c, chosen]);
         }
-        let value = self.select_value(self.numeric(c), self.numeric(a), self.numeric(b));
+        let (nc, na, nb) = (self.numeric(c), self.numeric(a), self.numeric(b));
+        // Either way the same, unless the condition reads a marker (`hides`).
+        let value = if na == nb && !self.hides(nc) {
+            na
+        } else if (self.has_folded_fraction(na) || self.has_folded_fraction(nb))
+            && [nc, na, nb].into_iter().any(|n| !self.fixed[n as usize] && self.value_depends_on(n, |var| matches!(var, Var::T | Var::Param(_))))
+        {
+            let (na, nb) = (self.recover_folded_fraction(na), self.recover_folded_fraction(nb));
+            if na == nb && !self.hides(nc) { na } else { self.intern(Node::Select(nc, na, nb)) }
+        } else {
+            self.intern(Node::Select(nc, na, nb))
+        };
         self.keeping_inputs(value, &[c, a, b])
     }
 
-    fn select_value(&mut self, c: NodeId, a: NodeId, b: NodeId) -> NodeId {
-        // Either way the same, unless the condition reads a marker (`hides`).
-        if a == b && !self.hides(c) {
-            return a;
-        }
-        self.intern(Node::Select(c, a, b))
-    }
-
-    /// Name a subexpression (identity in value).
     pub fn tag(&mut self, name: &str, a: NodeId) -> NodeId {
         let t = match self.tag_names.iter().position(|n| n == name) {
             Some(i) => i as u32,
@@ -466,7 +430,6 @@ impl Graph {
         self.intern(Node::Tag(t, a))
     }
 
-    /// Name param k (`param_names`).
     pub fn name_param(&mut self, k: u32, name: &str) {
         let k = k as usize;
         if self.param_names.len() <= k {
@@ -475,8 +438,6 @@ impl Graph {
         self.param_names[k] = name.to_string();
     }
 
-    /// A name that provenance stops at: points under it report this name
-    /// only, not the names inside.
     pub fn tag_opaque(&mut self, name: &str, a: NodeId) -> NodeId {
         let n = self.tag(name, a);
         if let Node::Tag(t, _) = self.nodes[n as usize]
@@ -487,23 +448,18 @@ impl Graph {
         n
     }
 
-    /// Promise that `a` is k-Lipschitz in x, y, z (identity in value). A k
-    /// that is not positive promises nothing.
+    /// A k that is not positive promises nothing.
     pub fn lipschitz(&mut self, a: NodeId, k: NodeId) -> NodeId {
-        let value = self.lipschitz_value(a, k);
+        let value = if self.as_const(a).is_some() || self.as_const(k).is_some_and(|k| !(k > 0.0)) {
+            a
+        } else {
+            let xyz = [Var::X, Var::Y, Var::Z].map(|v| self.var(v));
+            let frame = self.intern(Node::Frame(xyz));
+            self.intern(Node::Lipschitz(a, k, frame))
+        };
         self.keeping_inputs(value, &[a, k])
     }
 
-    fn lipschitz_value(&mut self, a: NodeId, k: NodeId) -> NodeId {
-        if self.as_const(a).is_some() || self.as_const(k).is_some_and(|k| !(k > 0.0)) {
-            return a;
-        }
-        let xyz = [Var::X, Var::Y, Var::Z].map(|v| self.var(v));
-        let frame = self.intern(Node::Frame(xyz));
-        self.intern(Node::Lipschitz(a, k, frame))
-    }
-
-    // Convenience builders.
     pub fn add(&mut self, a: NodeId, b: NodeId) -> NodeId {
         self.bin(BinOp::Add, a, b)
     }
@@ -523,9 +479,6 @@ impl Graph {
         self.un(UnOp::Neg, a)
     }
 
-    /// Exact ball-clearance corner test (`Node::CornerReach`): evaluates `a` and `b`
-    /// at the centres of radius-`r` balls along each other's gradients, active where
-    /// `guard < 0` (0 otherwise), without copying `a` and `b` into the tape.
     pub fn corner_reach(&mut self, a: NodeId, b: NodeId, r: NodeId, guard: NodeId) -> NodeId {
         let (an, bn) = (self.numeric(a), self.numeric(b));
         let ci = self.intern_corner(an, bn);

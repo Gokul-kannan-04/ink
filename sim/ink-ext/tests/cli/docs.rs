@@ -1,37 +1,13 @@
-//! ext's docs can't go stale: the README and each package's reference
-//! (docs) open with a model you can paste and run, which is a file the
-//! model rule checks, and every command they show running is run. A block
-//! is marked by an HTML comment on the line before it, as the kernel's
-//! docs are (../kernel/crates/ink-cli/tests/cli/docs.rs):
-//!
-//!   <!-- example PATH -->  ```lisp: PATH, word for word; PATH is in
-//!                          examples/, so the model rule checks it
-//!   <!-- run -->           ```sh: each `ink ...` line (or `.../ink ...`)
-//!                          is run where `examples` is ext's; a ```json
-//!                          block right after it is part of what the last
-//!                          one answers
-//!   <!-- not run: WHY -->  shown and not run
-//!
-//! A shown answer is matched as the kernel's docs match theirs: each key
-//! shown is there with the value shown, a number to the digits shown, a
-//! list of objects in order with others between. Each reference's first
-//! subsection is its quick start (`### Quick start`), holding an example
-//! and a run.
-
 use crate::common::*;
+use crate::{DOCS, REFERENCES};
 use serde_json::Value;
 
-// The docs checked, the area's own (main.rs).
-use crate::{DOCS, REFERENCES};
-
-/// A command line's words, split at spaces (the docs quote none).
 fn command(line: &str) -> Option<Vec<String>> {
     let line = line.split(" #").next().unwrap_or("");
     let w: Vec<String> = line.split_whitespace().map(String::from).collect();
     w.first().is_some_and(|c| c == "ink" || c.ends_with("/ink")).then_some(w)
 }
 
-/// What is wrong with running a run block at `at`, its answer shown or none.
 fn run(at: &str, body: &str, answer: Option<(usize, &str)>, rel: &str) -> Vec<String> {
     let dir = Scratch::new("docs");
     #[cfg(unix)]
@@ -55,14 +31,11 @@ fn run(at: &str, body: &str, answer: Option<(usize, &str)>, rel: &str) -> Vec<St
     problems
 }
 
-/// What is wrong with the Markdown file at `rel`: its examples, its runs
-/// and, for a reference, its quick start.
 fn check_doc(rel: &str) -> Vec<String> {
     let text = std::fs::read_to_string(root(rel)).unwrap();
     let bs = blocks(&text);
     let mut problems = vec![];
     if REFERENCES.contains(&rel) {
-        // The first subsection is the quick start, and it holds an example and a run.
         let start = text.lines().position(|l| l.starts_with("### "));
         let next = start.and_then(|s| text.lines().skip(s + 1).position(|l| l.starts_with("### ")).map(|k| s + 1 + k + 1));
         match start {
@@ -97,14 +70,13 @@ fn check_doc(rel: &str) -> Vec<String> {
             _ => problems.push(format!("{at}: a ```{} block marked {marker:?}: mark it example (```lisp), run (```sh) or not run", b.lang)),
         }
     }
-    // In order: a later run reuses what an earlier one solved (ink's cache).
+    // Run sequentially so later blocks reuse cached solves from earlier ones.
     for (at, body, answer) in runs {
         problems.extend(run(&at, body, answer, rel));
     }
     problems
 }
 
-/// Each doc on a thread of its own: a doc's commands may take a minute.
 #[test]
 fn the_docs_open_with_models_that_run_and_show_what_ink_answers() {
     let docs = DOCS.iter().chain(REFERENCES);

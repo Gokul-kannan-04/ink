@@ -1,6 +1,3 @@
-//! INK_PATH: an import not found beside its file is read from the first of
-//! its directories holding it, and named by its path there.
-
 use crate::common::*;
 use crate::mcp::{num, par};
 use serde_json::json;

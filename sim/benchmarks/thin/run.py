@@ -34,7 +34,7 @@ Per claim the runner reports ink's status and value against the truth:
 and a summary line. It exits 1 when any claim not known wrong is a false
 hold or fail (or misread), or ink gave no answer.
 
-This is the simulation area's slow set (area.toml): every case, --slow
+This is the simulation area's slow set: every case, --slow
 included, must answer as its header says, its declared `known:` wrong
 answers apart.
 """

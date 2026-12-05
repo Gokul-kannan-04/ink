@@ -45,8 +45,8 @@ Balance these; don't maximise one at the others' expense.
 
 Parts carry properties as data (`attr`: heat output, maximum temperature,
 keep-out distance) and requirements, checked in assemblies. Assemblies
-need no physics; a physics package would read the same frames and
-properties. This release has none.
+need no physics; a physics package reads the same frames and properties,
+outside the kernel.
 
 ## Answers
 
@@ -76,9 +76,10 @@ a contact found at one value says nothing of the others, so those claims
 answer only `fails` (apart at every value, or a contact overlapping too
 deep at one) or `unknown`.
 
-Integrals (volume, mass, centre of mass) are estimates, never proven,
-sampled over a range. An estimate says what it rests on: resolution,
-samples, solved values.
+Integrals (volume, mass, centre of mass) are decided by proven bounds
+(left unknown where the bounds straddle the limit); over a ranged param
+they are sampled and stay estimates. An estimate says what it rests on:
+resolution, samples, solved values.
 
 A guaranteed answer is never wrong to its accuracy, given one assumption:
 the `libm` crate's transcendentals (sin, cos, tan, atan, exp, ln) are
@@ -131,18 +132,11 @@ assembly.
 
 ## Layers
 
-```
-core       fields, operations, evaluation, intervals
-kernel     search, meshing, measurement, queries
-io         formats, meshes for export and seeing, pictures
-language   the .ink language: its reader and units, imports, std
-packages   physics, shape: above the core, never needed by it
-clients    the CLI, viewers, the parts catalog, agents
-edge       legacy translation, separate, only when needed
-```
-
-Each layer and each package is its own crate, so a lower layer cannot
-depend on a higher one; the `ink` library gathers them for clients.
+Core, kernel, io, language, then packages (physics, shape: above the
+core, never needed by it) and clients (the CLI, viewers, agents). Each
+layer and each package is its own crate, so a lower layer cannot depend
+on a higher one (crates/ink-core/tests/layers.rs checks it); the `ink`
+library gathers them for clients.
 
 A package plugs in only through the language's **registry**, the list of
 packages a build has (ink-lang's `ext.rs` and `command.rs`), adding:
@@ -197,8 +191,9 @@ computed for the query, is infinite or undefined.
 A model is a finite expression graph: `def`, `fn`, `let` and `import`
 expand by substitution, and a name means the definition visible where it
 is written. Answers are cached by the question as the kernel sees it and
-a hash of the ink binary: an unchanged question is answered once, and any
-rebuild recomputes everything.
+the code that computes them (the crate answering and all it is built on):
+an unchanged question is answered once by every program built from that
+code, and a change to that code recomputes its answers.
 
 ## Not doing now
 

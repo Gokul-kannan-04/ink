@@ -381,6 +381,10 @@ library code:
 (emax a b ...)          Euclidean max: sqrt(a^2 + b^2) where both are > 0, else max
 (warp e fx fy fz [ft])  e with x:=fx, y:=fy, z:=fz (and t:=ft)
 (lipschitz k f)         f, promised |grad f| <= k in x y z
+(tag name f [opaque])   f, its construction named (Names)
+(probe x y z)           a point, for claims that it is in a shape or not (Claims: Points)
+(by-body PATH KEY [d])  each body under PATH's KEY where it is (its attr, else its material's; else d)
+(corner-reach a b r [g])  std's blends' corner test: a and b at the centres of r-balls along each other's gradients, where g < 0
 pi inf x y z t          constants (inf: +infinity) and inputs
 ```
 
@@ -533,6 +537,9 @@ Loading a file (load time) builds a finite math graph. The language that
 builds it is small and functional:
 
 ```
+(vec a b ...)                  a list of any values (Values)
+(data ...)                     structured data kept as JSON (Values)
+(material NAME)                a material's record: its properties and their evidence (Bodies)
 (lambda (a b) body)            function value; captures local names; (lambda (a rest ...) body)
                                takes the arguments after a as the vec rest
 (map f list ...)               element-wise (equal lengths)
@@ -999,12 +1006,7 @@ motor motor.drive (fact radial-load shaft door-weight) (fact speed shaft
 there.) A part carries its ratings as data (`(attr ratings ...)`, written
 by its generator). `(require NAME (within-ratings PATH))` at the top
 level asks whether each rating of each part at or under PATH holds
-against the facts stated where the part is placed. Its answer says which
-parts under PATH carry ratings and, first, which of those the model
-loads carry none (a motor, a screw and its nut, a named support): while
-one does, the file is not all yes. A part whose maker states no limit
-says so, `(attr no-rating "WHY")`, and is listed apart: nothing could
-check it. The file is all yes only where every rated or loaded part of
+against the facts stated where the part is placed. The file is all yes only where every rated or loaded part of
 the design is under some requirement or left out by name
 (`parts_under_no_requirement`). `(within-ratings PATH (excluding P
 ...))` leaves the parts P under PATH out of the question on purpose,
@@ -1039,9 +1041,73 @@ reads is a warning there, and under each requirement over its place in
 `ink require`: a misspelled name changes no answer, so it is said, with
 the names that place does take. `ink require FILE` answers
 every requirement, of ratings and of claims (Claims), the claims its
-limit clauses and relations make among them: yes, no, not settled or
-not available, each with why and what it rests on (how: CLAIMS.md,
-beside this file), a claim with the prover's witnesses and hints (Claims).
+limit clauses and relations make among them, each with what it rests on
+down to the line stating each number (`--plain`: in words), a claim
+with the prover's witnesses and hints (Claims). `within-ratings` is no
+where one rating fails, else open where one is, else yes; not available
+where PATH carries none.
+
+**Verdicts.** Each answer is yes, no, not settled (something could still
+decide it: the design lacks something, a source could not decide, the
+band reaches across the limit, or sources disagree, each shown with its
+number and line) or not available (nothing here can answer it as asked:
+nothing states or offers it, it is outside what its source covers, it
+rests on itself, it checks nothing, or it compares different units). The
+reason is the one the code that could not answer gives, never read from
+its words. A yes or a number resting on an open fact is open for the
+same reason; a no stands on the one thing that fails. `strength`,
+weakest first: estimated (a method that can be wrong), as stated (only
+numbers the design or a record states), proven to its accuracy, proven;
+an answer is as strong as the weakest thing it rests on. `covers`: for
+each variable a fact reads (t, a ranged param), whether it was shown at
+one value, at so many, or at every value. A stated fact is held beside
+what the design's own model works out about it (a distribution's
+solvers): stated at or past the model's worst it stands (an allowance);
+short of the model's least, they disagree; inside the model's band, the
+fact is the model's, saying what was typed. A typed number never makes
+an answer better than the model's.
+
+**What a yes covers.** A requirement of ratings never answers a bare yes
+while anything is uncovered, assumed or unchecked: its `headline` says
+what its verdict is of (`YES, estimated, at 142 values of t from 0 to 2:
+for the 10 ratings checked; 1 thing not covered; placement not checked;
+not all yes`), an open one why. Its row and the answer say what it did
+not cover:
+
+- `parts`: those under the path carrying a rating (`rated`); those the
+  model loads with none (`not_rated`, each with why it counts: it drives
+  the motion, a coupling passes force through it, or `(supports ...)`
+  names it), which leave the file not all yes; those whose maker states no
+  limit, `(attr no-rating "WHY")` on the body (`no_limit_stated`: nothing
+  could check them); those left out on purpose (`left_out_on_purpose`). `loads_no_rating_reads`: a
+  rated part holding a pull or a side load none of its ratings reads.
+- `span`, and `motion_goes_on`: the written motion is not over at the
+  span's end, or nothing proves it at rest for good.
+- `not_driven_or_held`: what the motion needs that nothing in the design
+  drives or holds (an actuator that drives nothing, a support in mid-air,
+  a coordinate no actuator moves, a load on a part on no joint), each
+  saying what to write.
+- `books_do_not_balance`: where the solver's own accounting does not add
+  up; a requirement resting on it is not settled.
+- `not_checked_here`: what another command proves (a mesh's teeth at
+  their phase: `ink interfere`).
+- `assuming`: what the answers assume where the design does not say (a
+  coupling stating no efficiency loses nothing); an answer resting on one
+  is an estimate.
+- `loads_not_applied`: a load an imported file states on its own root,
+  which the design does not place.
+
+**Placement.** Where a file asks ratings and states a motion, `ink
+require` first checks the start pose as `ink interfere` does: parts that
+overlap in solid are not covered and the file is not all yes
+(`placement`); parts nothing outside their group comes within 1 mm of
+and no relation joins are named (`placement.loose`) and change no
+verdict. It is skipped, saying why, for a file of over 60 parts, with no
+motion, or with no root; the rest of the motion is `ink interfere`'s.
+
+A life asked at a still pose is refused: a life is of a duty. Not yet: a
+fact about no single part (a bolted joint's preload); a formula on
+anything but a body, or one giving a band of its own.
 
 A part may work out facts from other facts about it: its body's `(attr
 derives (vec (vec NAME FN UNIT ...) ...))`. The fact NAME, on the part
@@ -1199,9 +1265,11 @@ load (a colour painted by x y z, a density solved from a published mass)
 is text there saying why, so a kind reading it as a number is refused and
 one reading only other keys is not. An
 end written `(PATH FRAME)` is read at FRAME, a frame its part declares or
-one written there. A relation never places or moves anything. The kind
-returns `(relation NAME [(zone WHAT ZA [ZB])] (claim CNAME VALUE LO HI
-[(accuracy x)]) ... [(data KEY VALUE ...)] [CLAUSE ...])`:
+one written there. A relation never places or moves anything.
+
+`(relation NAME [(zone WHAT ZA [ZB])] (claim CNAME VALUE LO HI
+[(accuracy x)]) ... [(data KEY VALUE ...)] [CLAUSE ...])` is what the
+kind returns:
 
 - zone: overlap inside both ZA (in A's coordinates) and ZB (in B's;
   omitted, everywhere) is intended, as a contact's. WHAT says what it
@@ -1233,6 +1301,10 @@ summary counts `overlapping_pairs` (`overlapping_pairs_estimated` of them
 estimates), `near_pairs` (holding, with a `near` depth above 0) and
 `undecided_pairs`. Pairs placed alike (every copy of a
 sub-assembly) are asked once.
+If the deadline stops planning before the pairs can be listed, the answer
+has `planning_incomplete: true`, an empty `pairs` list and no summary counts.
+After planning, pairs left unchecked by the deadline are listed as unknown
+and included in `undecided_pairs`.
 
 `ink check` lists each body's and assembly's frames (origin and axes at
 the current params and t) and each instance's joint (kind, axis, drive as
@@ -1350,8 +1422,7 @@ into place, or one joined off the assembly, is not checked as such.
 ## Claims
 
 `(require NAME CLAIM [(accuracy x)] [(res r)])` states a requirement; no
-two share a name. (Before 0.2 the word was `assert`: a file that still
-writes it is refused, with the form to write.) `ink require` decides it by the cheapest method that does: a witness
+two share a name. `ink require` decides it by the cheapest method that does: a witness
 point, an interval proof refined only where undecided, or a measurement.
 
 ```
@@ -1370,6 +1441,7 @@ point, an interval proof refined only where undecided, or a measurement.
 (integral target g < v)       the integral of g over target's bodies, summed
 (mean target h [(weight w)] < v)   the (w-weighted) mean of h over target
 (METRIC FORM < v)             a package's metric: (min-thickness part > 1), (cavities part < 1)
+(METRIC FORM < v (of NAME))   of one part of its form, where the form names its parts
 ```
 
 A claim is a form written in a `require`, not a value, so a function
@@ -1468,24 +1540,27 @@ arithmetic on one is an error: use `place`.
   proven bounded is not integrated: `unknown`, `unbounded`.
 - `(METRIC FORM < v)`: a package's metric of one of its forms, or of a
   shape: `(min-thickness part > t)`, `(cavities part < n)` (Manufacturing
-  checks). The form must come before the claim. The package measures it
+  checks). The form must come before the claim. After the bound, in
+  either order: `(of NAME)`, the part of the form it is of, where the
+  package's form names parts for that metric (a flow's drag of one piece,
+  `(drag tunnel < 5N (of car))`; a name it lacks is an error listing
+  those it has, and so is `(of ...)` on a metric of the whole or of a
+  shape); and
+  `(excluding KEY ...)`, what the metric leaves out that the claim leaves
+  out on purpose (the package's keys). Over a motion, a part's metric is
+  not summed from runs at a few moments as the whole's may be: it is read
+  at the one moment the loads are largest, and is no answer for the
+  motion (Motion). The package measures it
   by running the form, so the claim is an estimate, and `estimate` says
-  what it rests on: its cells and its grid error
-  (`grid_error`, the number) over three grids, each twice as coarse as the last, the coarsest the
-  coarsest of 4, 2 and 1 times its cells that reads the part (so a part
-  too thin for coarser cells is checked, and answered, on finer ones:
-  `res` says which). One that holds or fails by less than its grid error
-(none where the three move apart the same way by more than one grid's
-reading is known to: a value moving away as the cells shrink may go on
-moving) and what its
-read may miss where its package states it (a peak stress's, SIM.md),
-or that
-  no such grids read, is `unknown`; so is one whose run failed, with the
-  reason in `unavailable`. A metric
-  measured with a band (where the value may lie, an estimate) is answered on the band widened by
-  that grid error on each side, whether it holds or not: it holds only
-  where both ends hold and fails only where both fail; else `unknown`,
-  naming the part that dominates.
+  what it rests on: its cells and its grid error (`grid_error`), read
+  over three successively coarser grids (`res` says which). One that
+  holds or fails by less than its grid error and what its read may miss
+  where its package states it (a peak stress's, SIM.md), whose grids
+  diverge (no grid error), or whose run failed (`unavailable` says why)
+  is `unknown`. A metric measured with a band (where the value may lie,
+  an estimate) is answered on the band widened by that grid error on
+  each side: it holds only where both ends hold and fails only where
+  both fail; else `unknown`, naming the part that dominates.
 
 **Bounds and comparisons.** A claim's bound (the `v`) is any expression
 of constants and params, at the current `--param` values (solved params
@@ -1509,7 +1584,9 @@ square root) is the interval its rounding cannot leave, and a
 comparison within it is `unknown` (`(value (sin 30deg) >= 0.5)`, and
 `(value (* (sqrt 2) (sqrt 2)) > 2)`: an interval bounds, it does not
 know that sin 30 deg is 1/2). Everywhere else a constant is its float: in
-a shape, and where the model needs a number when it loads (a loop's
+a shape (e.g. `12in` is `304.79999999999995` mm while `304.8mm` is
+`304.8`, so a zero-accuracy claim on faces meeting across those units
+can see the rounding), and where the model needs a number when it loads (a loop's
 count, an `if`, a tolerance's or a range's ends, a case). A number
 computed by the program, not written in the file, is its float too. A
 value claim reading a param takes it at its one value. A param written
@@ -1526,7 +1603,7 @@ Points and ranges are exact and refuse `(accuracy x)`.
 `ink require` gives each requirement a row: its `verdict` (`yes`, `no`,
 `not settled`, `not available`; `why`, for the last two), `strength`,
 `covers` (over how much of each variable it reads it was shown), `from`
-(`file:line`), `notes` and `left_out` (how: CLAIMS.md). A claim's row
+(`file:line`), `notes` and `left_out` (Facts and requirements). A claim's row
 carries the prover's evidence beside them: its `status` (`holds`,
 `fails`, `unknown`) and `accuracy`:
 
@@ -1558,6 +1635,7 @@ Its other fields say what the answer rests on:
 | `unbounded`, `in_window` | a shape not proven bounded | only the window was examined, and what was settled there |
 | `res`; `res_given`, `res_given_by` | a claim searched on cells (not a value or a probe); where a res is given | the finest cells the search used, coarse where their bounds decided it before refining; the cell size asked, and by `require` (the claim's own) or `--res` |
 | `accuracy_given_by`, `tolerances` | the accuracy is not the default | `require` (its own), `--accuracy` (interfere's), or `tolerance`: its parts' (Claims) and each one's |
+| `of` | a metric asked of a part | the part, as `(of NAME)` names it; beside the form's name, under its head (`study`, `tunnel`) |
 | `band` | a metric measured with one | the interval the claim was decided on: `low`, `high` (widened by `grid_error` where one was measured), each part's half-width (`half_widths`, `grid` among them), the largest `dominant`, and `basis` |
 | `samples` | reads a sampled field | each field's source, where, spacing, its error bound where one can be derived (`grid-bake`'s; none for `import-stl`, `redistance` or a package form's result) and the error measured at probe points (`measured_error`) |
 | `solved_inputs`, `unsettled` | reads a solved value | the solves it rests on; those short of their accuracy, and why |
@@ -1574,11 +1652,13 @@ shown at one value only of what it reads: `yes_at_one_value` names
 those; and no requirement of ratings leaving a part its model loads
 unrated, a stated load unapplied or the rest of a motion unread:
 `parts_not_rated`, `parts_with_no_limit_stated`, `loads_not_applied`,
-`motion_goes_on`, as
-docs/CLAIMS.md says), `all_proven` (and each proven, none an estimate or only as
+`motion_goes_on`: Facts and requirements), `all_proven` (and each proven, none an estimate or only as
 stated) and `counts` by verdict. A declared limit that a package could not check gets an
 `unknown` row and appears in `not_checked`, with the reason in
-`not_checked_note`. When declared cases are run, each default row keeps
+`not_checked_note`. When ratings ask for a placement check, a clash or
+`placement.incomplete: true` makes `all_yes` false. An interrupted
+placement check is reported in `not_checked_here`.
+When declared cases are run, each default row keeps
 its original status and accuracy in `at_values_result` alongside the
 overall verdict and the individual case results.
 The list covers the requested claims across all allowed cases. Any such
@@ -1592,13 +1672,14 @@ placements without arguments and roots inherited from imports. Each uses the
 run's gravity, loads, motion and parameter cases. Unchecked limits under that
 root are reported as unknown. The claims its imports require are counted
 in `imported_not_run`, and asked too with `--imports`. `--name NAME` asks
-one requirement.
+one requirement; given again (`--name a --name b`), each named, the file
+loaded once.
 
 `ink check` lists what the file defines, each def with its value
 (shortened where long), and each import in brief (`--imports`: all they
 define). `has_cases: true` means a parameter in the loaded design declares
 cases, including in an import. `--name NAME` gives one def's value whole: to see a value, def
-it. Warnings cover every body, imported or
+it. Given again, each named def's, in `values`. Warnings cover every body, imported or
 not. `ink check --load` skips surveying the bodies' surfaces: a quick
 look at a large model.
 
@@ -1607,27 +1688,22 @@ spend on it, said before it runs: `basis`, the work counted (cells, and
 the instructions an evaluation runs there; each case it is asked at), and
 `class` (`under a second`, `seconds`, `tens of seconds`, `minutes`,
 `over ten minutes`, on this machine's threads) where what that work costs is
-measured: a body's thickness (a ray from a surface sample per cell of
-its res, on three grids; over a motion, at 17 moments), a value at one
-point, a refusal. That measure (benchmarks/cost.md) puts 46 of 58 real
-thicknesses in their class and none two off; it was fitted on those same
-claims, on each one's first case; none took minutes, so the classes from
-`minutes` up are extrapolated. `class` is null where the work is counted
-but its time is not known: a proof (its cells are where its bounds
-cannot yet tell, which no cheap look predicts: seated faces settle in a
-few, a curve on a curve at about the accuracy; its basis gives its
-budget and its field's size), a value over ranged params or the motion
-(a search), an integral, and a thickness of a shape no body is (check
-samples only the bodies' surfaces). The key is left out where nothing is
+measured: a body's thickness (good to about its class; classes from `minutes` up
+are extrapolated), a value at one point, a refusal. `class` is null
+where the work is counted but its time is not known: a proof (its basis
+gives its budget and its field's size), a value over ranged params or
+the motion (a search), an integral, and a thickness of a shape no body
+is. The key is left out where nothing is
 estimated (a package's solve, a shape not proven bounded) and with
 `--load`. A thickness estimated at minutes is cheaper at a coarser
 `(res r)`.
 
 **The cache.** The kernel's answers (proofs, searches, masses, walls'
 thickness, meshes, solves, `ink check`'s survey) are cached in
-`~/.cache/ink`, keyed by the question as the kernel sees it and a hash of
-the ink binary: an unchanged question is answered from the cache whatever
-else changed (`cached`); a rebuilt binary recomputes everything.
+`~/.cache/ink`, keyed by the question as the kernel sees it and the code
+that computes its answer: an unchanged question is answered from the cache
+whatever else changed (`cached`), by any ink built from that code; a build
+that changes that code computes it again.
 It is kept to 8 GB, the least recently used out first; `INK_CACHE_MB=n`
 keeps it to n megabytes. `INK_NO_CACHE=1` disables it.
 
@@ -1636,6 +1712,8 @@ searches after `S` seconds so a long command (`ink interfere`, `ink
 require`, `ink mesh`, ...) answers with what finished, marked `stopped`
 (on `ink interfere`, `holding_pairs_estimated` counts moving pairs whose
 yeses stayed measured rather than upgraded to proven over ranged `t`).
+When `ink interfere` stops during planning, it also marks
+`planning_incomplete` and omits the pair summary counts.
 The same call with a larger `--timeout` goes on from the cache.
 
 **`ink mcp`.** The MCP server offers every command but `mcp` as two tools:
@@ -1644,11 +1722,11 @@ such as `out`), `ink` any other, and each refuses the other's.
 A call stopped at its `timeout_s` answers with what finished, marked
 `stopped`; the same call with a larger `timeout_s` goes on from the
 cache. A load it stops (sampling a grid: `redistance`, `grid-bake`) is
-an error there, marked `stopped`. A `min-thickness` under a time limit
-measures its grid-error cells (4h, 2h) before h, so one stopped answers
-on the finest that finished (`res`; `stopped_before_res` is h) with their
-`grid_error` from the next coarser, holding only where that error cannot
-cross the bound (a `>` failing on its value alone: Walls). Of a `require` or `interfere`,
+an error there, marked `stopped`. A `min-thickness` it stops is not
+settled (`unavailable` says the limit passed if stopped before the asked
+cells finished, or `undecided` if stopped during its coarser-grid check):
+it is never answered on coarser cells than it asked. Of a `require` or
+`interfere`,
 `finished.left_estimated` lists up to five claims or pairs left (running,
 at any case, or not begun), costliest first, each with its
 `cost_estimate`, and the message gives the one running's. A call's
@@ -1833,25 +1911,19 @@ gives each command's options.
     in the shared volume. When subtraction leaves little mass, the known
     bodies are refined toward 2% of the remainder, within the integration
     budget. A quantity depending on a measurement with no
-    enclosure has no proven bounds. Integration uses boxes of the body's
-    box, the widest bounds first, each halved along the axis the field
-    changes most along, a box the surface or a density's jump crosses
-    bounded by that field's slope over it (a flat face exactly, however
-    thin the wall), until the mass (a claim's: each part's first
-    integral) is proven within 2% of its estimate; `res` the smallest box
-    side. Where the
-    rates the bounds narrow at project a proof over 2^18 boxes twice
-    running (a field that jumps, edges everywhere), three times where the
-    rate is still rising (features smaller than its boxes), it is given up
-    after about 32 or 64 thousand, and the mass estimated on cells, a 100th of the body's box
-    and halved until a halving moves it under 1% (`sampled`; the bounds
-    the proof reached). The mass and volume given are estimates, proven to
-    lie within their bounds (`mass_bounds`, the volume's `bounds`), which
-    are the only error stated. One that did neither says so (`unsettled`),
-    as does every answer reading a published mass's density that did not.
-    A claim measures to 32%, 8%, then 2%, and stops where its bounds
-    decide it; one they do not decide is `unknown`, whatever its estimate
-    (shown as its value) says.
+    enclosure has no proven bounds. Integration bounds boxes of the body's
+    box, halved until the mass (a claim's: each part's first integral) is
+    proven within 2% of its estimate (a flat face exactly, however thin
+    the wall); `res` the smallest box side. Where the bounds narrow too
+    slowly for that (a field that jumps, features smaller than its boxes)
+    the mass is estimated on cells halved until it moves under 1%
+    (`sampled`; the bounds the proof reached). The mass and volume given
+    are estimates, proven to lie within their bounds (`mass_bounds`, the
+    volume's `bounds`), which are the only error stated. One that did
+    neither says so (`unsettled`), as does every answer reading a
+    published mass's density that did not. A claim measures to 32%, 8%,
+    then 2%, and stops where its bounds decide it; one they do not decide
+    is `unknown`, whatever its estimate (shown as its value) says.
     `--res` halves every box whose bounds differ to sides of at most it
     instead.
 - `ink components`: each target's cavities, as the `cavities` metric
@@ -1874,8 +1946,10 @@ results do not depend on it.
 **Options.** An option a command does not read is an error naming the
 commands that read it, else suggesting a spelling; so is an extra
 argument. Every JSON command takes `--compact` and `--timeout`.
-`render --out` writes PNG. `ink spec` and `ink std` take no
-model file.
+`-o FILE` is `--out FILE`, after a flag too; given no file, it is
+refused. What `--out` writes is its extension's format
+(`mesh`: .stl, .3mf or .glb; `slice`: .dxf; `render`: .png); there is no
+`--format`. `ink spec` and `ink std` take no model file.
 
 ## Meshes
 
@@ -1884,54 +1958,30 @@ a triangle mesh of each target. A mesh approximates the field, and its
 report says how far to trust it.
 
 - **Sampling.** The field is sampled on a grid of cells `--res` wide and
-  meshed by manifold dual contouring: watertight, sharp edges and corners
-  kept, a thin wall's two sides apart. A feature thinner than res can go
-  missing. Every cell is shown by bounds to hold nothing the mesh does not
-  (one sign throughout, a 0 where pieces meet flush read as the material
-  round it, or the surface one sheet across it; bounds split where a value
-  both pieces read crosses a level one compares it with), or, where the
-  surface does not cross it, searched finer as far as a budget allows;
-  each report counts every cell holding material or a gap it leaves out
-  (`material`; `thinnest` across), every one undecided
-  (`undecided_at_least`: nothing ruled out down to samples `searched`
-  apart; of them, at a select switching between two fields, `seams_at_least`;
-  at least, as a crossed cell is left `untried` where its brick of 8^3
-  cells already reports `thinner_than` 2 res and no search reads it),
-  and of them those
-  beside a cell the surface crosses (`beside`) and the undecided ones not
-  (`away`), with one `at`, and `regions`: boxes covering them (every cell
-  in one; touching bricks of 8^3 cells one region, more than 16 merged
-  into larger covers), each with its counts, the coarsest spacing
-  searched, the thinnest found and a point in it; and warns. Where
-  the surface crosses a cell, one sheet over the cell grown by half a cell
-  (where its vertex may be placed) counts as drawn: the surface there lies
-  within that box's diagonal, 2 sqrt 3 res (`drawn_within`), of the
-  cell's vertex, and so does what else lies in that box; elsewhere only a
-  sign kept throughout does. A select is continuous where its condition
-  is x - y and its sides one expression of x and of y; one switching
-  between two other fields (a sweep's mitres) bounds cannot show
-  continuous. Each region
-  and the report say how thin what may hide is (`thinner_than`: it holds
-  no ball that wide): in a searched cell, sqrt 3 times the spacing
-  searched; across a crossed cell's box, a seam's reach (its sides' gap
-  over their least rate along the direction checked), else the box, 2
-  res; round a sample on 0 drawn as air, 2 res. A mesh whose grid
-  would take more bricks of cells' samples than its budget pays for is
-  made at twice the res until it does not (`refused`: the res asked).
-  `--max-res R`: no coarser than R.
+  meshed watertight, sharp edges and corners kept, a thin wall's two
+  sides apart. A feature thinner than res can go missing, and the report
+  says where: each cell bounds do not show holds nothing the mesh leaves
+  out is searched finer while a budget allows, and counted: those holding
+  material or a gap the mesh leaves out (`material`; `thinnest` across),
+  those undecided (`undecided_at_least`, nothing ruled out down to
+  samples `searched` apart; of them `seams_at_least`, where a select
+  switches between two fields, as at a sweep's mitres; at least, since a
+  cell no search could change but in its counts is left `untried`), those
+  beside the drawn surface (`beside`) and the undecided ones not
+  (`away`), with one `at`; and warns. `regions` are boxes covering them
+  (past 16, merged into larger covers), each with its counts, the
+  coarsest spacing searched, the thinnest found and a point in it.
+  `thinner_than`, in each region and the report: what may hide there
+  holds no ball that wide. `drawn_within`: where the mesh draws the
+  surface, the surface lies within this of it (2 sqrt 3 res, or more
+  where drawn whole). A mesh whose grid would take more samples than its
+  budget pays for is made at twice the res until it does not
+  (`refused`: the res asked). `--max-res R`: no coarser than R.
 - **Drawn whole.** A mesh made to an accuracy (not `--accuracy 0`) is
-  not sampled where bounds show the surface flat: in slabs of blocks of
-  cells where the field's rate along an axis is never 0 and its faces
-  across that axis have opposite signs (one sheet, a height field,
-  nothing else there), its slopes spread little enough over the block,
-  and paint keeps one value. Slabs beside each other are joined into
-  regions, meshed only in the cells round their rims and triangulated
-  inside. A face of a wall under two cells thick is drawn so where
-  bounds show the rest of its cell one sign; a brick holding an edge is
-  sampled. Their triangles lie within `drawn_whole.within` of the
-  surface (from the slopes' bounds and the rim's vertices), no more than
-  half the accuracy; `drawn_within` is the larger of it and 2 sqrt 3
-  res.
+  not sampled where bounds show the surface one flat sheet (a height
+  field whose slopes vary little, one paint): such regions are meshed
+  round their rims and triangulated inside, within `drawn_whole.within`
+  of the surface, no more than half the accuracy.
 - **A mesh for a file** (STL, 3MF): res is the target's size / 256, no
   finer than all the targets' / 2048 (mesh a small part beside a large one
   alone, or give `--res`). It is simplified to `--accuracy` (default
@@ -1992,6 +2042,19 @@ report says how far to trust it.
   - `--cut AXIS[=AT]` cuts every target by the plane AXIS = AT (default
     the middle) and removes the half toward the camera (`cut` says which).
     Cut faces show in the part's colour, not hatched.
+  - `--hide NAME` (repeatable) leaves out an instance and what is under
+    it. A whole path (`root/top/lid`) takes precedence over a path from
+    the target drawn (`top/lid`). A single name matches every instance
+    so named or of that body. Each selector is read against every target
+    drawn, so their order does not matter. `hidden` lists what they left out.
+  - `--clean` omits the magenta boxes. Where space allows, each view's
+    caption counts the regions where the mesh may leave out features.
+    `left_out` and `warnings` still list them.
+  - `--highlight-overhangs` draws in red the faces `ink print-check`
+    counts as overhangs: leaning past `--max-overhang` (default 45 deg
+    from vertical) and above the first layer of the lowest part drawn
+    (`overhangs` gives both). Without `--view`, the sheet's top view
+    becomes an iso from below.
 
 ## Manufacturing checks
 
@@ -2006,16 +2069,25 @@ answer may be.
 | walls, webs, fins | `(min-thickness part > t)` | estimate: rays from surface samples |
 | gaps, slots, holes | `(min-thickness (air-around part m) > g)` | estimate, the same rays across the air |
 | undercuts from a set of directions | `(empty (hidden part stock (clear-air part stock lo) views))` | guaranteed for undercuts deeper than lo plus twice the accuracy |
-| overhangs, printed along +z | `(empty (overhangs part z0 a h))` | a pass proves continuous support in a tested direction (below) |
-| bridges at most l long | `(empty (unbridged part z0 a h l w))` | supports must touch the roof. Along x or y, or not settled; `unbridged-along` takes a direction and can fail. A failure may be up to 2w under l (below) |
+| overhangs, printed along +z | `(empty (overhangs part z0 a h))` | proven to the claim's physical distance accuracy `δ` (below) |
+| bridges at most l long | `(empty (unbridged part z0 a h l w))` | continuous span `<= l` and bearings `>= w` wide, `h` deep, to accuracy `δ`. Along x or y, or not settled; `unbridged-along` takes a direction and can fail (below) |
 | enclosed voids | `(cavities part < 1)` | proven to the accuracy, or unknown (below) |
 | a flat outline to cut | `ink slice --out FILE.dxf` | its loops (Geometric queries) |
 
 examples/machining-access.ink, mould-undercut.ink, print-checks.ink and
 sls-hollow.ink show each holding and failing.
 
-- **Walls.** `(min-thickness f > t)`, a shape metric of the design
-  package: rays along the inward normal from surface samples; `value` is
+`ink print-check` is fast advice, not proof: each target's print mesh
+(as `ink mesh` writes an STL) as placed, +z up, read for an FDM printer
+(`--max-overhang` deg, `--layer-height` and `--bead-width` mm; default
+45, 0.2, 0.4). Each target gives `bed_contact_area` (flat underside in
+the first layer), `overhang_area` and its largest `overhang_clusters`,
+`floating_islands` (outlines starting in mid-air), `floating_rings` (a
+hole whose rim starts over air), a `lifted_face` (a plate held off the
+bed by something small), `issues` in words and `printable` (none found).
+
+- **Walls.** `(min-thickness f > t)`, a metric of the shape package:
+  rays along the inward normal from surface samples; `value` is
   the thinnest, `at` where. Corners take their faces' thickness, so sharp
   edges are not thin. A thin spot between samples is missed: `(res r)`
   sets how fine a feature it sees, and walls no sample falls on make it
@@ -2038,116 +2110,118 @@ sls-hollow.ink show each holding and failing.
   - Only signs are read, so the answer does not depend on how the field
     is written.
   - A line of sight has no width: cutter fit is not checked.
-- **Overhangs**, built up along +z from the bed at z0. For each point
-  inside the part, `(overhangs f z0 a h)` checks straight down and eight
-  directions tilted a degrees from vertical, spaced 45 degrees apart.
-  Each segment descends h, stopping on the bed if it reaches it first.
-  A point is unsupported if every segment meets air above the bed.
-  A probe landing on a floor beyond a gap gives no support. A volume
-  of zeros is air. A shared face with material on both sides can carry a path.
-  Use h > 0 and 0 < a < 90.
-  - `(empty (overhangs part 0 45 1))` requires a proof that every
-    material point has at least one solid segment. The same applies
-    when clipping with `max` or comparing the mask with another shape
-    using `disjoint` or `subset`. The requested
-    accuracy controls refinement. Even a roof thinner than twice the
-    accuracy needs support. Both print checks follow curves by bounding
-    how their fields change along a probe. A path can pass through the
-    overlap between two union members.
-  - To draw a flush joint, use the same face on both members. For example,
-    end the lower member with `(slab-z 0 h)` and begin the upper with
-    `(slab-z h top)`, where their footprints overlap. For a tilted face,
-    define `(def face (- (+ z (* 0.125 x)) h))` and clip the two members
-    with `(max a face)` and `(max b (neg face))`. The checker can drop
-    the two opposing face constraints where all the other constraints of
-    both members hold. It recognizes an axis coordinate, or its sum or
-    difference with an expression independent of that axis, on a continuous
-    field it can analyze. Each point on the shared face there has material
-    on both sides. Touching along an edge alone supplies no such patch.
-    Face positions must agree exactly. For instance, a box 0.8 mm tall
-    centred at 5.4 mm starts just above 5 mm in the represented numbers.
-    Using a common height directly avoids that gap.
-  - For a rectangular member the vertical probe can also certify the
-    whole open prism from the bed to its bottom inside another member.
-    A hole under the footprint prevents that certificate.
-  - A failure gives a point in material and proves air above the bed
-    across the entire cone of allowed directions for a positive thickness.
-    At a chosen depth d up to h the cone's radius is d tan a. The checker
-    encloses that disk from depth 31d/32 to d. A direct check can report
-    the heights of this layer as `air_layer_z`. Field operations use a
-    square enclosing the same disk. A single plane of zeros cannot
-    establish a failure.
-  - Slants between directions, small projecting lips, unmatched faces and
-    unresolved curved joins can be `unknown`. At 45 degrees the nearest
-    tested direction can lose about 2.3 degrees on a flat face. An
-    undecided cell or an unproved path marks where to look. A failure
-    requires a confirmed witness.
-- **Bridges.** `(unbridged f z0 a h l w)` is where an overhang's ceiling
-  is not a bridge at most l long, read in the ceiling. A ceiling whose
-  row along x or along y reaches support both ways within l holds. One
-  whose rows along both reach air, or run longer than l, first is not
-  settled, never failed: a bridge may run another way.
-  `(unbridged-along f z0 a h l w dx dy)` reads rows along (dx, dy) alone,
-  the way the part's bridges run, and fails where one does not bridge (a
-  failure's witness is there). A support must be solid for the
-  full 0.3 mm below the row. Air at any depth in that column breaks
-  contact. Where a row meets air is a param the claim searches.
-  - A failure needs evidence of air under the ceiling and a broken or
-    overlong row along the direction asked. Its angle probes read h and 0.3 mm
-    below the row. Each height uses eight horizontal directions, 45°
-    apart. Halfway between directions, a planar face only has the reach
-    for atan(tan(a) × cos(22.5°)), or 42.7° at a = 45°. A rotated
-    45° chamfer can therefore be undecided. For a pass, an angled probe
-    counts as support only if its whole segment stays in material. Near the bed the segment
-    ends halfway down to the bed. A floor across a slot or a wall across
-    a side gap cannot supply that proof.
-  - The pass must cover every possible unsupported row, including layers
-    thinner than the requested accuracy. For a rectangular roof the
-    checker can also prove that two bearing walls overlap its underside
-    across its full width, including bearings that start at the bed under
-    a shallow groove. A roof over walls at any angle to x and y (a
-    slanted channel, a part turned with rotate-z) can pass too: where
-    the part is upright prisms written in its own numbers, no param, the
-    checker reads each roof's footprint by the rows' rule along the
-    directions asked. A sloped or curved face can pass when its angled
-    segment stays inside, including across overlapping solids.
-    The same shared-face rule as for overhangs can certify a flush
-    bearing or sloping shelf. Complicated joins can remain `unknown`.
+- **Overhangs**, built up along +z from the bed at `z0`. The bed height
+  `z0` must be spatially constant (it may depend on params or `t`, not on
+  `x`, `y`, or `z`). Together the part `S = {p : f(p) < 0}` and the bed
+  `{p : p_z <= z0}` form the support medium `M = S ∪ {p : p_z <= z0}`.
+  Both printability checks use the claim's `(accuracy δ)` as an explicit
+  physical distance tolerance `δ > 0` (default `min(2·finest, 0.05 mm)`
+  or the parts' finest declared tolerance; requires `0 < δ < h`): a point
+  `q` is supported within `δ` when its Euclidean distance to `M` (to its
+  closure, so boundary distance `dist(q, M) <= δ` counts) is at most `δ`
+  (some proven solid point lies within `δ` of `q`, or `q_z <= z0 + δ`).
+  - For each material point `p` inside `S`, `(overhangs f z0 a h)` checks
+    whether some direction `d = (ux, uy, -1)` in the continuous cone at
+    most `a` degrees from vertical (`sqrt(ux² + uy²) <= tan(a)`, including
+    straight down `ux = uy = 0`) keeps the whole segment
+    `{p + s*d : s in [0, h]}` within `δ` of `M`, stopping on the bed if
+    it reaches `z0` first. Use `h > 0` and `0 < a < 90`.
+  - `(empty (overhangs part 0 45 1))` proves every material point has a
+    valid support segment within `δ`. The same applies when clipping with
+    `max` or comparing the mask with another shape using `disjoint` or
+    `subset` (where `subset` treats zero values of the target as outside,
+    matching ordinary `subset`). Only signs of `f` are read (never raw
+    field values as distances), so the answer does not depend on how the
+    field is scaled or encoded.
+  - **Tolerance stackup.** A pass reports `"held": "outright"` when every
+    settled cell held with zero tolerance slack and `"held": "to the
+    accuracy"` when `δ` was used. The rules below are special-case
+    illustrations of the general Euclidean `δ`-neighborhood definition
+    `dist(q, M) <= δ`:
+    - *Gaps and flush seams:* a parallel gap of width `g <= 2δ` can be
+      covered by `δ` from each side, so floating-point rounding gaps (such
+      as a box 0.8 mm tall centred at 5.4 mm meeting a 5 mm wall, or a
+      rotated face) hold even at nanometre tolerance. A gap `g > 2δ`
+      exceeds the tolerance and never holds (failing with a certified
+      witness once resolved, or staying `unknown` near the threshold or on
+      thin layers).
+    - *Bed clearance:* points with `z <= z0 + δ` are within `δ` of the
+      bed directly; a uniform air gap `g` between the bed and a part
+      follows the same `2δ` gap threshold (`g > 2δ` never holds).
+    - *Overhang angle:* for a planar face with a full vertical descent `h`
+      above `z0 + δ` (i.e. `z >= z0 + h + δ`) and nominal angle `a`,
+      distance tolerance `δ` widens the effective overhang angle by at most
+      `arcsin(δ cos(a) / h)` (about 2.0° at `δ = 0.05 mm`, `h = 1 mm`,
+      `a = 45°`; 0.4° at `δ = 0.01 mm`; 0.04° at `δ = 0.001 mm`). Below
+      `z0 + h + δ`, segments clip at `z0 + δ` over a shorter vertical drop,
+      so the effective angle slack is larger there.
+    - *Scaling to micron/nanometre designs:* every distance parameter
+      (`z0`, `h`, `l`, `w`, and `accuracy`) is explicit with no hidden
+      millimetre constants, so sub-millimetre and metre-scale parts scale
+      directly by setting units and accuracy, e.g. `(accuracy 0.2um)` or
+      `(accuracy 1e-6mm)`.
+  - A failure certifies a concrete witness point `p` inside `S` (and the
+    clipping region, if any) above `z0 + δ` where every direction in the
+    entire continuous overhang cone `sqrt(ux² + uy²) <= tan(a)` meets a
+    certified air point strictly farther than `δ` from `M`. Thin or
+    tightly bounded regions that neither prove nor certify a witness stay
+    `unknown` and report the undecided cell.
+- **Bridges.** `(unbridged f z0 a h l w)` checks that every material
+  point is supported within `δ` either by an overhang segment (above) or
+  by a continuous horizontal bridge along `x` or `y`: a roof row
+  `{p + u*e : u in [u-, u+]}` (`u- <= 0 <= u+`) of clear span
+  `u+ - u- <= l` bounded at both ends by bearing patches
+  `{p + u*e - s*ẑ : u in [u- - w, u-] ∪ [u+, u+ + w], s in [0, h]}`
+  (clipped at `z0`) that stay within `δ` of `M`. A ceiling whose rows
+  along `x` and `y` both fail to bridge stays `unknown` (never failed),
+  because a bridge may run along another direction.
+  `(unbridged-along f z0 a h l w dx dy)` checks bridges along `(dx, dy)`
+  alone (including rotated directions given as plain numbers or
+  `(sin-cos-deg A)`) and never holds where neither overhang support nor a
+  bridge along `(dx, dy)` exists (certifying a witness when resolved, or
+  staying `unknown` near thresholds or on thin layers / turned tunnels).
+  - **Bridge tolerance stackup:** under the same Euclidean `δ` definition,
+    for isolated sharp-edged vertical bearings the tolerance allows up to
+    `δ` per bearing end (so clear spans up to `l + 2δ` can hold while spans
+    `> l + 2δ` never hold; similarly, isolated bearing widths down to
+    `w - 2δ` can hold while narrower isolated bearings never hold) and
+    absorbs floating-point rotation drift along turned side faces. Bearing
+    columns descend the caller's `h` (clipped at `z0`), with no hardcoded
+    depth.
   - A hole's diameter alone does not determine its bridge span. A
-    teardrop can have support along both flanks. In a round hole, a
-    horizontal row just below the crown can enter the opening before
-    its far bearing. Even a 3 mm hole can fail a 10 mm bridge check.
-    A row above the opening can bridge if it has bearings on both sides.
-  - Support is local. A hanging rib can supply the 0.3 mm column under a
-    row. Its own underside is checked in turn. A pass does not certify a
-    continuous supporting path all the way to the build plate. Use the
-    bridge region as the argument to `empty`.
-  - Rows are read for supports at steps of
-    w, so a failure may be a span over (floor(l / w) - 1) w (at l 10, w
-    0.8: 8.8), or one resting on a wall thinner than w (FDM: w 0.8, the
-    thinnest wall).
-  - A ceiling over walls at an angle to x and y is not settled, along
-    any direction: its support columns stay undecided beside them.
+    teardrop has support along both flanks. In a round hole, a horizontal
+    row just below the crown enters the opening before its far bearing,
+    so even a 3 mm round hole fails a 10 mm `unbridged-along` check.
+  - Support is local: a solid bearing column `h` deep under a row counts
+    as support (including on a hanging rib, whose own underside is
+    checked in turn). A pass does not trace a continuous load path all
+    the way to the build plate. Use the bridge region as the argument to
+    `empty`.
 - **Enclosed voids.** `(cavities f < n)` counts f's enclosed voids, air
   no path leads out of (trapped powder or resin), with air deeper than
-  the accuracy (a length, as for shapes: Claims). A shape metric of the
+  the accuracy δ (a length, as for shapes: Claims). A shape metric of the
   shape package, counted by interval bounds on cells halved where they
   do not decide, down to its box / 20000, or `(res r)`, within a budget of
   1 M cells and the call's time: a void sealed by a wall at least a cell
   thick is found, however steep its field. A proven count is exact.
-  - Air no deeper than the accuracy (a slit thinner than twice it, faces
-    placed 100 nm apart or meeting flush inside the material) is set
-    aside, as `empty` sets aside a shape so thin: the claim holds `to the
-    accuracy`, `set_aside` saying where. A smaller `(accuracy x)` counts
-    thinner voids.
-  - Where they leave it undecided, the count is bounds: the claim is
-    `unknown` where they straddle its bound (`undecided-cells`: where, the
-    undecided cells' sizes, and what stopped it). At the finest cells: a
-    wall or gap thinner than them. A flush mouth (0 across it, air either
-    side) is air: cells across it split where both pieces read one value
-    (a coordinate, a turned radius) at a level one compares it with. At
-    the budget (or forecast past it)
-    or the time limit, a finer res does not help: count a smaller region.
+  - A void holding a closed ball of radius δ entirely in air is never
+    ruled out; it counts once a cube of half-side δ in it is shown to be
+    air (a void between radius δ and `√3·δ`, or behind a wall thinner than
+    the finest cells, can stay `unknown`, never falsely 0). Air thinner
+    than 2δ (a slit, faces placed 100 nm apart or meeting flush inside the
+    material, a film) is set aside as `empty` sets aside a shape so thin:
+    the claim holds `to the accuracy`, `set_aside` saying where. A wall
+    seals however thin it is. A smaller `(accuracy x)` counts thinner
+    voids, at a box (or a cropped region) of that scale.
+  - Where the bounds leave it undecided, the count is bounds: the claim
+    is `unknown` where they straddle its bound (`undecided-cells`: where,
+    the undecided cells' sizes, and what stopped it). At the finest cells:
+    a wall or gap thinner than them. A flush mouth (0 across it, air
+    either side) is air, but faces a turn writes as two formulas, rounded
+    apart (a part converted from other CAD, each face in its own frame),
+    stay undecided at any res: write the face once, or overlap the pieces.
+    At the budget (or forecast past it) or the time limit, a finer res
+    does not help: count a smaller region.
   - An escape hole's width is a gap.
 - **Draft** is a `range` on a slope (Claims: The other claims).
 
@@ -2210,41 +2284,18 @@ moment is guaranteed only when its `accuracy` is a number; a moment where
 what the claim reads has no value (a solve that does not solve) makes it
 `unknown`.
 
-A hold at every sampled moment is never a yes by itself. Each step
-between two of the 17 moments is asked with t ranged over that step
-alone, where a part travels little and the question is whether the room
-the claim has at the moments is more than what it reads can move within
-the step; a step left undecided is halved and asked again. The work is
-bounded, the same on every machine: 64 asks in all, each search given
-8192 boxes, and no more asked once the steps left cannot all be halved
-within the 64 or none of the first 4 is shown. No step is asked where
-the search over the whole span itself ended at its limit of boxes (a
-step's, given fewer, would end sooner), and none in which a body travels
-over 16 times its own size. Every step held: the
-estimate stands (`motion.not_ranged` says so).
-A witness in a step: a failure, as any t ranged gives. A step left: the
-claim is `unknown` (not settled), `motion.loose` the steps and the `hint`
-where and why, and `ink require` exits 3. `ink interfere` asks its moving
-pairs the same once every pair has an answer. A claim read at a package's
-own steps is the package's to cover between them (it marks the steps it
-does not follow, and they are not settled); what such a claim reads of t
+A hold at every sampled moment is never a yes by itself: each step
+between two of the moments is then asked with t ranged over it, halved
+where undecided, within a fixed budget, the same on every machine. Every
+step held: the estimate stands (`motion.not_ranged` says so). A witness
+in a step: a failure, as any t ranged gives. A step left: the claim is
+`unknown` (not settled), `motion.loose` the steps and the `hint` where
+and why, and `ink require` exits 3. `ink interfere` asks its moving pairs
+the same once every pair has an answer. A claim read at a package's own
+steps is the package's to cover between them (it marks the steps it does
+not follow, and they are not settled); what such a claim reads of t
 besides is shown over each step by interval bounds, or that step is not
 settled.
-A motion that repeats is asked over one period of it. Each shape that
-turns about its own axis repeats by its turn symmetry (a gear every
-tooth, whether its teeth are a fold of its angle or the sine and cosine
-of its tooth count times it); a wheel that repeats but for a part of it
-(a bore's flat, a set screw's hole) is asked as the part that repeats and
-as what is added to it, each alone, the wheel lying within the two;
-shapes carried round one axis together (planets on their carrier)
-repeat so in the frame that goes round with them, where each only turns
-in place; a repeat along a path (a belt's teeth, a floor of its shift
-over its pitch) repeats every pitch, and where its period and a wheel's
-are a rounding apart (a pitch radius is a rounded number) the difference
-over the motion is charged to the accuracy. A period whose search ends at
-its limit of boxes is asked again in 16 pieces, each a search of its own
-share. `ink interfere` asks a pair whose own field moves (a belt) alone
-so, once every pair has an answer.
 
 A claim about shapes read at a package's own steps (a part a simulation
 moves) is asked with t ranged over each step, the part moving about that
@@ -2277,9 +2328,8 @@ says `how`: `rigid`.
   read t; read as real numbers, each finite over the span and each
   divisor apart from 0) is its own frame's integrals measured once, carried by its
   placement: the mean of x over `(move (box 10 10 10) (* 10 (/ t 1s)) 0 0)`
-  is 10 t. Bounded with t ranged over pieces of the span, each halved
-  until it decides (4096 in all): proven, or failing at the middle of a
-  piece every moment of which fails (its `t`). Undecided, it is asked as
+  is 10 t, bounded over pieces of the span: proven, or failing at the
+  middle of a piece every moment of which fails (its `t`). Undecided, it is asked as
   above. `(mean b (* x x) ...)` is not carried: not settled over a motion.
 
 - **Name the moving part first.** Two shapes (`disjoint`, `clearance`,
@@ -2291,33 +2341,37 @@ says `how`: `rigid`.
   about its own axis, any axis, however placed, in a still bore: asked
   once). Two shapes riding one moving
   instance rest together in its frame and are asked there: neither moves,
-  and what moves the instance is not read. Witnesses are given in the world. A part
-  turning about a point the motion holds still, though placed through
-  another angle (a coupler on its rocker's pin, met by the loop's
-  closure), is searched turning about that pivot, its bounded drift
-  charged to the claim (a clearance d asked at d plus it; an emptiness at
-  its accuracy less it). A part that does not turn, standing a fixed way
-  from the frame's origin (a belt seen from the wheel at its far end), is
-  the frame's turn seen backwards about that one point, exactly, with no
-  drift. What rides with the frame cancels: a sum in which the motion
-  drops out in real numbers (a belt's teeth read at a jaw's point plus
-  its travel, less the same travel) is read as the sum left, so the run a
-  jaw clamps does not move in the jaw's frame. A turn rounded off in
-  floats (a CAD converter's) may leave a pair measured.
+  and what moves the instance is not read. Witnesses are given in the
+  world. A part turning about a pivot the motion holds still (a coupler
+  on its rocker's pin) is searched about it, its bounded drift charged
+  to the claim (a clearance d asked at d plus it); what rides with the
+  frame cancels (the run a jaw clamps does not move in the jaw's frame).
+  A turn rounded off in floats (a CAD converter's) may leave a pair
+  measured.
 - **Speeds** (`speed-limits`, `diff` along t) require a bounded drive
   rate. A claim reading a speed is `unknown` where the drive may jump,
   including at a single requested moment or either end of a span. A
   further derivative or arithmetic cancellation still reads that speed.
+  A speed cannot be materialized at load time (in `if`, `bounds` or
+  `grid-bake`), because baking it to numbers would drop the drive's
+  domain before a claim can check it.
   A warp checks it at the original drive's local coordinates and clock.
   Any speed used as a warp coordinate must itself be defined. A probe
   checks the speed wherever the probe can be. A simulated coordinate and
   its speed are continuous over completed integration steps. Their claims
   are estimates and still check the commands used to reach that state. A turn's speed limit
   reads the turn, so its angle wrapped by `mod` at a whole turn (`(mod (* 360deg/s t) 360)`), or switched by a
-  `select` between branches a whole turn apart, is decided. Write
+  `select` between branches a whole turn apart, is decided. A repeat
+  its drive moves (a rack slid along its `repeat-x`, a `repeat-polar`
+  turned) does not jump where copies symmetric about their cell's or
+  wedge's middle meet, so its speed is decided; a copy off that middle
+  jumps there, and its speed is `unknown`. Write
   a trapezoidal position profile with `(trapezoid-position time acceleration top-speed distance)`
   from std. Its phases meet exactly in real arithmetic.
-- **Repeating motions** are searched over one period: a claim reading t
+- **Repeating motions** are searched over one period (a gear by its
+  teeth, a wheel with a flat as what repeats and what is added, planets
+  in their carrier's frame, a belt every pitch; a rounding between
+  periods charged to the accuracy): a claim reading t
   only through a drive (t, or one value all its reads of t pass through:
   a spin-up's angle) and, through it, only through the sine and cosine
   of turns at constant rates of it, over a span where the drive travels
@@ -2327,7 +2381,9 @@ says `how`: `rigid`.
   the same turned by 1/n of a turn (a gear's teeth) repeats whenever the
   drive turns it so: a gear pair at mesh-turn by one pinion tooth, its
   rounding (about 1e-13 mm) charged to the accuracy. Through a drive
-  other than t only a hold is an answer; else t is ranged.
+  other than t only a hold is an answer; else t is ranged. `ink
+  interfere` asks a pair whose own field moves (a belt) so, once every
+  pair has an answer.
 
 The answer's `motion` block gives `how` (`t ranged`, `rigid` or `measured`), the `undecided` t ranges, and for `measured` the moments
 checked (`steps`, and `step` or a package's `basis`). A failure gives its
@@ -2358,7 +2414,14 @@ its limits (an actuator's `(effort-limits LO HI)`), or in a relation (a
 belt's `(couple ...)`).
 
 A form, clause or command no package of the running `ink` defines is an
-error naming it. In a relation or an instance, `(optional CLAUSE)` is dropped
+error naming it.
+
+`(study-field FORM RESULT [(mode k)])` is a package form's result as a
+field (a study's stress, a layout's density; of its mode k where it gives
+modes), the results its package names: sampled, so what reads it is
+measured.
+
+In a relation or an instance, `(optional CLAUSE)` is dropped
 where no package owns CLAUSE; std's gear meshes give their coupling so,
 and their claims stand without it, and the catalog's actuators their
 `effort-limits` and `stiffness`, so the kernel alone places their joints. Only a
@@ -2465,12 +2528,16 @@ cut, emboss or engrave: `ink std --section lettering`.
   or placed on their letters, kerning. `(lettering-2d L)` is its letters,
   a 2D profile as `polygon` is (each glyph's lines and arcs within 4e-4 em
   of the font's curves); `(lettering-box L)` their box. For a layout std
-  does not make, `(glyph-run F text)` (built in) is the shaped text: each
-  line `(vec glyphs advance clusters)`, each glyph `(vec outline data)`:
-  its outline a 2D profile at its pen, its data its `"x"` and `"y"` from
-  the line's start, its `"cluster"`, `"advance"` and `"box"`, in ems.
+  does not make, the glyph forms below are built in.
 - Styles compose as fields: raised or engraved (`extrude-z`, `subtract`),
-  `extrude-z-chamfer` and `extrude-z-round` tops, outlined (`shell`:
+  `extrude-z-chamfer` and `extrude-z-round` tops (z1's edge only), or
+  `(extrude-z-chamfer-ends g z0 z1 c0 c1)` bevels each end by its own
+  width. A width of 0 or less disables that end's bevel. Widths may be
+  ranged or move with t. Both bevels trim the extrusion
+  independently. If they overlap, the wider bevel can reach the opposite
+  end. With fixed end heights and widths and an exact distance profile g,
+  the field is exact inside and may underestimate distance outside.
+  Spatially varying widths have no distance guarantee. Outlined (`shell`:
   ink check warns that its corners mitre),
   grown into a backing plate (`(- g d)`), along a path (`lettering-along-2d`:
   the layout's x = 0 at a station, its y = 0 on the path), round a circle
@@ -2489,7 +2556,27 @@ cut, emboss or engrave: `ink std --section lettering`.
   format it does not read): ask such texts as cases. A specimen of them all,
   `(lettering-styled chars F h h 1 0.5)`, is every letter at once.
   examples/name-ornament.ink.
-- Lines run left to right: no right-to-left or vertical text.
+- A line runs in one direction, as the Unicode bidirectional algorithm
+  orders it: left to right, or right to left where its letters are of a
+  right-to-left script (Hebrew, Arabic), with the spaces and punctuation
+  among them. A line it cuts into runs of both directions (a number or a
+  Latin word in Hebrew, Arabic-Indic digits after Arabic letters) or
+  holding a direction control or a paragraph's end is an error: set each
+  direction as a lettering of its own. Brackets are not resolved as a
+  pair, so a few lines of one direction are refused as both (`(١)٢`).
+  `(glyph-metrics F a b)` of two characters of opposite directions kerns
+  by 0. No vertical text.
+
+The glyph forms, in ems:
+
+```
+(glyph-run F text)        the shaped text: each line (vec glyphs advance clusters), each glyph
+                          (vec outline data): a 2D profile at its pen, and its "x", "y" from
+                          the line's start, "cluster", "advance" and "box"
+(glyph-2d F code)         character code's outline, its pen at the origin on the baseline
+(glyph-metrics F code [next])  its advance, kerning before next, box and a point in each hole
+(glyph-reach F chars)     bounds on any line of the characters chars
+```
 
 ### Curves
 

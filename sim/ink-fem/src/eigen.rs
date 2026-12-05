@@ -1,12 +1,8 @@
-//! Eigenvalues: of a dense symmetric matrix (Jacobi), and the lowest few of
-//! a large one (LOBPCG).
-
 use crate::GRAIN;
 use crate::numerics::dot;
 use rayon::prelude::*;
 
-/// Eigen-decomposition of a dense symmetric matrix (cyclic Jacobi):
-/// eigenvalues ascending, eigenvectors as columns (row-major n x n).
+/// Cyclic Jacobi: eigenvalues ascending, eigenvectors as columns (row-major n x n).
 pub(crate) fn dense_sym_eigen(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     let mut a = a.to_vec();
     let mut v = vec![0.0; n * n];
@@ -25,22 +21,10 @@ pub(crate) fn dense_sym_eigen(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
                     continue;
                 }
                 let theta = 0.5 * libm::atan2(2.0 * a[p * n + q], a[q * n + q] - a[p * n + p]);
-                let (c, s) = (libm::cos(theta), libm::sin(theta));
-                for k in 0..n {
-                    let (akp, akq) = (a[k * n + p], a[k * n + q]);
-                    a[k * n + p] = c * akp - s * akq;
-                    a[k * n + q] = s * akp + c * akq;
-                }
-                for k in 0..n {
-                    let (apk, aqk) = (a[p * n + k], a[q * n + k]);
-                    a[p * n + k] = c * apk - s * aqk;
-                    a[q * n + k] = s * apk + c * aqk;
-                }
-                for k in 0..n {
-                    let (vkp, vkq) = (v[k * n + p], v[k * n + q]);
-                    v[k * n + p] = c * vkp - s * vkq;
-                    v[k * n + q] = s * vkp + c * vkq;
-                }
+                let turn = (libm::cos(theta), libm::sin(theta));
+                rotate(&mut a, n, (p, q), turn, (n, 1));
+                rotate(&mut a, n, (p, q), turn, (1, n));
+                rotate(&mut v, n, (p, q), turn, (n, 1));
             }
         }
     }
@@ -56,22 +40,30 @@ pub(crate) fn dense_sym_eigen(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     (vals, vecs)
 }
 
-/// The lowest `block` eigenpairs of A x = nu B x (A symmetric, B
-/// symmetric positive definite), by LOBPCG with the preconditioner `t` (an
-/// approximate inverse of the stiffness: multigrid). Each step takes the
-/// Rayleigh-Ritz pairs on the span of the block X, its preconditioned
-/// residuals W and its last step P, kept with their products by A and B
-/// (each new vector applies A and B once). Every vector is kept
-/// B-orthogonal to `away` (B-orthonormal; A gives each next to no energy:
-/// a free part's rigid motions), its share of them taken out twice, from
-/// each start and residual and from the block and its step after each
-/// combination, so rounding cannot bring them back. Converged where `error` is at
-/// most 1 for each of the first `want` pairs (their residual over its
-/// tolerance, from the value nu, the residual r = A x - nu B x, the
-/// preconditioned residual t r, and A x); stopped, not converged, where
-/// the largest has not halved in 50 steps. The values ascending, the
-/// vectors B-orthonormal, the iterations, and whether it converged.
-#[allow(clippy::type_complexity)]
+pub(crate) fn uniform(mut seed: u64, n: usize) -> Vec<f64> {
+    (0..n)
+        .map(|_| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+        })
+        .collect()
+}
+
+pub(crate) fn unit_peak(x: Vec<f64>, nodes: usize) -> Vec<f64> {
+    let peak = (0..nodes).map(|n| (0..3).map(|d| x[n * 3 + d].powi(2)).sum::<f64>().sqrt()).fold(0.0, f64::max).max(1e-300);
+    x.iter().map(|v| v / peak).collect()
+}
+
+fn rotate(m: &mut [f64], n: usize, (p, q): (usize, usize), (c, s): (f64, f64), (a, b): (usize, usize)) {
+    for k in 0..n {
+        let (x, y) = (m[k * a + p * b], m[k * a + q * b]);
+        m[k * a + p * b] = c * x - s * y;
+        m[k * a + q * b] = s * x + c * y;
+    }
+}
+
+/// LOBPCG for the lowest `block` pairs of A x = nu B x (B SPD). Vectors are kept B-orthogonal to `away`,
+/// projected out twice after every combination so rounding cannot bring it back.
 pub(crate) fn lobpcg(
     n: usize,
     a: &dyn Fn(&[f64]) -> Vec<f64>,
@@ -81,9 +73,8 @@ pub(crate) fn lobpcg(
     error: &dyn Fn(f64, &[f64], &[f64], &[f64]) -> f64,
     max_iter: usize,
     away: &[Vec<f64>],
+    start_weights: Option<&[f64]>,
 ) -> (Vec<f64>, Vec<Vec<f64>>, usize, bool) {
-    // Each of `away` with its products, and a vector's share of them out of
-    // it and its products alike.
     let (away_a, away_b): (Vec<Vec<f64>>, Vec<Vec<f64>>) = (away.iter().map(|y| a(y)).collect(), away.iter().map(|y| b(y)).collect());
     let clear = |v: &mut [f64], av: Option<&mut [f64]>, bv: Option<&mut [f64]>| {
         let mut taken = vec![0.0; away.len()];
@@ -107,23 +98,11 @@ pub(crate) fn lobpcg(
         z.iter_mut().for_each(|z| clear(z, None, None));
         z
     };
-    let mut seed = 0x2545_F491_4F6C_DD1Du64;
-    // Preconditioned random vectors: smooth, low-frequency content.
-    let random: Vec<Vec<f64>> = (0..block)
-        .map(|_| {
-            (0..n)
-                .map(|_| {
-                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                    (seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5
-                })
-                .collect()
-        })
-        .collect();
+    let stream = uniform(0x2545_F491_4F6C_DD1D, block * n);
+    let random: Vec<Vec<f64>> = (0..block).map(|b| stream[b * n..(b + 1) * n].iter().enumerate().map(|(i, v)| v * start_weights.map_or(1.0, |w| w[i])).collect()).collect();
     let start = t(&random);
     let products = |v: &[Vec<f64>]| -> (Vec<Vec<f64>>, Vec<Vec<f64>>) { (v.iter().map(|x| a(x)).collect(), v.iter().map(|x| b(x)).collect()) };
     let (sa, sb) = products(&start);
-    // Rayleigh-Ritz on the span of `s` (with its products): the lowest
-    // `block` pairs' coefficients, each a column over s.
     let ritz = |s: &[&Vec<f64>], sa: &[&Vec<f64>], sb: &[&Vec<f64>]| -> (Vec<f64>, Vec<Vec<f64>>) {
         let m = s.len();
         let gram = |l: &[&Vec<f64>]| -> Vec<f64> {
@@ -138,17 +117,14 @@ pub(crate) fn lobpcg(
             g
         };
         let (ga, gb) = (gram(sa), gram(sb));
-        // B's Gram matrix, scaled to a unit diagonal, by its eigenpairs:
-        // directions it holds under 1e-10 of its largest (dependent ones)
-        // dropped, the rest scaled to B-orthonormal: Z.
+        // Scale the Gram matrix to unit diagonal and drop directions below 1e-10 of top eigenvalue for B-orthonormal conditioning.
         let d: Vec<f64> = (0..m).map(|i| 1.0 / gb[i * m + i].max(1e-300).sqrt()).collect();
         let scaled: Vec<f64> = (0..m * m).map(|ij| gb[ij] * d[ij / m] * d[ij % m]).collect();
         let (ev, evec) = dense_sym_eigen(&scaled, m);
-        let top = ev.iter().cloned().fold(0.0, f64::max);
+        let top = ev.iter().copied().fold(0.0, f64::max);
         let keep: Vec<usize> = (0..m).filter(|&k| ev[k] > 1e-10 * top).collect();
         let r = keep.len();
         let z: Vec<f64> = (0..m * r).map(|ik| d[ik / r] * evec[(ik / r) * m + keep[ik % r]] / ev[keep[ik % r]].sqrt()).collect();
-        // Z^T G_A Z, and its eigenpairs.
         let az: Vec<f64> = (0..m * r).map(|ik| (0..m).map(|j| ga[(ik / r) * m + j] * z[j * r + ik % r]).sum()).collect();
         let h: Vec<f64> = (0..r * r).map(|kl| (0..m).map(|i| z[i * r + kl / r] * az[i * r + kl % r]).sum()).collect();
         let (vals, y) = dense_sym_eigen(&h, r);
@@ -176,10 +152,15 @@ pub(crate) fn lobpcg(
     let (mut checkpoint, mut checkpoint_err) = (0, f64::INFINITY);
     while it < max_iter {
         it += 1;
-        // Residuals, and the convergence of the wanted pairs.
+        if x.len() < want {
+            break;
+        }
         let r: Vec<Vec<f64>> = (0..x.len()).map(|j| ax[j].par_iter().zip(&bx[j]).map(|(a, b)| a - lam[j] * b).collect()).collect();
         let w = t(&r);
-        let err = (0..want.min(x.len())).map(|j| error(lam[j], &r[j], &w[j], &ax[j])).fold(0.0, f64::max);
+        let err = (0..want).map(|j| error(lam[j], &r[j], &w[j], &ax[j])).fold(0.0_f64, |a, b| if a.is_nan() || b.is_nan() { f64::NAN } else { a.max(b) });
+        if err.is_nan() {
+            break;
+        }
         converged = err <= 1.0;
         if converged {
             break;
@@ -195,19 +176,19 @@ pub(crate) fn lobpcg(
         let sa: Vec<&Vec<f64>> = ax.iter().chain(&aw).chain(&ap).collect();
         let sb: Vec<&Vec<f64>> = bx.iter().chain(&bw).chain(&bp).collect();
         let (vals, coefs) = ritz(&s, &sa, &sb);
-        // The new block, and its step: the part of it outside the old X.
         let nx = x.len();
         let step = |c: &[f64]| -> Vec<f64> { c.iter().enumerate().map(|(i, &v)| if i < nx { 0.0 } else { v }).collect() };
+        let cleared = |c: &[f64]| {
+            let (mut x, mut ax, mut bx) = (combine(&s, c), combine(&sa, c), combine(&sb, c));
+            clear(&mut x, Some(&mut ax), Some(&mut bx));
+            (x, ax, bx)
+        };
         let (mut x2, mut ax2, mut bx2, mut p2, mut ap2, mut bp2) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for c in &coefs {
-            let (mut xc, mut axc, mut bxc) = (combine(&s, c), combine(&sa, c), combine(&sb, c));
-            clear(&mut xc, Some(&mut axc), Some(&mut bxc));
+            let ((xc, axc, bxc), (pc, apc, bpc)) = (cleared(c), cleared(&step(c)));
             x2.push(xc);
             ax2.push(axc);
             bx2.push(bxc);
-            let d = step(c);
-            let (mut pc, mut apc, mut bpc) = (combine(&s, &d), combine(&sa, &d), combine(&sb, &d));
-            clear(&mut pc, Some(&mut apc), Some(&mut bpc));
             p2.push(pc);
             ap2.push(apc);
             bp2.push(bpc);

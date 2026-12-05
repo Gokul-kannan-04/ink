@@ -1,6 +1,4 @@
-/// A square matrix's LU factors with partial pivoting (in place, and the
-/// rows' order); None where it is singular.
-pub(super) struct Lu {
+pub(crate) struct Lu {
     factors: Vec<Vec<f64>>,
     perm: Vec<usize>,
     rows: Vec<f64>,
@@ -8,11 +6,9 @@ pub(super) struct Lu {
 }
 
 impl Lu {
-    pub(super) fn of(mut a: Vec<Vec<f64>>) -> Option<Lu> {
+    pub(crate) fn of(mut a: Vec<Vec<f64>>) -> Option<Lu> {
         let n = a.len();
         let mut perm: Vec<usize> = (0..n).collect();
-        // The Newton and collocation systems need not be symmetric.
-        // Equilibrate both equations and unknowns before partial pivoting.
         let rows: Vec<_> = a.iter().map(|row| row.iter().map(|x| x.abs()).fold(0.0, f64::max)).collect();
         if rows.iter().any(|s| !s.is_finite() || *s == 0.0) {
             return None;
@@ -45,7 +41,7 @@ impl Lu {
         Some(Lu { factors: a, perm, rows, cols })
     }
 
-    pub(super) fn solve(&self, b: &[f64]) -> Vec<f64> {
+    pub(crate) fn solve(&self, b: &[f64]) -> Vec<f64> {
         let a = &self.factors;
         let n = b.len();
         let mut y: Vec<f64> = self.perm.iter().map(|&p| b[p] / self.rows[p]).collect();
@@ -60,54 +56,25 @@ impl Lu {
     }
 }
 
-/// The solution of a symmetric positive definite system, by Cholesky; None
-/// where it is not (a direction of no inertia).
 pub(super) fn solve(m: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
     let n = b.len();
-    // Jacobi scaling: the diagonal is one in every coordinate, so
-    // only dependence of the motions can make a pivot negligible.
     let scale: Vec<_> = (0..n).map(|i| m[i][i].sqrt()).collect();
     if scale.iter().any(|s| !s.is_finite() || *s == 0.0) {
         return None;
     }
-    let mut l = vec![vec![0.0; n]; n];
-    for i in 0..n {
-        for j in 0..=i {
-            let s: f64 = m[i][j] / scale[i] / scale[j] - (0..j).map(|k| l[i][k] * l[j][k]).sum::<f64>();
-            if i == j {
-                if !(s > 1e-12) {
-                    return None;
-                }
-                l[i][i] = s.sqrt();
-            } else {
-                l[i][j] = s / l[j][j];
-            }
-        }
-    }
-    let mut y = vec![0.0; n];
-    for i in 0..n {
-        y[i] = (b[i] / scale[i] - (0..i).map(|k| l[i][k] * y[k]).sum::<f64>()) / l[i][i];
-    }
-    let mut x = vec![0.0; n];
-    for i in (0..n).rev() {
-        x[i] = (y[i] - ((i + 1)..n).map(|k| l[k][i] * x[k]).sum::<f64>()) / l[i][i];
-    }
+    let l = cholesky(n, |i, j| m[i][j] / scale[i] / scale[j], 1e-12)?;
+    let mut x = solve_upper(&l, &solve_lower(&l, |i| b[i] / scale[i]));
     x.iter_mut().zip(scale).for_each(|(v, s)| *v /= s);
     Some(x)
 }
 
-/// The springs' modes along the stepped deviations: K phi = lambda M phi
-/// (lambda times 1e6 is omega^2, M in g mm^2 per unit^2, K the condensed
-/// stiffness), by M = L L^T and Jacobi's method on L^-1 K L^-T; each
-/// eigenvalue and its M-normal shape. None where M is not positive.
-pub(super) fn modes_of(m: &[Vec<f64>], k: &[Vec<f64>]) -> Option<(Vec<f64>, Vec<Vec<f64>>)> {
-    let nw = m.len();
-    let mut l = vec![vec![0.0; nw]; nw];
-    for i in 0..nw {
+fn cholesky(n: usize, entry: impl Fn(usize, usize) -> f64, min_pivot: f64) -> Option<Vec<Vec<f64>>> {
+    let mut l = vec![vec![0.0; n]; n];
+    for i in 0..n {
         for j in 0..=i {
-            let s: f64 = m[i][j] - (0..j).map(|q| l[i][q] * l[j][q]).sum::<f64>();
+            let s = entry(i, j) - (0..j).map(|k| l[i][k] * l[j][k]).sum::<f64>();
             if i == j {
-                if !(s > 0.0) {
+                if !(s > min_pivot) {
                     return None;
                 }
                 l[i][i] = s.sqrt();
@@ -116,37 +83,44 @@ pub(super) fn modes_of(m: &[Vec<f64>], k: &[Vec<f64>]) -> Option<(Vec<f64>, Vec<
             }
         }
     }
-    let lower = |b: &[f64]| -> Vec<f64> {
-        let mut y = vec![0.0; nw];
-        for i in 0..nw {
-            y[i] = (b[i] - (0..i).map(|q| l[i][q] * y[q]).sum::<f64>()) / l[i][i];
-        }
-        y
-    };
-    let upper = |b: &[f64]| -> Vec<f64> {
-        let mut x = vec![0.0; nw];
-        for i in (0..nw).rev() {
-            x[i] = (b[i] - (i + 1..nw).map(|q| l[q][i] * x[q]).sum::<f64>()) / l[i][i];
-        }
-        x
-    };
+    Some(l)
+}
+
+fn solve_lower(l: &[Vec<f64>], rhs: impl Fn(usize) -> f64) -> Vec<f64> {
+    let n = l.len();
+    let mut y = vec![0.0; n];
+    for i in 0..n {
+        y[i] = (rhs(i) - (0..i).map(|k| l[i][k] * y[k]).sum::<f64>()) / l[i][i];
+    }
+    y
+}
+
+fn solve_upper(l: &[Vec<f64>], b: &[f64]) -> Vec<f64> {
+    let n = l.len();
+    let mut x = vec![0.0; n];
+    for i in (0..n).rev() {
+        x[i] = (b[i] - (i + 1..n).map(|k| l[k][i] * x[k]).sum::<f64>()) / l[i][i];
+    }
+    x
+}
+
+pub(super) fn modes_of(m: &[Vec<f64>], k: &[Vec<f64>]) -> Option<(Vec<f64>, Vec<Vec<f64>>)> {
+    let nw = m.len();
+    let l = cholesky(nw, |i, j| m[i][j], 0.0)?;
     let cols: Vec<Vec<f64>> = (0..nw)
         .map(|j| {
             let e: Vec<f64> = (0..nw).map(|i| f64::from(u8::from(i == j))).collect();
-            let u = upper(&e);
+            let u = solve_upper(&l, &e);
             let ku: Vec<f64> = (0..nw).map(|i| (0..nw).map(|q| k[i][q] * u[q]).sum()).collect();
-            lower(&ku)
+            solve_lower(&l, |i| ku[i])
         })
         .collect();
     let a: Vec<Vec<f64>> = (0..nw).map(|i| (0..nw).map(|j| 0.5 * (cols[j][i] + cols[i][j])).collect()).collect();
     let (lam, vecs) = crate::model::eigen(&a);
-    let shapes = (0..nw).map(|q| upper(&(0..nw).map(|r| vecs[r][q]).collect::<Vec<_>>())).collect();
+    let shapes = (0..nw).map(|q| solve_upper(&l, &(0..nw).map(|r| vecs[r][q]).collect::<Vec<_>>())).collect();
     Some((lam, shapes))
 }
 
-/// A square matrix's spectral radius, by the power method: the mean growth
-/// of a vector over 40 products after 20 (a pair of imaginary eigenvalues,
-/// an undamped mode's, alternates its growth: the mean over an even count).
 pub(super) fn radius(j: &[Vec<f64>]) -> f64 {
     let n = j.len();
     let mut x: Vec<f64> = (0..n).map(|i| 1.0 + 0.1 * i as f64).collect();
@@ -165,11 +139,6 @@ pub(super) fn radius(j: &[Vec<f64>]) -> f64 {
     (log / 40.0).exp()
 }
 
-/// e^X and phi1(X) = (e^X - I) X^-1 (its series, sum X^k / (k + 1)!, where
-/// X is singular) of a square matrix X: each's Taylor series to the 16th
-/// power of Y = X / 2^s, the least s putting Y's norm at most 1/2, then
-/// doubled s times, e^2Y = (e^Y)^2 and phi1(2Y) = phi1(Y) (e^Y + I) / 2
-/// (scaling and squaring: Higham, Functions of Matrices, 10.3).
 pub(super) fn exp_phi(x: &[Vec<f64>]) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
     let n = x.len();
     let norm = (0..n).map(|j| (0..n).map(|i| x[i][j].abs()).sum::<f64>()).fold(0.0, f64::max);
@@ -179,7 +148,6 @@ pub(super) fn exp_phi(x: &[Vec<f64>]) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
     let s = if norm > 0.5 { (2.0 * norm).log2().ceil() as i32 } else { 0 };
     let y: Vec<Vec<f64>> = x.iter().map(|r| r.iter().map(|v| v / 2f64.powi(s)).collect()).collect();
     let mul = |a: &[Vec<f64>], b: &[Vec<f64>]| -> Vec<Vec<f64>> { (0..n).map(|i| (0..n).map(|j| (0..n).map(|k| a[i][k] * b[k][j]).sum()).collect()).collect() };
-    // I + Y / k (I + Y / (k + 1) (... (I + Y / (k + 15)))).
     let series = |k: usize| {
         let mut acc: Vec<Vec<f64>> = (0..n).map(|i| (0..n).map(|j| f64::from(u8::from(i == j))).collect()).collect();
         for d in (k..k + 16).rev() {

@@ -1,37 +1,8 @@
-//! Where a field's value is the distance to its shape, read from how it is
-//! built: growing a shape by d (docs/IR.md, Fields) is everything within d
-//! of it, which f - d gives only where f is the distance outside it, and
-//! shrinking (f + d) only where -f is the distance inside.
-//!
-//! The walk reads structure only, never a computed coefficient: x, y and z
-//! moved by constants are planes, the distance both sides; the absolute
-//! value of a distance is the distance to its 0s (a slab's faces), and the
-//! root of a sum of squares of such over disjoint axes the distance to
-//! where all are 0 (a point, the z axis, a circle about it); a distance
-//! less a constant grows it (and a point's, an axis's or a plane's both
-//! ways); a union is the distance outside where each operand is, an
-//! intersection inside, and an `emax` of pieces over disjoint axes both
-//! sides where they are. Samples of a signed distance (an imported mesh's,
-//! `redistance`'s) read in place are walked as one, but never shown one:
-//! between samples the field is their trilinear interpolant, whose slope
-//! reaches sqrt 3 times theirs, so what would be exact is approximate, to
-//! within the samples' error and spacing (`Grows::Sampled`). Anything
-//! else (a turn, a scale, a polygon's edges) is not shown: its growth's
-//! bound is the field's slope, from the kernel's gradient bounds and
-//! promises.
-//!
-//! The shape grown is where f < 0 (sign.rs), so a 0 the shape keeps out
-//! (a region read as 0, a flush mouth's sheet) must not be grown as if it
-//! were inside: a growth is exact only where the inside reaches every
-//! point read as 0 or less (`solid_out`).
-
 use crate::graph::{BinOp, Graph, Node, NodeId, UnOp, Var};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
-/// a / b rounded down (a > 0, b >= 0): the quotient, less one step where
-/// its exact residual shows it rounded up. The residual a - q b is exact
-/// only where it cannot underflow (a at least 2^-900); below, one step
-/// down, since a nearest quotient is within half a step.
+/// The residual a - q b is exact only for a >= 2^-900; below, step down once,
+/// since a nearest quotient is within half a step.
 fn div_down(a: f64, b: f64) -> f64 {
     let q = a / b;
     if b == 0.0 || q.is_infinite() {
@@ -45,13 +16,11 @@ fn div_down(a: f64, b: f64) -> f64 {
     }
 }
 
-/// a + b, where floats hold it exactly.
 fn exact_add(a: f64, b: f64) -> Option<f64> {
     let s = a + b;
     (s.is_finite() && s - a == b && s - b == a).then_some(s)
 }
 
-/// The axes (bits x, y, z) each node's value reads.
 fn axes(g: &Graph, ids: &[NodeId]) -> HashMap<NodeId, u8> {
     let mut m: HashMap<NodeId, u8> = HashMap::default();
     for &id in ids {
@@ -72,9 +41,6 @@ fn axes(g: &Graph, ids: &[NodeId]) -> HashMap<NodeId, u8> {
     m
 }
 
-/// Whether an operation keeps its operand's sign wherever it reads it, so
-/// another field of the operand's sign leaves its own sign unchanged:
-/// min, max, emax, negation, names and promises (of their field).
 fn keeps_sign(node: Node, child: NodeId) -> bool {
     match node {
         Node::Bin(BinOp::Min | BinOp::Max | BinOp::Emax, ..) | Node::Un(UnOp::Neg, _) | Node::Tag(..) => true,
@@ -83,11 +49,8 @@ fn keeps_sign(node: Node, child: NodeId) -> bool {
     }
 }
 
-/// Per `max` in `root` read only through operations that keep its sign,
-/// whose operands (through the maxes under it) fall into groups over
-/// disjoint axes (a box of slabs, a profile cut to a height): the groups.
-/// An `emax` of the groups' maxes has the max's sign everywhere, so `root`
-/// keeps its own, and is the distance outside where the groups are.
+/// An emax of the groups' maxes has the max's sign everywhere and is the exact
+/// distance outside where the groups are.
 fn square_maxes(g: &Graph, root: NodeId) -> HashMap<NodeId, Vec<Vec<NodeId>>> {
     let ids = g.reachable(&[root]);
     let ax = axes(g, &ids);
@@ -118,8 +81,6 @@ fn square_maxes(g: &Graph, root: NodeId) -> HashMap<NodeId, Vec<Vec<NodeId>>> {
                 _ => {}
             }
         }
-        // Operands joined while they share an axis; what reads none joins
-        // the first group.
         let mut groups: Vec<(u8, Vec<NodeId>)> = Vec::new();
         for o in ops {
             let (joined, mut rest): (Vec<_>, Vec<_>) = groups.into_iter().partition(|(a, _)| a & ax[&o] != 0);
@@ -143,63 +104,35 @@ fn square_maxes(g: &Graph, root: NodeId) -> HashMap<NodeId, Vec<Vec<NodeId>>> {
     out
 }
 
-/// `root` with each `max` of pieces over disjoint axes it reads only
-/// through sign-keeping operations written as an `emax` of them: the same
-/// shape everywhere, and the distance outside it where the pieces are. What
-/// a growth reads, so a box of slabs grows as std's box does.
 pub fn exact(g: &mut Graph, root: NodeId) -> NodeId {
     let maxes = square_maxes(g, root);
     if maxes.is_empty() { root } else { g.with_emax(root, &maxes) }
 }
 
-/// Where a field is shown to be the distance (module docs).
+/// `out`/`inn`: f (-f) is the exact distance outside (inside). `solid_out`: every
+/// point with f <= 0 is a limit of points with f < 0 (`solid_in` alike).
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Reach {
-    /// Where f > 0, it is the distance to where f <= 0.
     pub out: bool,
-    /// Where f < 0, -f is the distance to where f >= 0.
     pub inn: bool,
-    /// Every point where f <= 0 is a limit of points where f < 0: no 0 the
-    /// inside does not reach.
     pub solid_out: bool,
-    /// Every point where f >= 0 is a limit of points where f > 0.
     pub solid_in: bool,
-    /// f is the distance to a flat (a point, an axis, a plane) less this:
-    /// a ball, a rod or a slab about it.
     flat: Option<f64>,
-    /// f is an axis's plane, moved or not.
     plane: bool,
-    /// What it is shown to be rests on samples of a distance taken as one
-    /// (`sampled_distance`): approximately so.
     pub sampled: bool,
 }
 
-/// How a field grows or shrinks by its value.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Grows {
-    /// Exactly: everything within d (shrinking: everything farther than d
-    /// inside).
     Exact,
-    /// Its slope is at most L, so it reads at most L times the distance:
-    /// a growth holds everything within d / L (this), and may reach
-    /// farther; a shrinking keeps only what lies farther than |d| / L
-    /// inside, and may lose more.
     Within(f64),
-    /// As exactly as the samples of a distance it reads are one, which
-    /// their trilinear interpolant is not (its slope reaches sqrt 3 times
-    /// theirs): everything within d of what they sample, to within their
-    /// error plus sqrt 3 / 2 of their spacing.
+    /// A trilinear interpolant's slope reaches sqrt 3 times its samples': exact to
+    /// within their error plus sqrt 3 / 2 of their spacing.
     Sampled,
-    /// No bound: the value may read more than the distance.
     Unknown,
 }
 
 impl Reach {
-    /// How `f - d` grows (d > 0) or shrinks (d < 0) the shape, `d` in
-    /// [lo, hi] (bounds of the real amount), `slope` a bound on |grad f|
-    /// everywhere. Only d's sign, so bounded, decides exactness; an amount
-    /// not shown to be either side has no bound (a written 0 is no offset:
-    /// the caller's).
     pub fn grows(&self, (lo, hi): (f64, f64), slope: f64) -> Grows {
         let (exact, least) = match () {
             _ if lo > 0.0 => (self.out && self.solid_out, lo),
@@ -217,21 +150,11 @@ impl Reach {
         }
     }
 
-    fn of_value(v: Option<f64>) -> Reach {
-        // Distance to nothing is infinite: a constant reads less, and no
-        // point of its own sign has another side.
-        v.map_or(Reach::default(), |v| Reach { out: v <= 0.0, inn: v >= 0.0, solid_out: v != 0.0, solid_in: v != 0.0, ..Reach::default() })
-    }
-
     const PLANE: Reach = Reach { out: true, inn: true, solid_out: true, solid_in: true, flat: None, plane: true, sampled: false };
 
-    /// Samples of a signed distance (`sampled_distance`), walked as the
-    /// distance both sides.
     const SAMPLED: Reach = Reach { out: true, inn: true, solid_out: true, solid_in: true, flat: None, plane: false, sampled: true };
 
-    /// The distance to a flat less `off`.
     fn flat(off: f64) -> Reach {
-        // off 0: the flat itself, no inside; below 0, nothing.
         Reach { out: off >= 0.0, inn: true, solid_out: off != 0.0, solid_in: true, flat: Some(off), plane: false, sampled: false }
     }
 
@@ -239,7 +162,6 @@ impl Reach {
         Reach { out: self.inn, inn: self.out, solid_out: self.solid_in, solid_in: self.solid_out, flat: None, plane: self.plane, sampled: false }
     }
 
-    /// f + k.
     fn shift(self, k: f64) -> Reach {
         if k == 0.0 || self.plane {
             return self;
@@ -247,16 +169,9 @@ impl Reach {
         if let Some(off) = self.flat {
             return exact_add(off, -k).map_or(Reach::default(), Reach::flat);
         }
-        if k < 0.0 {
-            // Grown: the distance outside stays, and every point now read
-            // as 0 or less is reached by points nearer.
-            Reach { inn: false, solid_out: self.out, solid_in: false, ..self }
-        } else {
-            Reach { out: false, solid_in: self.inn, solid_out: false, ..self }
-        }
+        if k < 0.0 { Reach { inn: false, solid_out: self.out, solid_in: false, ..self } } else { Reach { out: false, solid_in: self.inn, solid_out: false, ..self } }
     }
 
-    /// |f|: where f is the distance both sides, the distance to its 0s.
     fn abs(self) -> Reach {
         if !(self.out && self.inn) {
             Reach::default()
@@ -268,29 +183,23 @@ impl Reach {
     }
 }
 
-/// max(a, b), `disjoint` where they read disjoint axes (or one reads
-/// none), `euclid` where written as emax.
 fn max_of(a: Reach, b: Reach, disjoint: bool, euclid: bool) -> Reach {
     if euclid && !disjoint {
         return Reach::default();
     }
-    // Over disjoint axes, the distance outside an intersection is the root
-    // of its operands' squares where both are positive: emax.
+    // Over disjoint axes the distance outside an intersection is the root of the
+    // operands' squares where both are positive: emax.
     let product = disjoint && euclid;
     Reach { out: product && a.out && b.out, inn: a.inn && b.inn, solid_out: product && a.solid_out && b.solid_out, solid_in: a.solid_in && b.solid_in, ..Reach::default() }
 }
 
-/// `root`'s reach. Of what reads no coordinate it trusts only constants,
-/// numbers as the model writes them (or folds them, as floats): never a
-/// param, a moment or a real expression of them, whose float may not be
-/// its value.
+/// Of what reads no coordinate only constants are trusted, never a param or
+/// moment, whose float may not be its value.
 pub fn reach(g: &Graph, root: NodeId) -> Reach {
     let val = |n: NodeId| g.as_const(n);
     let ids = g.reachable(&[root]);
     let ax = axes(g, &ids);
     let mut m: HashMap<NodeId, Reach> = HashMap::default();
-    // f as s h + k: the node h it offsets, its sign s and the constant k,
-    // where floats hold k exactly.
     let parts = |n: NodeId| -> (NodeId, f64, f64) {
         let (mut h, mut s, mut k) = (n, 1.0, 0.0);
         let c = |x: NodeId, s: f64, k: f64| if ax[&x] == 0 { val(x).and_then(|v| exact_add(k, s * v)) } else { None };
@@ -310,7 +219,7 @@ pub fn reach(g: &Graph, root: NodeId) -> Reach {
         let r = |n: NodeId| m.get(&n).copied().unwrap_or_default();
         let signed = |h: NodeId, s: f64| if s < 0.0 { r(h).neg() } else { r(h) };
         let reach = if ax[&id] == 0 {
-            Reach::of_value(val(id))
+            val(id).map_or(Reach::default(), |v| Reach { out: v <= 0.0, inn: v >= 0.0, solid_out: v != 0.0, solid_in: v != 0.0, ..Reach::default() })
         } else {
             match g.nodes[id as usize] {
                 Node::Var(_) => Reach::PLANE,
@@ -324,7 +233,6 @@ pub fn reach(g: &Graph, root: NodeId) -> Reach {
                     _ => Reach::default(),
                 },
                 Node::Bin(op @ (BinOp::Max | BinOp::Min | BinOp::Emax), a, b) => {
-                    // min(a, b) = -max(-a, -b).
                     let sign = if op == BinOp::Min { -1.0 } else { 1.0 };
                     let (pa, pb) = (parts(a), parts(b));
                     let half = |u: f64, v: f64| exact_add(u, v).map(|w| 0.5 * w).filter(|h| 2.0 * h == exact_add(u, v).unwrap_or(f64::NAN));
@@ -343,17 +251,9 @@ pub fn reach(g: &Graph, root: NodeId) -> Reach {
         };
         m.insert(id, reach);
     }
-    // Whatever it is shown to be may rest on samples it reads.
     Reach { sampled: m.values().any(|r| r.sampled), ..m[&root] }
 }
 
-/// Whether grid `gi` read along `path` at frame `at` is a sampled signed
-/// distance where it was sampled: the value (no derivative) of samples of
-/// the distance to a surface (an imported mesh's, `redistance`'s, which
-/// continue past their box by the distance to it), read at x, y and z
-/// each moved by a constant or mirrored, over disjoint axes (an isometry).
-/// Taken as the distance, approximately (`Grows::Sampled`): no field ink
-/// could build from them is nearer.
 fn sampled_distance(g: &Graph, gi: u32, path: u32, at: NodeId, ax: &HashMap<NodeId, u8>, r: &dyn Fn(NodeId) -> Reach) -> bool {
     let grid = &g.grids[gi as usize];
     let distance = grid.source().is_some_and(|s| matches!(s.kind, "mesh" | "redistance")) && !grid.holds();
@@ -368,8 +268,6 @@ fn sampled_distance(g: &Graph, gi: u32, path: u32, at: NodeId, ax: &HashMap<Node
     distance && g.paths[path as usize].is_empty() && isometry
 }
 
-/// sqrt(a1^2 + a2^2 + ...): where each ai is the distance both sides and
-/// they read disjoint axes, the distance to where all are 0.
 fn roots(g: &Graph, sum: NodeId, ax: &HashMap<NodeId, u8>, r: &dyn Fn(NodeId) -> Reach) -> Reach {
     let (mut terms, mut todo) = (Vec::new(), vec![sum]);
     while let Some(n) = todo.pop() {
@@ -392,8 +290,6 @@ fn roots(g: &Graph, sum: NodeId, ax: &HashMap<NodeId, u8>, r: &dyn Fn(NodeId) ->
     if flat { Reach::flat(0.0) } else { Reach { out: true, inn: true, solid_out: false, solid_in, flat: None, plane: false, sampled: false } }
 }
 
-/// A bound on |grad f| everywhere at `ctx`: the kernel's gradient bounds
-/// over all of space, promises included (interval::lipschitz).
 pub fn slope(g: &Graph, f: NodeId, ctx: &crate::eval::Ctx) -> f64 {
     let tape = crate::tape::Tape::new(g, f);
     let l = crate::interval::lipschitz(&crate::eval::eval_interval_grad(&tape, ctx, [crate::interval::I::ENTIRE; 3]));
@@ -404,12 +300,10 @@ pub fn slope(g: &Graph, f: NodeId, ctx: &crate::eval::Ctx) -> f64 {
 mod tests {
     use super::*;
 
-    /// How (offset-shape f d) grows, values of constants alone trusted.
     fn grows(g: &Graph, f: NodeId, d: f64) -> Grows {
         reach(g, f).grows((d, d), slope(g, f, &crate::eval::Ctx::new(0.0, Vec::new())))
     }
 
-    /// A bound held no farther than r: true wherever the slope is r's.
     fn below(w: Grows, r: f64) -> bool {
         matches!(w, Grows::Within(s) if s <= r) || w == Grows::Unknown
     }
@@ -424,7 +318,6 @@ mod tests {
         g.constant(v)
     }
 
-    /// lo - q and q - hi: a slab of planes.
     fn slab(g: &mut Graph, q: Var, lo: f64, hi: f64) -> NodeId {
         let q = g.var(q);
         let (lo, hi) = (c(g, lo), c(g, hi));
@@ -449,12 +342,10 @@ mod tests {
     fn slabs_and_box_grow_alike() {
         let mut g = Graph::new();
         let slabs = cube_of_slabs(&mut g, [-1.0; 3], [1.0; 3]);
-        // As written, the max of slabs mitres its edges.
         assert!(matches!(grows(&g, slabs, 0.5), Grows::Within(_)));
         assert_eq!(grows(&g, slabs, -0.5), Grows::Exact);
         let e = exact(&mut g, slabs);
         assert_eq!(grows(&g, e, 0.5), Grows::Exact);
-        // The same values as std's box, emax(|x| - 1, |y| - 1, |z| - 1).
         let one = c(&mut g, 1.0);
         let q: Vec<NodeId> = [Var::X, Var::Y, Var::Z]
             .iter()
@@ -487,25 +378,19 @@ mod tests {
         for (name, f) in [("sphere", sphere), ("cylinder", cyl)] {
             assert_eq!((grows(&g, f, 1.0), grows(&g, f, -1.0)), (Grows::Exact, Grows::Exact), "{name}");
         }
-        // A torus: exact outside; inside, not shown.
         let core = g.sub(l2, big);
         let circle = len(&mut g, &[core, z]);
         let torus = g.sub(circle, r);
         assert_eq!(grows(&g, torus, 1.0), Grows::Exact);
         assert_ne!(grows(&g, torus, -1.0), Grows::Exact);
-        // A cylinder's max is not its emax: its rim mitres; written so, it is.
         let mitred = g.max(rod, cap);
         assert_ne!(grows(&g, mitred, 1.0), Grows::Exact);
         let e = exact(&mut g, mitred);
         assert_eq!(grows(&g, e, 1.0), Grows::Exact);
     }
 
-    /// Samples of a distance are never shown to be one, read in place or
-    /// not: on |p| - 1 sampled at spacing 1, the interpolant is 0 at
-    /// (0, 0, 1) but 0.0742 at (0.03, 0.03, 1.05), 0.0656 from there, so
-    /// growing it by 0.07 leaves out a point within 0.07 of its shape.
-    /// In place (moved or mirrored too) a growth is approximate, to within
-    /// the samples; scaled, baked or held past its box, bounded by slope.
+    /// On |p| - 1 sampled at spacing 1 the interpolant is 0 at (0, 0, 1) but 0.0742
+    /// at (0.03, 0.03, 1.05), 0.0656 from there: growing by 0.07 misses it.
     #[test]
     fn samples_of_a_distance_are_never_shown_one() {
         let pts: Vec<f32> = (0..125).map(|l| crate::grid::ijk(l, [5; 3]).iter().map(|&i| (i as f64 - 2.0).powi(2)).sum::<f64>().sqrt() as f32 - 1.0).collect();
@@ -554,8 +439,6 @@ mod tests {
 
     #[test]
     fn a_zero_kept_out_is_not_grown() {
-        // (min 0 x): air read as 0 wherever x > 0; a slab of width 0, a
-        // sheet read as 0.
         let mut g = Graph::new();
         let (zero, x) = (c(&mut g, 0.0), g.var(Var::X));
         let f = g.min(zero, x);
@@ -566,8 +449,6 @@ mod tests {
 
     #[test]
     fn a_subtract_grows_past_its_mouth() {
-        // A pocket flush with the top: inside, the distance; outside, the
-        // mouth's 0 and the rim's mitre.
         let mut g = Graph::new();
         let o = cube_of_slabs(&mut g, [0.0, 0.0, 0.0], [40.0, 40.0, 10.0]);
         let i = cube_of_slabs(&mut g, [10.0, 10.0, 5.0], [30.0, 30.0, 10.0]);
@@ -576,7 +457,6 @@ mod tests {
         let e = exact(&mut g, pocket);
         assert_ne!(grows(&g, e, 1.0), Grows::Exact);
         assert_eq!(grows(&g, e, -1.0), Grows::Exact);
-        // A union of separate boxes grows exactly; with the pocket, not.
         let far = cube_of_slabs(&mut g, [50.0, 0.0, 0.0], [60.0, 10.0, 10.0]);
         let near = cube_of_slabs(&mut g, [-20.0, 0.0, 0.0], [-10.0, 10.0, 10.0]);
         let boxes = g.min(near, far);
@@ -589,7 +469,6 @@ mod tests {
 
     #[test]
     fn a_max_under_arithmetic_is_left_as_written() {
-        // max(|x|, |y|, |z|) - 1 is a cube: an emax there is a sphere.
         let mut g = Graph::new();
         let a: Vec<NodeId> = [Var::X, Var::Y, Var::Z]
             .iter()
@@ -609,9 +488,6 @@ mod tests {
 
     #[test]
     fn computed_coefficients_are_not_read() {
-        // Planes nearly facing apart (a wedge whose tip is far out),
-        // turned, scaled or stretched by a hair: none is shown a distance,
-        // and the bound is the slope's.
         let mut g = Graph::new();
         let (x, y, t) = (g.var(Var::X), g.var(Var::Y), g.var(Var::T));
         let e = c(&mut g, 1e-4);
@@ -626,20 +502,17 @@ mod tests {
         let k = c(&mut g, 5e-10);
         let w = wedge(&mut g, k);
         assert!(below(grows(&g, w, 1.0), 1.0));
-        // (1 + t) - 1, read at a moment whose float of it is 0.
         let one = c(&mut g, 1.0);
         let tp = g.add(one, t);
         let k = g.sub(tp, one);
         let w = wedge(&mut g, k);
         assert_ne!(reach(&g, w).grows((1.0, 1.0), 1.0), Grows::Exact);
-        // A hair over unit slope: held only within 1 / slope.
         for v in [1.0000000000009, 2.0] {
             let k = c(&mut g, v);
             let kx = g.mul(k, x);
             let m = g.max(kx, y);
             assert!(below(grows(&g, kx, 1.0), 1.0 / v) && below(grows(&g, m, 1.0), 1.0 / v), "{v}");
         }
-        // max(x, a y) / b shrunk: kept only farther than 1 / its slope in.
         let (va, vb) = (1.0000000000009, 0.9999999999991);
         let (ka, kb) = (c(&mut g, va), c(&mut g, vb));
         let ay = g.mul(ka, y);
@@ -650,8 +523,6 @@ mod tests {
 
     #[test]
     fn a_slope_is_the_kernels() {
-        // |2 min(x, y)| - 1, emax(x, x / 2) and 2e200 (|1e-200 x| - 1e-200):
-        // slopes 2, up to sqrt(1.25), and 2: held within d over those.
         let mut g = Graph::new();
         let (x, y) = (g.var(Var::X), g.var(Var::Y));
         let (one, two, half) = (c(&mut g, 1.0), c(&mut g, 2.0), c(&mut g, 0.5));
@@ -671,7 +542,6 @@ mod tests {
         let s = g.mul(big, s);
         let f = g.mul(two, s);
         assert!(below(grows(&g, f, 0.5), 0.25));
-        // sin x promised 1-Lipschitz: a bound; warped to sin 2x, none.
         let sn = g.un(UnOp::Sin, x);
         let p = g.lipschitz(sn, one);
         assert!(below(grows(&g, p, 0.5), 0.5) && matches!(grows(&g, p, 0.5), Grows::Within(r) if r > 0.4999));
@@ -682,23 +552,20 @@ mod tests {
 
     #[test]
     fn a_radius_is_rounded_down() {
-        // d / L rounded down: its product with L never passes d.
-        // Checked scaled by 2^1000, where the residual cannot underflow.
+        // Scaled by 2^1000, where the residual cannot underflow.
         let big = 2f64.powi(1000);
         for (d, l) in [(1.0, 10.0), (2.728787161065714, 2.000000000000004), (0.3, 3.0), (1.0, 3.0), (2.3e-308, 2.5e-308), (2.3e-300, 2.5e-300)] {
             let Grows::Within(r) = Reach::default().grows((d, d), l) else { panic!() };
             let (d, l) = if d < 1e-200 { (d * big, l * big) } else { (d, l) };
             assert!(r.mul_add(l, -d) <= 0.0, "{d} / {l}: {r}");
         }
-        // An amount whose sign is not shown has no bound, 0 included.
         assert_eq!(Reach::default().grows((-1.0, 1.0), 1.0), Grows::Unknown);
         assert_eq!(Reach::default().grows((0.0, 0.0), 1.0), Grows::Unknown);
     }
 
     #[test]
     fn a_halving_that_rounds_is_not_read() {
-        // max(x, a - x), a = 2^-1074: |x - a/2| + a/2, never 0; halved in
-        // floats, a/2 is 0, which would read it as |x|, a flat's distance.
+        // a = 2^-1074: halved in floats a/2 is 0, which would read max(x, a - x) as |x|.
         let mut g = Graph::new();
         let (x, y) = (g.var(Var::X), g.var(Var::Y));
         let a = c(&mut g, f64::from_bits(1));

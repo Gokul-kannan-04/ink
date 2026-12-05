@@ -76,7 +76,7 @@ where and when the gripper hits it (right).*
 | ink says | For your part | What to do |
 |---|---|---|
 | **holds**, guaranteed | The requirement is met. | Trust it, if the claim says what you meant. |
-| **holds**, estimated | Met as measured. Masses, volumes and wall thicknesses are estimates. | Leave a margin, and check the number by hand where it matters. |
+| **holds**, estimated | Met as measured. Wall thicknesses and hole sizes are estimates. | Leave a margin, and check the number by hand where it matters. |
 | **fails**, guaranteed | The requirement is broken. ink usually shows a point that breaks it, the moment it happens, or the value it found. | Look at where, then change the design or the requirement. |
 | **fails**, estimated | A measured value missed its limit. | Check the number before you redesign. |
 | **unknown** | ink couldn't decide, and stopped rather than guess. It often says what would decide it. | See below. |

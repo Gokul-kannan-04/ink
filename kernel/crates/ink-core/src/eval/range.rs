@@ -1,16 +1,12 @@
-//! Plain interval evaluation, with branch choices and optional clamps.
-
 use super::context::{Ctx, fixed, fixed_value};
 use super::corner::corner_reach_interval;
-use super::fork::{Fork, fork, forks};
+use super::fork::{Fork, fork, may_fork};
 use super::gradient::Slopes;
 use super::promise::{Frames, promised};
 use crate::graph::{BinOp, UnOp, Var};
 use crate::interval::{self, I};
 use crate::tape::{Op, Tape};
 
-/// Bound the tape over a box. If `choices` is given, record which branch of each
-/// min/max/select always wins (indexed by instruction).
 pub fn eval_interval(tape: &Tape, ctx: &Ctx, b: [I; 3], choices: Option<&mut [u8]>) -> I {
     thread_local! {
         static SLOTS: std::cell::Cell<Vec<I>> = const { std::cell::Cell::new(Vec::new()) };
@@ -23,45 +19,64 @@ pub fn eval_interval(tape: &Tape, ctx: &Ctx, b: [I; 3], choices: Option<&mut [u8
     out
 }
 
-/// Bound the tape over the points of a box where each clamped instruction's
-/// value lies in its interval (`clamps`: instruction, interval): each step
-/// as `eval_interval`'s (across a jump too, not forked), each clamped value
-/// intersected with its interval. So over a box split by the sign of a
-/// value the tape reads in several places, each part is bounded with that
-/// value's sign known everywhere it is read (bounds of the box alone lose
-/// that the reads agree). None where a clamp leaves a value none: no point
-/// of the box is in that part. `vals` gets each instruction's bound.
+/// Over a box split by the sign of a value read in several places, each part is
+/// bounded with that sign known everywhere it is read. None: no point is in it.
 pub fn eval_interval_clamped(tape: &Tape, ctx: &Ctx, b: [I; 3], clamps: &[(usize, I)], vals: &mut Vec<I>) -> Option<I> {
-    let mut s = vec![I::point(0.0); tape.nslots];
-    vals.clear();
-    for (i, ins) in tape.code.iter().enumerate() {
-        let mut v = interval_ins(tape, ctx, i, &tape.code, &s, b, None, None, true);
-        for &(k, c) in clamps {
-            if k == i {
-                v = I { lo: v.lo.max(c.lo), hi: v.hi.min(c.hi) };
-                if !(v.lo <= v.hi) {
-                    return None;
-                }
-            }
-        }
-        vals.push(v);
-        s[ins.out as usize] = v;
+    thread_local! {
+        static CLAMP_SLOTS: std::cell::Cell<Vec<I>> = const { std::cell::Cell::new(Vec::new()) };
     }
-    Some(s[tape.out_slot()])
-}
-
-/// `eval_interval` with the caller's storage for the slots (reused across
-/// calls that evaluate many small boxes or points).
-pub fn eval_interval_in(tape: &Tape, ctx: &Ctx, b: [I; 3], choices: Option<&mut [u8]>, s: &mut Vec<I>) -> I {
+    let mut s = CLAMP_SLOTS.with(std::cell::Cell::take);
     s.clear();
     s.resize(tape.nslots, I::point(0.0));
-    let (mut slopes, mut frames) = (Slopes::of(tape, tape.nslots), Frames::default());
-    let n = tape.code.len();
-    if tape.forked_steps() <= 2 * n as u64 {
-        return forked_now(tape, ctx, b, choices, s, &mut slopes, &mut frames, &[]);
+    vals.clear();
+    vals.reserve(tape.code.len());
+    let out = if clamps.is_empty() {
+        for (i, ins) in tape.code.iter().enumerate() {
+            let v = interval_ins(tape, ctx, i, &tape.code, &s, b, None, None, true);
+            vals.push(v);
+            s[ins.out as usize] = v;
+        }
+        Some(s[tape.out_slot()])
+    } else {
+        'eval: {
+            for (i, ins) in tape.code.iter().enumerate() {
+                let mut v = interval_ins(tape, ctx, i, &tape.code, &s, b, None, None, true);
+                for &(k, c) in clamps {
+                    if k == i {
+                        v = I { lo: v.lo.max(c.lo), hi: v.hi.min(c.hi) };
+                        if !(v.lo <= v.hi) {
+                            break 'eval None;
+                        }
+                    }
+                }
+                vals.push(v);
+                s[ins.out as usize] = v;
+            }
+            Some(s[tape.out_slot()])
+        }
+    };
+    if s.capacity() * std::mem::size_of::<I>() <= 1 << 20 {
+        CLAMP_SLOTS.with(|scratch| scratch.set(s));
     }
-    // First every jump bounded across, the branches it decides kept (the
-    // caller's choices or our own): see forked_live.
+    out
+}
+
+pub fn eval_interval_in(tape: &Tape, ctx: &Ctx, b: [I; 3], mut choices: Option<&mut [u8]>, s: &mut Vec<I>) -> I {
+    s.clear();
+    s.resize(tape.nslots, I::point(0.0));
+    let n = tape.code.len();
+    if tape.affine_eligible()
+        && b.iter().all(|i| i.is_finite())
+        && b.iter().any(|i| i.lo < i.hi)
+        && let Some(ch) = choices.as_deref_mut()
+    {
+        return super::affine::eval_interval_affine(tape, ctx, b, ch, s);
+    }
+    let (mut slopes, mut frames) = (Slopes::of(tape, tape.nslots), Frames::default());
+    if tape.jumps.is_empty() {
+        plain_run(tape, ctx, b, 0, n, s, &mut slopes, &mut frames, choices);
+        return s[tape.out_slot()];
+    }
     let mut own = Vec::new();
     let ch: &mut [u8] = match choices {
         Some(c) => c,
@@ -77,7 +92,7 @@ pub fn eval_interval_in(tape: &Tape, ctx: &Ctx, b: [I; 3], choices: Option<&mut 
         let mut run = Plain { tape, ctx, b, s, slopes: &mut slopes, frames: &mut frames };
         let (y, x) = run.args(j);
         let v = run.step(j, Some(&mut *ch));
-        if forks(tape, ctx, j, n, y, x, v, false).is_some() {
+        if may_fork(tape, ctx, j, y, x, v, false) {
             straddled.push(j);
         }
         i = j + 1;
@@ -90,16 +105,23 @@ pub fn eval_interval_in(tape: &Tape, ctx: &Ctx, b: [I; 3], choices: Option<&mut 
     if !straddled.iter().any(|&j| live[j]) {
         return s[tape.out_slot()];
     }
-    forked_now(tape, ctx, b, Some(ch), s, &mut slopes, &mut frames, &live)
+    if !straddled.iter().any(|&j| {
+        live[j] && {
+            let r = tape.rejoin(j);
+            r > j && r < n
+        }
+    }) {
+        return s[tape.out_slot()];
+    }
+    let mask: &[bool] = if tape.forked_steps() <= 2 * n as u64 { &[] } else { &live };
+    forked_now(tape, ctx, b, Some(ch), s, &mut slopes, &mut frames, mask)
 }
 
-/// eval_interval_in's run forking the jumps `live` (all, where empty).
 #[allow(clippy::too_many_arguments)]
 fn forked_now(tape: &Tape, ctx: &Ctx, b: [I; 3], mut choices: Option<&mut [u8]>, s: &mut Vec<I>, slopes: &mut Option<Slopes>, frames: &mut Frames, live: &[bool]) -> I {
     let (n, mut i) = (tape.code.len(), 0);
     for &j in &tape.jumps {
         let j = j as usize;
-        // One inside the window of one before it was bounded there.
         if j >= i {
             plain_run(tape, ctx, b, i, j, s, slopes, frames, choices.as_deref_mut());
             i = fork(tape, &mut Plain { tape, ctx, b, s, slopes, frames }, j, n, choices.as_deref_mut(), live);
@@ -109,10 +131,8 @@ fn forked_now(tape: &Tape, ctx: &Ctx, b: [I; 3], mut choices: Option<&mut [u8]>,
     s[tape.out_slot()]
 }
 
-/// `forked` over instructions `from..to`, which hold no jump, with Plain's
-/// step written out: the slots an argument the loop keeps in registers,
-/// not reloaded through the run's fields. One copy, its steps inline
-/// (`interval_ins`).
+/// Plain's step written out so the slots stay in registers, not reloaded
+/// through the run's fields.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn plain_run(tape: &Tape, ctx: &Ctx, b: [I; 3], from: usize, to: usize, s: &mut [I], slopes: &mut Option<Slopes>, frames: &mut Frames, mut choices: Option<&mut [u8]>) {
@@ -126,7 +146,6 @@ fn plain_run(tape: &Tape, ctx: &Ctx, b: [I; 3], from: usize, to: usize, s: &mut 
     }
 }
 
-/// eval_interval's state.
 struct Plain<'a> {
     tape: &'a Tape,
     ctx: &'a Ctx,
@@ -192,29 +211,25 @@ impl Fork for Plain<'_> {
     }
 }
 
-/// Bound `v` of instruction `i`, met with what it is where it is a
-/// remainder a - p floor(a / p) (Tape::remainder, `slot` the bound in a
-/// slot) of p one nonzero number: between 0 and p, as in real numbers
-/// floor(a / p) = k puts a between k p and (k + 1) p. Bounds of the
-/// formula read a twice and lose that where the floor takes several
-/// values.
+/// Floats' four steps move a - p floor(a / p) past [0, p] by under
+/// 2^-52 (|a| + |p|) plus an underflow's 2^-1074 (1.7 mod 0.1 is -2.2e-16): the
+/// window takes twice that and the least normal float. Where a / p or
+/// p floor(a / p) may overflow, the formula's bound stands.
 pub(super) fn remainder_within(tape: &Tape, i: usize, slot: impl Fn(usize) -> I, v: I) -> I {
-    match tape.remainder(i).map(|k| slot(k as usize)) {
-        Some(p) if p.lo == p.hi && p.lo != 0.0 && p.lo.is_finite() => interval::meet(v, I::new(p.lo.min(0.0), p.lo.max(0.0))),
-        _ => v,
+    let Some(p) = tape.remainder(i).map(|k| slot(k as usize)) else { return v };
+    let a = slot(tape.code[i].a as usize);
+    let (m, q) = (a.lo.abs().max(a.hi.abs()), p.lo.abs());
+    // |a| + |p| and |a| / |p| short of 1e308 by more than their rounding (false
+    // where a or p is not finite).
+    if p.lo != p.hi || q == 0.0 || !(m + q < 1e300 && m / q < 1e300) {
+        return v;
     }
+    let e = (m + q) * 2f64.powi(-51) + f64::MIN_POSITIVE;
+    interval::meet(v, I::new((p.lo.min(0.0) - e).next_down(), (p.lo.max(0.0) + e).next_up()))
 }
 
-/// Instruction `i` (`ins`, in the tape's slot code or its SSA form)'s bound
-/// from its arguments' bounds in `s`. `frames`, by slot beside `s`, keeps
-/// each frame's extent over the box, the diagonal of its coordinates'
-/// bounds (set where a frame is bounded, read where a promise is): apart
-/// from the values, so no rule of theirs touches it. None: a promise is
-/// read as its value. `slots`: `s` holds the tape's code's slots, so a
-/// min or max of a and a + c reads c's (Tape::apart) and is ordered by
-/// its sign. Inline in the loops that run it an instruction at a time:
-/// called, each instruction saved and restored 18 registers on an M4, a
-/// third of its own time on the Falcon swerve check.
+/// Inline in the loops that run it: called, each instruction saved and restored
+/// 18 registers on an M4, a third of its time on the Falcon swerve check.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub(super) fn interval_ins(
@@ -240,12 +255,10 @@ pub(super) fn interval_ins(
         Op::Var(Var::T) => ctx.t_span.map_or(I::point(ctx.t), |(a, b)| I::new(a, b)),
         Op::Var(Var::Param(p)) => ctx.param(p),
         Op::Un(op) => interval::un(op, s[ins.a as usize]),
-        // A value times itself is its square (never negative).
         Op::Bin(BinOp::Mul) if ins.a == ins.b => interval::un(UnOp::Square, s[ins.a as usize]),
         Op::Bin(op) => {
             let (a, b) = (s[ins.a as usize], s[ins.b as usize]);
-            // a and a + c: ordered by c's sign, where bounds of each
-            // (both reading a) may overlap.
+            // a and a + c: ordered by c's sign, where bounds of each may overlap.
             let apart = if slots && matches!(op, BinOp::Min | BinOp::Max) { tape.apart(i) } else { None };
             let order = apart.map_or(0.0, |(c, neg)| {
                 let c = s[c as usize];
@@ -277,8 +290,7 @@ pub(super) fn interval_ins(
         }
         Op::Lipschitz => {
             let (v, k) = (s[ins.a as usize], s[ins.b as usize]);
-            // Where its promise could bound it narrower: that bound is at
-            // least k times its frame's extent wide (`promised`).
+            // A promise's bound is at least k times its frame's extent wide (`promised`).
             if let Some(f) = frames
                 && k.lo > 0.0
                 && f.widths.get(ins.c as usize).is_some_and(|e| v.hi - v.lo > k.lo * e)

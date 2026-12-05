@@ -1,5 +1,3 @@
-//! Planar material boundaries and marked sections.
-
 use ink_core::V3;
 use ink_core::eval::{Ctx, eval_interval, eval_point, eval_points};
 use ink_core::interval::I;
@@ -13,13 +11,11 @@ use std::sync::Arc;
 pub struct Loop {
     pub pts: Vec<[f64; 2]>,
     pub closed: bool,
-    /// Signed area: positive for material boundaries (counter-clockwise),
-    /// negative for holes.
+    /// Positive for material boundaries (counter-clockwise), negative for holes.
     pub area: f64,
     pub perimeter: f64,
 }
 
-/// Plane axes `(u, v)` for a slice normal to `axis`.
 pub fn slice_axes(axis: usize) -> (usize, usize) {
     match axis {
         0 => (1, 2),
@@ -37,13 +33,10 @@ struct Seg {
     pb: [f64; 2],
 }
 
-/// Marching squares on an interval-pruned quadtree in the plane `axis = at`.
 pub fn slice(tape: &Arc<Tape>, ctx: &Ctx, axis: usize, at: f64, lo: V3, hi: V3, h: f64) -> Vec<Loop> {
     slice_checked(tape, ctx, axis, at, lo, hi, h).0
 }
 
-/// `slice`, and the samples on 0 its loops read that no bound near them
-/// decides (`ink_core::sign::drawn`): drawn as air, unresolved.
 pub fn slice_checked(tape: &Arc<Tape>, ctx: &Ctx, axis: usize, at: f64, lo: V3, hi: V3, h: f64) -> (Vec<Loop>, Vec<V3>) {
     let (u, v) = slice_axes(axis);
     let o = [lo[u] - h, lo[v] - h];
@@ -67,13 +60,6 @@ pub fn slice_checked(tape: &Arc<Tape>, ctx: &Ctx, axis: usize, at: f64, lo: V3, 
     (join(segs), open)
 }
 
-/// A mark's slice: where field `g` crosses 0 in the plane `axis = at`,
-/// inside `region` (r < 0) and the box lo..hi. Marching squares on `g` (as
-/// `slice`), each chain then cut where it leaves them, the cut found by
-/// bisection along its segment. A closed chain wholly inside stays closed;
-/// the rest are open, with area 0. A mark is where g changes sign, as an
-/// outline is where f does: a g touching 0 draws nothing there. With the
-/// samples on 0 in the region that no bound decides (`slice_checked`).
 #[allow(clippy::too_many_arguments)]
 pub fn slice_mark(g: &Arc<Tape>, region: &Tape, ctx: &Ctx, axis: usize, at: f64, lo: V3, hi: V3, h: f64) -> (Vec<Loop>, Vec<V3>) {
     let (u, v) = slice_axes(axis);
@@ -83,10 +69,7 @@ pub fn slice_mark(g: &Arc<Tape>, region: &Tape, ctx: &Ctx, axis: usize, at: f64,
         q[v] = p[1];
         q
     };
-    // Inside where negative: the region within the box.
     let r = |p: [f64; 2]| eval_point(region, ctx, to3(p)).max(lo[u] - p[0]).max(p[0] - hi[u]).max(lo[v] - p[1]).max(p[1] - hi[v]);
-    // The crossing on a -> b, r(a) and r(b) of opposite signs: well below
-    // the cell (slice's own error), 40 halvings at most.
     let cross = |a: [f64; 2], b: [f64; 2], ra: f64| {
         let (mut a, mut b) = (a, b);
         for _ in 0..40 {
@@ -101,9 +84,7 @@ pub fn slice_mark(g: &Arc<Tape>, region: &Tape, ctx: &Ctx, axis: usize, at: f64,
     let length = |pts: &[[f64; 2]]| pts.windows(2).map(|w| ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt()).sum::<f64>();
     let mut out = Vec::new();
     let (loops, open) = slice_checked(g, ctx, axis, at, lo, hi, h);
-    // Those whose cells (a cell each way about it, in the plane) the region
-    // may reach within the box, by its bounds there: where it decides what
-    // is drawn. Never by the region's value at it, which is no distance.
+    // Never by the region's value at it, which is no distance.
     let open: Vec<V3> = open
         .into_iter()
         .filter(|q| {
@@ -115,7 +96,6 @@ pub fn slice_mark(g: &Arc<Tape>, region: &Tape, ctx: &Ctx, axis: usize, at: f64,
         let mut pts = l.pts;
         let mut rs: Vec<f64> = pts.iter().map(|&p| r(p)).collect();
         if l.closed {
-            // Start a closed chain outside the region, if it leaves it.
             match rs.iter().position(|&x| !inside(x)) {
                 None => {
                     let mut p = pts.clone();
@@ -152,7 +132,6 @@ pub fn slice_mark(g: &Arc<Tape>, region: &Tape, ctx: &Ctx, axis: usize, at: f64,
     (out, open)
 }
 
-/// `full`: the field unsimplified, for samples outside a cell (`march`).
 #[allow(clippy::too_many_arguments)]
 fn quad_descend(
     full: &Tape,
@@ -199,10 +178,7 @@ fn march(full: &Tape, tape: &Tape, ctx: &Ctx, to3: &(dyn Fn([f64; 2]) -> V3 + Sy
     let mut v = Vec::new();
     let pts = [to3(c[0]), to3(c[1]), to3(c[2]), to3(c[3]), to3(center)];
     eval_points(tape, ctx, &pts, &mut v);
-    // The curve is where the field changes sign (ink_core::sign): a corner
-    // on 0 inside the material reads with it, so a 0 with one sign round it
-    // draws nothing. Every cell sharing the corner reads the same
-    // neighbours (unsimplified: they lie outside the cell).
+    // The curve is where the field changes sign: a corner on 0 inside the material reads with it.
     let undecided = drawn(full, ctx, &pts, &mut v, None);
     if !undecided.is_empty() {
         open.lock().unwrap().extend(undecided);
@@ -212,13 +188,11 @@ fn march(full: &Tape, tape: &Tape, ctx: &Ctx, to3: &(dyn Fn([f64; 2]) -> V3 + Sy
     let edges: [(usize, usize, EdgeKey); 4] = [(0, 1, (x, y, 0)), (1, 2, (x + 1, y, 1)), (3, 2, (x, y + 1, 0)), (0, 3, (x, y, 1))];
     let cross = |e: usize| {
         let (a, b, _) = edges[e];
-        // Both corners on 0 (one in air the field reads as 0): the middle.
         let d = v[a] - v[b];
         let t = if d == 0.0 { 0.5 } else { (v[a] / d).clamp(0.0, 1.0) };
         [c[a][0] + (c[b][0] - c[a][0]) * t, c[a][1] + (c[b][1] - c[a][1]) * t]
     };
     let crossing: Vec<usize> = (0..4).filter(|&e| ins[edges[e].0] != ins[edges[e].1]).collect();
-    // Pair crossing edges into segments.
     let pairs: Vec<(usize, usize)> = match crossing.len() {
         2 => vec![(crossing[0], crossing[1])],
         4 => {
@@ -230,10 +204,8 @@ fn march(full: &Tape, tape: &Tape, ctx: &Ctx, to3: &(dyn Fn([f64; 2]) -> V3 + Sy
         }
         _ => vec![],
     };
-    // Orientation is topological, never geometric (segments can have zero
-    // length when grid corners lie exactly on the surface). Walking the cell
-    // counter-clockwise, a segment runs from the edge where the walk leaves
-    // material to the edge where it enters, so material stays on the left.
+    // Orientation is topological, never geometric (segments can have zero length): walking the cell
+    // counter-clockwise, a segment runs from where the walk leaves material to where it enters.
     let ccw = [(0, 1), (1, 2), (2, 3), (3, 0)];
     let exits = |e: usize| ins[ccw[e].0] && !ins[ccw[e].1];
     let mut out = Vec::new();
@@ -248,7 +220,6 @@ fn join(segs: Vec<Seg>) -> Vec<Loop> {
     let starts: HashMap<EdgeKey, usize> = segs.iter().enumerate().map(|(i, s)| (s.a, i)).collect();
     let mut used = vec![false; segs.len()];
     let mut loops = Vec::new();
-    // Walk open chains from their heads first, then the closed loops.
     let ends: std::collections::HashSet<EdgeKey> = segs.iter().map(|s| s.b).collect();
     let heads = (0..segs.len()).filter(|&i| !ends.contains(&segs[i].a));
     let order: Vec<usize> = heads.chain(0..segs.len()).collect();

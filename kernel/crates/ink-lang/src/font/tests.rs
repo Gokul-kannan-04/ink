@@ -1,14 +1,41 @@
-//! Fonts: what a glyph fills against an independent reference, every
-//! glyph of every vendored font built, text shaped as HarfBuzz shapes it,
-//! lettering-max's bound, and text params.
-
 use super::region::{Edge, filled};
 use super::*;
 static CORE: crate::Registry = crate::Registry::new(&[]);
 
-/// Character c's glyph in font s, as its cmap maps it.
+fn load(src: &str) -> R<Doc> {
+    Doc::load_str_in(&CORE, src, "t", std::path::Path::new("."), &[])
+}
+
+fn load_error(src: &str) -> String {
+    load(src).err().map(|e| e.message).unwrap_or_default()
+}
+
+fn spec(font: &str, axes: &[(&str, f64)]) -> Spec {
+    Spec { key: font.to_string(), axes: axes.iter().map(|(k, v)| (k.to_string(), *v)).collect() }
+}
+
+fn num(d: &Doc, n: &str) -> f64 {
+    match d.def(n) {
+        Some(Value::Field(f, _)) => d.g.as_const(*f).unwrap(),
+        v => panic!("{n}: {v:?}"),
+    }
+}
+
+fn nums(d: &Doc, n: &str) -> Vec<f64> {
+    let Some(Value::Vec(v)) = d.def(n) else { panic!("{n}") };
+    v.iter().map(|x| if let Value::Field(g, _) = x { d.g.as_const(*g).unwrap() } else { panic!() }).collect()
+}
+
+fn within_bound(b: &[f64], m: &[f64]) -> bool {
+    b[2] - b[0] <= m[0] && b[1] + 0.5 >= m[1] - 1e-12 && b[3] + 0.5 <= m[2] + 1e-12
+}
+
 fn gid(d: &mut Doc, s: &Spec, c: char) -> u16 {
     d.with_face(s, |f| Ok(f.glyph_index(c).expect("a glyph"))).unwrap()
+}
+
+fn polygon(p: &[P]) -> Vec<Edge> {
+    edges(&p.iter().map(|q| [q[0], q[1], 0.0]).collect::<Vec<_>>())
 }
 
 fn square(x0: f64, y0: f64, s: f64, ccw: bool) -> Vec<Edge> {
@@ -16,55 +43,44 @@ fn square(x0: f64, y0: f64, s: f64, ccw: bool) -> Vec<Edge> {
     if !ccw {
         p.reverse();
     }
-    (0..4).map(|i| Edge { a: p[i], b: p[(i + 1) % 4], bu: 0.0 }).collect()
+    polygon(&p)
 }
 
 fn loops_area(ls: &[Vec<Edge>]) -> f64 {
-    ls.iter().map(|l| area(&l.iter().map(|e| [e.a[0], e.a[1], e.bu]).collect::<Vec<_>>())).sum()
+    ls.iter().map(|l| area(&starts(l))).sum()
 }
 
 #[test]
 fn overlapping_loops_fill_their_union() {
-    // Two squares overlapping by a quarter: one outline, area 7/4.
     let u = filled(&[square(0.0, 0.0, 1.0, true), square(0.5, 0.5, 1.0, true)]);
     assert_eq!(u.len(), 1, "{u:?}");
     assert!((loops_area(&u) - 1.75).abs() < 1e-12, "{}", loops_area(&u));
-    // A square with a hole wound the other way: two loops, area 1 - 1/4.
     let h = filled(&[square(0.0, 0.0, 1.0, true), square(0.25, 0.25, 0.5, false)]);
     assert!(h.len() == 2 && (loops_area(&h) - 0.75).abs() < 1e-12, "{h:?}");
-    // The same hole wound as an outside is covered twice: filled.
     let f = filled(&[square(0.0, 0.0, 1.0, true), square(0.25, 0.25, 0.5, true)]);
     assert!(f.len() == 1 && (loops_area(&f) - 1.0).abs() < 1e-12, "{f:?}");
 }
 
 #[test]
 fn a_loop_crossing_itself_fills_both_lobes() {
-    // A bow tie: (0,0) (2,1) (2,0) (0,1), crossing at (1, 0.5). Its lobes
-    // wind opposite ways; nonzero fills both, as two simple loops.
-    let p = [[0.0, 0.0], [2.0, 1.0], [2.0, 0.0], [0.0, 1.0]];
-    let tie: Vec<Edge> = (0..4).map(|i| Edge { a: p[i], b: p[(i + 1) % 4], bu: 0.0 }).collect();
+    let tie = polygon(&[[0.0, 0.0], [2.0, 1.0], [2.0, 0.0], [0.0, 1.0]]);
     let f = filled(&[tie]);
     assert_eq!(f.len(), 2, "{f:?}");
     for l in &f {
-        let a = area(&l.iter().map(|e| [e.a[0], e.a[1], e.bu]).collect::<Vec<_>>());
+        let a = area(&starts(l));
         assert!((a - 0.5).abs() < 1e-12, "each lobe counter-clockwise, area 1/2: {a}");
     }
 }
 
 #[test]
 fn arcs_crossing_are_cut_where_they_meet() {
-    // Two discs of radius 1 (each two half-circle arcs), centres 1 apart:
-    // the union's area is 2 pi - (2 pi / 3 - sqrt(3) / 2).
     let disc = |cx: f64| vec![Edge { a: [cx + 1.0, 0.0], b: [cx - 1.0, 0.0], bu: 1.0 }, Edge { a: [cx - 1.0, 0.0], b: [cx + 1.0, 0.0], bu: 1.0 }];
     let u = filled(&[disc(0.0), disc(1.0)]);
     let want = 2.0 * std::f64::consts::PI - (2.0 * std::f64::consts::PI / 3.0 - 3f64.sqrt() / 2.0);
     assert!(u.len() == 1 && (loops_area(&u) - want).abs() < 1e-9, "{} {want}", loops_area(&u));
 }
 
-/// Glyph areas (em²) of skia-pathops' overlap removal (fontTools'
-/// DecomposingRecordingPen into pathops.Path.simplify(fix_winding=True),
-/// AreaPen), at the axes given: the variable fonts' glyphs overlap and
-/// cross themselves.
+// Areas (em^2) from skia-pathops / fontTools AreaPen.
 const REFERENCE: &[(&str, &[(&str, f64)], char, f64)] = &[
     ("sans", &[("wght", 400.0)], 'A', 0.172527),
     ("sans", &[("wght", 400.0)], 'B', 0.231041),
@@ -85,13 +101,12 @@ const REFERENCE: &[(&str, &[(&str, f64)], char, f64)] = &[
 
 #[test]
 fn a_glyph_fills_what_the_font_fills() {
-    let mut d = Doc::load_str_in(&CORE, "", "t", std::path::Path::new("."), &[]).unwrap();
+    let mut d = load("").unwrap();
     for (font, axes, c, want) in REFERENCE {
-        let s = Spec { key: font.to_string(), axes: axes.iter().map(|(k, v)| (k.to_string(), *v)).collect() };
+        let s = spec(font, axes);
         let id = gid(&mut d, &s, *c);
         let g = d.glyph_outline(&s, id).unwrap();
         let a: f64 = g.loops.iter().map(|l| area(l)).sum();
-        // The reference flattens curves to lines: within 0.1%.
         assert!((a - want).abs() < 1e-3 * want, "{font} {axes:?} {c}: {a} against {want}");
     }
 }
@@ -106,7 +121,7 @@ fn every_printable_glyph_of_every_vendored_font_is_a_profile() {
         };
         for a in axes {
             let src: String = format!("(def f (font \"{name}\" {a}))\n") + &(33..127).map(|c| format!("(def g{c} (glyph-2d f {c}))\n")).collect::<String>();
-            if let Err(e) = Doc::load_str_in(&CORE, &src, "t", std::path::Path::new("."), &[]) {
+            if let Err(e) = load(&src) {
                 panic!("{name} {a}: {}", e.message);
             }
         }
@@ -115,34 +130,23 @@ fn every_printable_glyph_of_every_vendored_font_is_a_profile() {
 
 #[test]
 fn kerning_and_metrics_are_the_fonts() {
-    // glyph-2d and glyph-metrics take a character's code: A V kerns closer,
-    // A A not; O has a hole; a space no ink. Fredoka bold condensed kerns v
-    // e by 0 (its -30 units' variation delta, +30 there, read from the pair
-    // set's start: from its records it was lost and v e kerned by -0.03).
     let src = "(def f (font \"sans\"))\n(def av (get (glyph-metrics f 65 86) \"kern\"))\n(def aa (get (glyph-metrics f 65 65) \"kern\"))\n\
                (def hole (len (get (glyph-metrics f 79) \"holes\")))\n(def space (get (glyph-metrics f 32) \"ink\"))\n\
                (def ve (get (glyph-metrics (font \"rounded\" (wght 700) (wdth 75)) 118 101) \"kern\"))\n\
                (def ve-default (get (glyph-metrics (font \"rounded\") 118 101) \"kern\"))\n\
                (def a-run (get (nth (nth (nth (nth (glyph-run f \"A\") 0) 0) 0) 1) \"box\"))\n(def a-code (get (glyph-metrics f 65) \"box\"))\n";
-    let d = Doc::load_str_in(&CORE, src, "t", std::path::Path::new("."), &[]).unwrap();
-    let num = |n: &str| match d.def(n) {
-        Some(Value::Field(f, _)) => d.g.as_const(*f).unwrap(),
-        v => panic!("{n}: {v:?}"),
-    };
+    let d = load(src).unwrap();
+    let num = |n: &str| num(&d, n);
     assert!(num("av") < -0.01 && num("aa") == 0.0, "A V kerns closer, A A not: {} {}", num("av"), num("aa"));
     assert!(num("hole") == 1.0 && num("space") == 0.0);
     assert_eq!((num("ve"), num("ve-default")), (0.0, -0.03));
-    let nums = |n: &str| -> Vec<f64> {
-        let Some(Value::Vec(v)) = d.def(n) else { panic!("{n}") };
-        v.iter().map(|x| if let Value::Field(g, _) = x { d.g.as_const(*g).unwrap() } else { panic!() }).collect()
-    };
-    assert_eq!(nums("a-run"), nums("a-code"), "code 65 is A, as glyph-run sets it");
+    assert_eq!(nums(&d, "a-run"), nums(&d, "a-code"), "code 65 is A, as glyph-run sets it");
 }
 
 #[test]
 fn a_line_is_shaped_as_harfbuzz_shapes_it() {
     let cases: serde_json::Value = serde_json::from_str(include_str!("shaped.json")).unwrap();
-    let mut d = Doc::load_str_in(&CORE, "", "t", std::path::Path::new("."), &[]).unwrap();
+    let mut d = load("").unwrap();
     for c in cases.as_array().unwrap() {
         let axes = c["axes"].as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.as_f64().unwrap())).collect();
         let s = Spec { key: c["font"].as_str().unwrap().to_string(), axes };
@@ -168,16 +172,126 @@ fn a_line_is_shaped_as_harfbuzz_shapes_it() {
 }
 
 #[test]
+fn a_line_runs_one_direction_or_is_refused() {
+    let mut d = load("").unwrap();
+    let s = spec("rounded", &[]);
+    let font = d.shaper(&s).unwrap();
+    let ids = |t: &str| shape::shape(&font, "rounded", t).map(|(p, _, _)| p.iter().map(|g| g.id).collect::<Vec<u16>>());
+    let mut glyphs = |t: &str| t.chars().map(|c| d.with_face(&s, |f| Ok(f.glyph_index(c).unwrap())).unwrap()).collect::<Vec<u16>>();
+    assert_eq!(ids("\u{5e9}\u{5dc}\u{5d5}\u{5dd}, \u{5d0}"), Ok(glyphs("\u{5d0} ,\u{5dd}\u{5d5}\u{5dc}\u{5e9}")));
+    assert_eq!(ids("Ab 12-3."), Ok(glyphs("Ab 12-3.")));
+    assert_eq!(shape::shape(&font, "rounded", "").map(|(p, a, n)| (p.len(), a, n)), Ok((0, 0.0, 0)));
+    let arabic = harfrust::Font::new(include_bytes!("testdata/arabic-context-stages.ttf").as_slice(), 0).unwrap();
+    let (placed, adv, n) = shape::shape(&arabic, "arabic", "\u{628}\u{62a}").unwrap();
+    assert_eq!((placed.iter().map(|g| (g.id, g.x, g.cluster)).collect::<Vec<_>>(), adv, n), (vec![(4, 0.0, 0), (1, 600.0, 1)], 1200.0, 2));
+    for (t, says) in [
+        ("abc \u{5e9}\u{5dc}\u{5d5}\u{5dd}", "(U+05E9)) and left to right ('a'"),
+        ("\u{5d3}\u{5d9}\u{5e8}\u{5d4} 12", "(U+05D3)) and left to right ('1'"),
+        ("\u{628}\u{662}", "(U+0628)) and left to right ('\u{662}'"),
+        ("ab\u{202e}cd", "holds U+202E, a control of the direction"),
+        ("ab\u{2029}cd", "holds U+2029, the end of a paragraph"),
+    ] {
+        let e = shape::shape(&font, "rounded", t).err().unwrap_or_default();
+        assert!(e.contains(says), "{t:?}: {e}");
+        assert!(!e.chars().any(|c| matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{2029}')), "{t:?}: {e:?}");
+    }
+    let sans = d.shaper(&spec("sans", &[])).unwrap();
+    let e = shape::shape(&sans, "sans", "\u{5e9}\u{5dc}\u{5d5}\u{5dd}").err().unwrap_or_default();
+    assert!(e.starts_with("font sans has no glyph for") && e.contains("(U+05"), "{e}");
+}
+
+#[test]
+fn a_line_runs_as_uax_9_orders_it() {
+    use bidi::Class::*;
+    use harfrust::Direction::{LeftToRight as Ltr, RightToLeft as Rtl};
+    for (c, k) in [
+        ('\u{7c0}', R),
+        ('\u{1e950}', R),
+        ('\u{10c80}', R),
+        ('\u{5d0}', R),
+        ('\u{61b}', AL),
+        ('\u{61f}', AL),
+        ('\u{640}', AL),
+        ('\u{b5}', L),
+        ('\u{211d}', L),
+        ('\u{2113}', L),
+        ('\u{bd}', ON),
+        ('\u{2460}', ON),
+        ('\u{66b}', AN),
+        ('\u{66c}', AN),
+        ('\u{661}', AN),
+        ('\u{66a}', ET),
+        ('\u{609}', ET),
+        ('\u{5b0}', NSM),
+        ('\u{200d}', BN),
+        ('\u{202e}', X),
+        ('\u{2029}', B),
+        ('a', L),
+        ('1', EN),
+    ] {
+        assert_eq!(bidi::class(c), k, "U+{:04X}", c as u32);
+    }
+    let dir = |t: &str| shape::direction(t).unwrap();
+    for (t, want) in [
+        ("A\u{5b0}", Ltr),
+        ("\u{661}\u{662}\u{66b}\u{663}\u{664}", Ltr),
+        ("\u{661}\u{66c}\u{660}\u{660}\u{660}", Ltr),
+        ("\u{665}\u{660}\u{66a}", Ltr),
+        ("12.5%", Ltr),
+        ("\u{61f}!", Rtl),
+        ("\u{61b}\u{61f}", Rtl),
+        ("\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{bd}", Rtl),
+        ("\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{2460} ", Rtl),
+        ("\u{7ca}\u{7cb}\u{7c1}\u{7c2}", Rtl),
+        ("\u{1e900}\u{1e922}\u{1e951}", Rtl),
+        ("\u{10c80}\u{10c81}", Rtl),
+    ] {
+        assert_eq!(dir(t), Ok(want), "{t:?}");
+    }
+    for (t, r, l) in [
+        ("A\u{61b}\u{61f}B", '\u{61b}', 'A'),
+        ("hello\u{61b}\u{61f} world", '\u{61b}', 'h'),
+        ("\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{b5}\u{b5}", '\u{5e9}', '\u{b5}'),
+        ("\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{211d}", '\u{5e9}', '\u{211d}'),
+        ("\u{661}+\u{662}", '+', '\u{661}'),
+        ("(\u{661})\u{662}", ')', '('),
+    ] {
+        assert_eq!(dir(t), Err((r, l)), "{t:?}");
+    }
+}
+
+#[test]
+fn a_pair_kerns_in_the_direction_it_runs() {
+    let gpos = harfrust::Font::new(include_bytes!("testdata/kern-gpos.ttf").as_slice(), 0).unwrap();
+    let drawn = |t: &str| shape::shape(&gpos, "kern-gpos", t).unwrap().0.iter().map(|g| (g.id, g.x)).collect::<Vec<_>>();
+    let (alef, bet, gimel) = (3, 4, 5);
+    assert_eq!(drawn("\u{5d0}\u{5d1}"), [(bet, 0.0), (alef, 500.0)]);
+    assert_eq!(drawn("\u{5d0}\u{5d2}"), [(gimel, 0.0), (alef, 530.0)]);
+    assert_eq!(drawn("\u{5d1}\u{5d0}"), [(alef, 0.0), (bet, 600.0)]);
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/font/testdata");
+    let kern = |f: &str, a: u32, b: u32| {
+        let src = format!("(def k (get (glyph-metrics (font \"{f}.ttf\") {a} {b}) \"kern\"))\n");
+        let d = Doc::load_str_in(&CORE, &src, "t", &dir, &[]).unwrap_or_else(|e| panic!("{f} {a} {b}: {}", e.message));
+        num(&d, "k")
+    };
+    assert_eq!(kern("kern-gpos", 97, 98), -0.05);
+    assert_eq!(kern("kern-gpos", 0x5d0, 0x5d1), -0.1);
+    assert_eq!(kern("kern-gpos", 0x5d0, 0x5d2), -0.07);
+    assert_eq!(kern("kern-gpos", 0x5d1, 0x5d0), 0.0);
+    assert_eq!(kern("kern-gpos", 0x5d0, 97), 0.0);
+    assert_eq!(kern("kern-gpos", 97, 0x5d0), 0.0);
+    assert_eq!(kern("kern-legacy", 97, 98), -0.03);
+    let d = load("(def ff (get (glyph-metrics (font \"serif\" (wght 300)) 102 102) \"kern\"))\n").unwrap();
+    assert_eq!(num(&d, "ff"), 0.0);
+}
+
+#[test]
 fn lettering_sets_ligatures_and_accents_as_the_font_does() {
-    // office in Lexend is o, the ffi ligature, c, e: four glyphs. naive
-    // with its i's diaeresis typed composed or as i + U+0308 sets the same
-    // in Fredoka bold condensed, five glyphs, its v one i's advance (251
-    // units) past its ï (HarfBuzz's positions: 0, 497, 998, 1249, 1753).
     let src = "(import \"std\")\n(def office (len (nth (lettering \"office\" (font \"sans\") 7) 2)))\n\
                (def F (font \"rounded\" (wght 700) (wdth 75)))\n(def k (/ 1 (get F \"cap-height\")))\n\
                (fn xs (t) (map (lambda (g) (/ (- (nth g 1) (nth (nth (nth (lettering-styled t F 1 0 1 0) 2) 0) 1)) k)) (nth (lettering-styled t F 1 0 1 0) 2)))\n\
                (def composed (xs \"na\u{ef}ve\"))\n(def combining (xs \"nai\u{308}ve\"))\n";
-    let d = Doc::load_str_in(&CORE, src, "t", std::path::Path::new("."), &[]).unwrap();
+    let d = load(src).unwrap();
     let nums = |n: &str| -> Vec<f64> {
         match d.def(n) {
             Some(Value::Field(f, _)) => vec![d.g.as_const(*f).unwrap()],
@@ -192,10 +306,6 @@ fn lettering_sets_ligatures_and_accents_as_the_font_does() {
 
 #[test]
 fn lettering_max_bounds_every_line_its_characters_make() {
-    // Lines of up to 6 characters drawn from each set (ligatures, accents,
-    // a script's joining forms among them), at three trackings: each one's
-    // box within the bound, its width and how far it reaches below and
-    // above the baseline (y = -h/2 for one line of cap height h = 1).
     let sets = [("sans", "office AVTWayfl\u{ef}\u{e9}"), ("script", "Grace Lovelaffi\u{eb}"), ("serif", "affluent Zo\u{eb}"), ("rounded", "office na\u{ef}veQ")];
     let mut seed = 12345u64;
     let mut next = |n: usize| {
@@ -217,34 +327,26 @@ fn lettering_max_bounds_every_line_its_characters_make() {
                 lines.push((ti, i, line));
             }
         }
-        let d = Doc::load_str_in(&CORE, &src, "t", std::path::Path::new("."), &[]).unwrap_or_else(|e| panic!("{font}: {}", e.message));
-        let v = |n: &str| -> Vec<f64> {
-            let Some(Value::Vec(v)) = d.def(n) else { panic!("{n}") };
-            v.iter().map(|x| if let Value::Field(f, _) = x { d.g.as_const(*f).unwrap() } else { panic!() }).collect()
-        };
+        let d = load(&src).unwrap_or_else(|e| panic!("{font}: {}", e.message));
         for (ti, i, line) in lines {
-            let (m, b) = (v(&format!("m{ti}")), v(&format!("b{ti}x{i}")));
-            // The bound is tight below and above (the same glyph's box):
-            // within float rounding of moving it down 0.5.
-            let ok = b[2] - b[0] <= m[0] && b[1] + 0.5 >= m[1] - 1e-12 && b[3] + 0.5 <= m[2] + 1e-12;
-            assert!(ok, "{font} {line:?} tracking #{ti}: box {b:?} outside the bound {m:?}");
+            let (m, b) = (nums(&d, &format!("m{ti}")), nums(&d, &format!("b{ti}x{i}")));
+            assert!(within_bound(&b, &m), "{font} {line:?} tracking #{ti}: box {b:?} outside the bound {m:?}");
         }
     }
 }
 
 #[test]
 fn lettering_max_refuses_what_it_cannot_bound() {
-    let e = |src: &str| Doc::load_str_in(&CORE, src, "t", std::path::Path::new("."), &[]).err().map(|e| e.message).unwrap_or_default();
+    let e = load_error;
     let m = e("(import \"std\")\n(def m (lettering-max \"ae\u{301}\" 4 (font \"sans\") 1 0))");
     assert!(m.contains("U+0301") && m.contains("combining mark"), "{m}");
-    // U+01C4 (DŽ) Lexend splits into D and Ž before it sets them.
     let m = e("(import \"std\")\n(def m (lettering-max \"a\u{1c4}\" 4 (font \"sans\") 1 0))");
     assert!(m.contains("(U+01C4) sets as 2 glyphs"), "{m}");
 }
 
 #[test]
 fn a_missing_glyph_and_axis_are_errors_naming_them() {
-    let e = |src: &str| Doc::load_str_in(&CORE, src, "t", std::path::Path::new("."), &[]).err().map(|e| e.message).unwrap_or_default();
+    let e = load_error;
     assert!(e("(def g (glyph-2d (font \"sans\") 20013))").contains("has no glyph for '中' (U+4E2D)"));
     assert!(e("(def f (font \"script\" (wght 700)))").contains("has no axis 'wght'"));
     assert!(e("(def f (font \"sans\" (wght 1000)))").contains("runs from 100 to 900"));
@@ -271,32 +373,19 @@ fn a_text_param_is_its_value_and_refuses_what_it_does_not_allow() {
 
 #[test]
 fn an_advance_is_the_fonts_at_its_axes() {
-    // fontTools' instancer at (wght 700) (wdth 75): i and ï 251 units, H
-    // 554 (at the default axes 215, 187 and 699). An advance changed by
-    // the axes twice set ï 28 units wider than i ("nai ve").
+    // Expected advances from fontTools instancer at (wght 700) (wdth 75).
     let src = "(def f (font \"rounded\" (wght 700) (wdth 75)))\n\
                (def i (get (glyph-metrics f 105) \"advance\"))\n(def iu (get (glyph-metrics f 239) \"advance\"))\n(def h (get (glyph-metrics f 72) \"advance\"))\n";
-    let d = Doc::load_str_in(&CORE, src, "t", std::path::Path::new("."), &[]).unwrap();
-    let num = |n: &str| match d.def(n) {
-        Some(Value::Field(f, _)) => d.g.as_const(*f).unwrap(),
-        v => panic!("{n}: {v:?}"),
-    };
-    assert_eq!([num("i"), num("iu"), num("h")], [0.251, 0.251, 0.554]);
+    let d = load(src).unwrap();
+    assert_eq!([num(&d, "i"), num(&d, "iu"), num(&d, "h")], [0.251, 0.251, 0.554]);
 }
 
 #[test]
 fn a_glyphs_box_holds_its_outline() {
-    // Each glyph's box (glyph-metrics) against its glyph: its edges, walked
-    // in steps of a thousandth, inside it and reaching to within 1e-6 em of
-    // each side, and its field outside (not below 0) on each side, at 2001
-    // points along it and where the walk came nearest it. A box of samples,
-    // 16 to an arc, left an e's arc 1.4e-6 em outside it (Lexend); one of
-    // the arcs' extremes in floats, drawn apart from the polygon, left
-    // Lexend Black's G inside the field 2e-17 em past its right side.
-    let mut d = Doc::load_str_in(&CORE, "", "t", std::path::Path::new("."), &[]).unwrap();
-    let ctx = ink_core::eval::Ctx::new(0.0, vec![0.0; 256]); // its outlines' allowances, at 0
-    for (font, axes) in [("sans", vec![]), ("sans", vec![("wght".to_string(), 900.0)]), ("script", vec![])] {
-        let s = Spec { key: font.to_string(), axes };
+    let mut d = load("").unwrap();
+    let ctx = ink_core::eval::Ctx::new(0.0, vec![0.0; 256]);
+    for (font, axes) in [("sans", &[][..]), ("sans", &[("wght", 900.0)]), ("script", &[])] {
+        let s = spec(font, axes);
         for c in "AGOQRSaegos@&8".chars() {
             let code = gid(&mut d, &s, c);
             let g = d.glyph_outline(&s, code).unwrap();
@@ -304,8 +393,6 @@ fn a_glyphs_box_holds_its_outline() {
             let b: Vec<f64> = m.value()["box"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
             let Value::Field(f, _) = d.glyph_2d(&s, code).unwrap() else { panic!() };
             let tape = Tape::new(&d.g, f);
-            // The walk's extremes per side (x low, y low, x high, y high),
-            // each with where it is.
             let mut ext = [(f64::MAX, [0.0; 2]), (f64::MAX, [0.0; 2]), (f64::MIN, [0.0; 2]), (f64::MIN, [0.0; 2])];
             for l in &g.loops {
                 for (i, p) in l.iter().enumerate() {
@@ -339,7 +426,6 @@ fn a_glyphs_box_holds_its_outline() {
                 let (axis, x) = (k % 2, ext[k].0);
                 let (inside, near) = if k < 2 { (b[k] <= x, x - b[k]) } else { (x <= b[k], b[k] - x) };
                 assert!(inside && near < 1e-6, "{font} {c}: box {b:?}, outline reaches {x} on side {k}");
-                // On the side: the point beside the extreme, and 2001 along.
                 let other = 1 - axis;
                 let along = (0..=2000).map(|i| b[other] + (b[other + 2] - b[other]) * i as f64 / 2000.0).chain([ext[k].1[other]]);
                 for t in along {
@@ -355,10 +441,6 @@ fn a_glyphs_box_holds_its_outline() {
 
 #[test]
 fn a_case_not_allowed_is_recorded_why_not_refused() {
-    // A declared case (Given::case, by its place) its param does not allow
-    // at the params given is recorded as the param's refusal, typed, and
-    // the load stops there, before anything reads the text; the same text
-    // given from outside is refused.
     let src = "(param maxlen 1)\n(param name \"A\" (chars \"AB\") (len 1 maxlen) (cases \"AA\" \"C\"))\n(def first (nth (char-codes name) 5))\n";
     let load = |o: &[(String, Given)]| Doc::load_str_in(&CORE, src, "t", std::path::Path::new("."), o);
     let d = load(&[("name".into(), Given::case(0))]).unwrap();
@@ -370,20 +452,11 @@ fn a_case_not_allowed_is_recorded_why_not_refused() {
 
 #[test]
 fn a_drawn_box_holds_the_glyph_built() {
-    // lettering-max reads each glyph's box from its contours as drawn,
-    // not from the polygon built of the region they fill: that box holds
-    // the built one, for every character from space to ÿ in each vendored
-    // font, at its axes' ends.
-    let mut d = Doc::load_str_in(&CORE, "", "t", std::path::Path::new("."), &[]).unwrap();
-    let fonts = [
-        ("sans", vec![("wght", 100.0)]),
-        ("sans", vec![("wght", 900.0)]),
-        ("serif", vec![("wght", 900.0)]),
-        ("rounded", vec![("wght", 700.0), ("wdth", 75.0)]),
-        ("script", vec![]),
-    ];
+    let mut d = load("").unwrap();
+    let fonts: [(&str, &[(&str, f64)]); 5] =
+        [("sans", &[("wght", 100.0)]), ("sans", &[("wght", 900.0)]), ("serif", &[("wght", 900.0)]), ("rounded", &[("wght", 700.0), ("wdth", 75.0)]), ("script", &[])];
     for (font, axes) in fonts {
-        let s = Spec { key: font.to_string(), axes: axes.iter().map(|(k, v)| (k.to_string(), *v)).collect() };
+        let s = spec(font, axes);
         for c in (33u32..0x100).filter_map(char::from_u32) {
             let Some(g) = d.with_face(&s, |f| Ok(f.glyph_index(c))).unwrap() else { continue };
             let m = d.metrics_json(&s, g).unwrap();
@@ -398,18 +471,7 @@ fn a_drawn_box_holds_the_glyph_built() {
     }
 }
 
-/// Crafted fonts (testdata, from make-fonts.py, make-fonts-2.py and
-/// make-fonts-3.py) that a bound on every line of some characters must
-/// hold for or refuse: each font, its axes, the characters, how many, and
-/// a line of them. Substitutions reaching glyphs no character maps to (a
-/// required feature of any tag, feature variations, lookups across
-/// stages, contexts calling contexts, splits and ligatures), positioning
-/// repeated by contexts, Apple tables, axis mappings (avar 1.1 and 2),
-/// advances and deltas past 16 bits, fractional deltas and coordinates,
-/// GDEF and HVAR versions, layout formats with 24-bit offsets, a glyph
-/// 20 em tall, scripts with their own shapers, deltas and advances past
-/// f32's whole numbers. Last, what a refusal says,
-/// where lettering-max refuses.
+// Crafted fonts in testdata/ (make-fonts*.py).
 const REPRODUCERS: &[(&str, &str, &str, usize, &str, Option<&str>)] = &[
     ("arabic-context-stages", "", "\u{628}\u{62a}", 2, "\u{628}\u{62a}", Some("its own shaping rules")),
     ("arabic-context-stages2", "", "\u{628}\u{62a}", 2, "\u{628}\u{62a}", Some("its own shaping rules")),
@@ -461,25 +523,17 @@ const REPRODUCERS: &[(&str, &str, &str, usize, &str, Option<&str>)] = &[
 
 #[test]
 fn every_crafted_font_is_bounded_or_refused() {
-    // Each line's box within lettering-max's bound (cap height 1, so the
-    // baseline is at -1/2), or lettering-max refused, saying why and to
-    // name the texts as cases. The line itself is set either way.
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/font/testdata");
     for &(f, axes, chars, n, text, refused) in REPRODUCERS {
         let font = format!("(import \"std\")\n(def F (font \"{f}.ttf\" {axes}))\n");
         let line = format!("{font}(def b (lettering-box (lettering-styled \"{text}\" F 1 0 1 0)))\n");
         let d = Doc::load_str_in(&CORE, &line, "t", &dir, &[]).unwrap_or_else(|e| panic!("{f}: the line is not set: {}", e.message));
-        let v = |d: &Doc, n: &str| -> Vec<f64> {
-            let Some(Value::Vec(v)) = d.def(n) else { panic!("{n}") };
-            v.iter().map(|x| if let Value::Field(g, _) = x { d.g.as_const(*g).unwrap() } else { panic!() }).collect()
-        };
-        let b = v(&d, "b");
+        let b = nums(&d, "b");
         match Doc::load_str_in(&CORE, &format!("{font}(def m (lettering-max \"{chars}\" {n} F 1 0))\n"), "t", &dir, &[]) {
             Ok(dm) => {
                 assert!(refused.is_none(), "{f}: bounded, not refused ({refused:?})");
-                let m = v(&dm, "m");
-                let ok = b[2] - b[0] <= m[0] && b[1] + 0.5 >= m[1] - 1e-12 && b[3] + 0.5 <= m[2] + 1e-12;
-                assert!(ok, "{f} {text:?}: box {b:?} outside the bound {m:?}");
+                let m = nums(&dm, "m");
+                assert!(within_bound(&b, &m), "{f} {text:?}: box {b:?} outside the bound {m:?}");
             }
             Err(e) => {
                 let why = refused.unwrap_or_else(|| panic!("{f}: refused: {}", e.message));
@@ -489,8 +543,6 @@ fn every_crafted_font_is_bounded_or_refused() {
     }
 }
 
-/// The instances the outline snapshot covers: each vendored font at its
-/// axes' corners and between them.
 const SNAPSHOT: &[(&str, &[(&str, f64)])] = &[
     ("sans", &[("wght", 100.0)]),
     ("sans", &[("wght", 400.0)]),
@@ -509,8 +561,6 @@ const SNAPSHOT: &[(&str, &[(&str, f64)])] = &[
     ("script", &[]),
 ];
 
-/// FNV-1a over an outline's contours: their count, each one's segments,
-/// each segment's points' exact bits.
 fn outline_hash(o: &Outline) -> u32 {
     let mut h: u64 = 0xcbf29ce484222325;
     let mut eat = |v: u64| {
@@ -532,28 +582,6 @@ fn outline_hash(o: &Outline) -> u32 {
     (h ^ (h >> 32)) as u32
 }
 
-/// Each snapshot instance: its line metrics as (font ...) gives them, and
-/// every glyph's outline hash, one line each.
-fn snapshot_lines() -> Vec<String> {
-    let mut out = Vec::new();
-    for (font, axes) in SNAPSHOT {
-        let a: Vec<String> = axes.iter().map(|(k, v)| format!("({k} {v})")).collect();
-        let d = Doc::load_str_in(&CORE, &format!("(def f (font \"{font}\" {}))", a.join(" ")), "t", std::path::Path::new("."), &[]).unwrap();
-        let Some(Value::Data(f)) = d.def("f") else { panic!() };
-        let m: Vec<String> = ["ascender", "descender", "line-gap", "cap-height", "x-height"].iter().map(|k| format!("{}", f.value()[k])).collect();
-        let s = Spec { key: font.to_string(), axes: axes.iter().map(|(k, v)| (k.to_string(), *v)).collect() };
-        let mut d = d;
-        let hashes: Vec<String> = (0..glyph_count(&mut d, &s)).map(|g| format!("{:08x}", outline_hash(&drawn_outline(&mut d, &s, g)))).collect();
-        let name = format!("{font}{}", axes.iter().map(|(k, v)| format!(" {k}={v}")).collect::<String>());
-        out.push(format!("{name}|{}|{}", m.join(" "), hashes.join(" ")));
-    }
-    out
-}
-
-fn glyph_count(d: &mut Doc, s: &Spec) -> u16 {
-    d.with_face(s, |f| Ok(f.number_of_glyphs())).unwrap()
-}
-
 fn drawn_outline(d: &mut Doc, s: &Spec, g: u16) -> Outline {
     d.with_face(s, |f| {
         let mut o = Outline::default();
@@ -565,16 +593,24 @@ fn drawn_outline(d: &mut Doc, s: &Spec, g: u16) -> Outline {
 
 #[test]
 fn every_vendored_outline_is_as_it_was() {
-    // Every glyph of each vendored font, against how ink drew it when it
-    // read fonts with ttf-parser 0.25.1 (testdata/outlines.txt): the same
-    // line metrics everywhere, and the same points (exact bits) at each
-    // font's default and the instances listed. Elsewhere the variations'
-    // deltas are summed in another order, so a point may move by a few
-    // thousandths of a unit (outline_points_are_within_rounding).
+    // Baseline snapshot captured with ttf-parser 0.25.1 (testdata/outlines.txt).
     let exact = ["sans wght=100", "sans wght=400", "sans wght=900", "serif wght=100", "rounded wght=300 wdth=100", "script"];
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/font/testdata/outlines.txt");
     let want: Vec<String> = std::fs::read_to_string(path).unwrap().lines().filter(|l| !l.starts_with('#')).map(String::from).collect();
-    let got = snapshot_lines();
+    let got: Vec<String> = SNAPSHOT
+        .iter()
+        .map(|(font, axes)| {
+            let a: Vec<String> = axes.iter().map(|(k, v)| format!("({k} {v})")).collect();
+            let mut d = load(&format!("(def f (font \"{font}\" {}))", a.join(" "))).unwrap();
+            let Some(Value::Data(f)) = d.def("f") else { panic!() };
+            let m: Vec<String> = ["ascender", "descender", "line-gap", "cap-height", "x-height"].iter().map(|k| format!("{}", f.value()[k])).collect();
+            let s = spec(font, axes);
+            let n = d.with_face(&s, |f| Ok(f.number_of_glyphs())).unwrap();
+            let hashes: Vec<String> = (0..n).map(|g| format!("{:08x}", outline_hash(&drawn_outline(&mut d, &s, g)))).collect();
+            let name = format!("{font}{}", axes.iter().map(|(k, v)| format!(" {k}={v}")).collect::<String>());
+            format!("{name}|{}|{}", m.join(" "), hashes.join(" "))
+        })
+        .collect();
     assert_eq!(want.len(), got.len());
     for (w, g) in want.iter().zip(&got) {
         let (wp, gp): (Vec<&str>, Vec<&str>) = (w.split('|').collect(), g.split('|').collect());
@@ -589,15 +625,10 @@ fn every_vendored_outline_is_as_it_was() {
 
 #[test]
 fn outline_points_are_within_rounding() {
-    // Each digit and letter of each vendored font, at each instance where
-    // some glyph is drawn otherwise than ttf-parser drew it: the same
-    // contours and segments, each point within 0.003 units of its
-    // (testdata/outline-points.txt, kept to 1/1000 unit: 0.0035 in all).
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/font/testdata/outline-points.txt");
-    let mut d = Doc::load_str_in(&CORE, "", "t", std::path::Path::new("."), &[]).unwrap();
+    let mut d = load("").unwrap();
     let (mut worst, mut n) = (0.0f64, 0);
     for line in std::fs::read_to_string(path).unwrap().lines().filter(|l| !l.starts_with('#')) {
-        // "sans wght=650 A=<outline>": the font, its axes, the character.
         let mut toks = line.splitn(2, ' ');
         let font = toks.next().unwrap();
         let mut rest = toks.next().unwrap();
@@ -641,4 +672,61 @@ fn outline_points_are_within_rounding() {
     }
     assert!(n > 800, "{n} contours read");
     eprintln!("outline points within {worst} units of ttf-parser's over {n} contours");
+}
+
+#[test]
+fn outline_edge_pruning_keeps_exact_field() {
+    use ink_core::eval::{eval_grads, eval_interval, eval_points};
+    use ink_core::interval::I;
+    use ink_core::tape::{BOTH, Op, Tape};
+
+    let mut d = load("").unwrap();
+    let s = spec("sans", &[("wght", 500.0)]);
+    for (c, max_avg, max_peak) in [('O', 80.0, 100usize), ('S', 180.0, 350usize)] {
+        let id = gid(&mut d, &s, c);
+        let g = d.glyph_outline(&s, id).unwrap();
+        let Value::Field(f, _) = d.glyph_2d(&s, id).unwrap() else { panic!() };
+        let ctx = d.ctx(&[], 0.0).unwrap();
+        let t = Tape::new(&d.g, f);
+        let lips = t.ssa.iter().filter(|ins| matches!(ins.op, Op::Lipschitz)).count();
+        assert!(lips <= g.loops.len(), "glyph '{c}' has {lips} Lipschitz ops across {} loops", g.loops.len());
+
+        let lp = &g.loops[0];
+        let mut sum_kept = 0usize;
+        let mut peak_kept = 0usize;
+        for (idx, p) in lp.iter().enumerate() {
+            let r = 0.025;
+            let b = [I::new(p[0] - r, p[0] + r), I::new(p[1] - r, p[1] + r), I::new(-1.0, 1.0)];
+            let mut ch = vec![BOTH; t.len()];
+            let bound = eval_interval(&t, &ctx, b, Some(&mut ch));
+            let sub = t.simplify(&ch);
+            sum_kept += sub.len();
+            peak_kept = peak_kept.max(sub.len());
+            if idx % 4 == 0 {
+                let mut pts = Vec::with_capacity(9);
+                for ix in 0..3 {
+                    for iy in 0..3 {
+                        let px = b[0].lo + (b[0].hi - b[0].lo) * (ix as f64 / 2.0);
+                        let py = b[1].lo + (b[1].hi - b[1].lo) * (iy as f64 / 2.0);
+                        pts.push([px, py, 0.0]);
+                    }
+                }
+                let (mut va, mut vb) = (Vec::new(), Vec::new());
+                eval_points(&t, &ctx, &pts, &mut va);
+                eval_points(&sub, &ctx, &pts, &mut vb);
+                let ga = eval_grads(&t, &ctx, &pts);
+                let gb = eval_grads(&sub, &ctx, &pts);
+                for k in 0..pts.len() {
+                    assert!(bound.contains(va[k]), "glyph '{c}' bound {bound:?} missed {}", va[k]);
+                    assert_eq!(va[k].to_bits(), vb[k].to_bits(), "glyph '{c}' point mismatch at {:?}", pts[k]);
+                    for j in 0..4 {
+                        assert!((ga[k][j] - gb[k][j]).abs() <= 1e-12, "glyph '{c}' grad mismatch at {:?}", pts[k]);
+                    }
+                }
+            }
+        }
+        let avg = sum_kept as f64 / lp.len() as f64;
+        assert!(avg < max_avg, "glyph '{c}' avg_kept={avg:.1} >= {max_avg}");
+        assert!(peak_kept < max_peak, "glyph '{c}' peak_kept={peak_kept} >= {max_peak}");
+    }
 }

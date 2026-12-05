@@ -1,19 +1,3 @@
-//! The dynamics package: the world's `(gravity gx gy gz)`, loads on what
-//! the root places (`(load NAME PATH (force ..) (torque ..) (at FRAME))`),
-//! the effort each actuator (a joint with `(effort-limits LO HI)`) supplies
-//! along the written motion, and the reaction a path's bodies get from the
-//! rest of the model (`(reaction PATH [FRAME])`, a value claims read), and
-//! the tensions of relations' couplings (`(tension A B)`: couple.rs), by
-//! inverse dynamics (model.rs). Each actuator placed under the root
-//! assembly of a file that declares gravity is claimed,
-//! `effort-limits:PATH`: its effort, a value this package provides at each
-//! moment (a param no file writes), within its limits. Answers are
-//! estimates: the masses are measured, and a motion is sampled at steps
-//! chosen from it; but an effort claim on a mechanism model/bounded.rs
-//! covers is bounded over every moment of each step it settles.
-//! It depends on core, kernel, language and ink-carried (std's carried
-//! description), never on another package (../kernel/docs/CORE.md).
-
 #[cfg(test)]
 mod answers;
 mod clause;
@@ -46,18 +30,20 @@ pub use self::model::riding;
 pub use self::model::*;
 pub use self::package::{Gravity, NOT_CHECKED, gravity, no_gravity, not_checked};
 pub(crate) use self::providers::{Sprung, spring_effort, spring_steps, with_springs};
-pub use self::reactions::{Divided, divided, placement_at, reaction, reaction_bound, reaction_in, reaction_moves};
+pub use self::reactions::{Divided, divided, placement_at, reaction, reaction_band, reaction_bound, reaction_in, reaction_moves, reaction_rounding};
 pub use self::simulation::{Command, Following, Simulated, Springs, simulation};
 pub use self::supports::{sits_on, supports_floating, supports_near};
 pub use ink_core::eval::Ctx;
 use ink_core::graph::NodeId;
+pub use ink_core::interval::{add_up, sum_up};
 use ink_lang::InkError;
 
 type R<T> = Result<T, InkError>;
 type V3 = [f64; 3];
 
-/// A field's node and an evaluation's context, for one who reads a drive's rate (`drive_rate`).
 pub type Rate = NodeId;
 
-/// The package.
 pub struct Dynamics;
+
+// `code()` (build.rs), last so it hashes the rest of the crate.
+include!(concat!(env!("OUT_DIR"), "/code.rs"));

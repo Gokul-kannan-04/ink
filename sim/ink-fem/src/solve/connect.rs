@@ -1,23 +1,18 @@
-//! Step 5: the pieces the cells join into (`connect`): an anchor on each, the
-//! cells kept, and what leaves the study incomplete.
-
-use crate::cells::{K, MIN_FRACTION, face_neighbours, place};
+use crate::cells::{K, MIN_FRACTION, cell_box, face_neighbours, place, rounded};
 use crate::occupancy::at_xi;
-use crate::report::Incomplete;
+use crate::report::{Actor, HeldIssue, Incomplete, Warning};
 use crate::surface::{KeptPiece, enclosed_apart};
 use crate::{Boundary, RegionSel};
 use ink_core::{V3, interval};
 use ink_kernel::mesh::find;
 
-use super::held::HeldCells;
+use super::held::{HeldCells, ThinLip};
 use super::holds::Holds;
 use super::settle::Cells;
 use super::study::Study;
 
-/// The cells' pieces: which cells are kept (on a piece something holds),
-/// what was dropped, and what the study cannot settle or must say.
+#[derive(Clone)]
 pub(super) struct Pieces {
-    /// The nodes joined into pieces (`find`).
     pub(super) parent: Vec<u32>,
     /// Pieces nothing holds, solved as insulated (transient heat).
     pub(super) insulated: std::collections::HashSet<u32>,
@@ -26,16 +21,13 @@ pub(super) struct Pieces {
     pub(super) dropped_volume: f64,
     pub(super) dropped_at: Option<V3>,
     pub(super) incomplete: Vec<Incomplete>,
-    /// Each fix that duplicates a mirror's hold on its cut.
     pub(super) duplicate_cut: Vec<bool>,
-    /// What the study says of lips nothing acts on (`thin_lip`).
-    pub(super) idle: Vec<String>,
-    pub(super) insulated_notes: Vec<String>,
+    pub(super) idle: Vec<Warning>,
+    pub(super) insulated_notes: Vec<(f64, V3)>,
 }
 
-#[allow(clippy::type_complexity)]
-pub(super) fn connect(st: &Study, cells: &Cells, holds: &Holds, held: &HeldCells, missed_at: Option<([i64; 3], V3, String)>) -> Pieces {
-    let Study { s, ctx, ndof, ref mirrors, ref grid, ref xis, .. } = *st;
+pub(super) fn connect(st: &Study, cells: &Cells, holds: &Holds, held: &HeldCells, missed_at: Option<(V3, String)>) -> Pieces {
+    let Study { s, ctx, ndof, ref mirrors, ref grid, .. } = *st;
     let Cells { ref classified, ref cell_nodes, ref node_idx, ref hang, .. } = *cells;
     let slivers_left = &cells.slivers.left;
     let Holds { ref clamps, ref film_points, .. } = *holds;
@@ -43,10 +35,8 @@ pub(super) fn connect(st: &Study, cells: &Cells, holds: &Holds, held: &HeldCells
     let (thin_lip, absorbed_note) = (held.thin_lip.clone(), held.absorbed_note.clone());
     let classified_at = |idx: [i64; 3]| cells.classified_at(st, idx);
 
-    // Test the actual intersection with each mirror's material trace,
-    // including a fix covering only part of it. A volume hold extruded
-    // across the cut (e.g. an end clamp) stays a physical end restraint.
-    // A normal contact, in contrast, holds the surface itself.
+    // A fix duplicates a mirror where it meets the mirror's material trace; a volume hold extruded across
+    // the cut stays a physical end restraint, while a normal contact holds the surface itself.
     let mut duplicate_cut = vec![false; s.fixes.len()];
     for &(axis, at) in mirrors {
         let cut_cells: std::collections::HashSet<_> = clamps.iter().filter(|cl| s.fixes[cl.fix].boundary == Boundary::Mirror { axis, at }).map(|cl| cl.cell).collect();
@@ -56,7 +46,7 @@ pub(super) fn connect(st: &Study, cells: &Cells, holds: &Holds, held: &HeldCells
                 continue;
             }
             let (ctr, size) = place(grid, &classified[cl.cell]);
-            let mut face = std::array::from_fn(|a| interval::I::new(ctr[a] - 0.5 * size, ctr[a] + 0.5 * size));
+            let mut face = cell_box(ctr, size);
             face[axis] = interval::I::point(at);
             duplicate_cut[cl.fix] = match &fx.region {
                 RegionSel::Field(t) => (fx.normal || t.space_read()[axis]) && fx.region.touches_plane(ctx, face),
@@ -65,17 +55,10 @@ pub(super) fn connect(st: &Study, cells: &Cells, holds: &Holds, held: &HeldCells
         }
     }
 
-    // 5. A steady solution needs an anchor on each piece. In transient heat,
-    // initial temperature and heat capacity determine an insulated piece's
-    // temperature too. Keep it before distributing any source over the part.
-    // A modal study with no fix keeps every piece: each is free, its rigid
-    // motions projected out of the modes (`rigid`). One with fixes drops a
-    // piece none holds, as a static study does, and its claims are not
-    // settled: a part cut from its supports by a gap would otherwise ring
-    // at its free modes, far over its supported ones.
+    // A steady solve needs an anchor on each piece. Transient heat (capacity fixes an insulated piece's
+    // temperature) and fix-free modal studies (rigid modes projected out) keep free pieces.
     let keep_free = s.transient.is_some() || s.modes > 0 && s.fixes.is_empty();
     let mut parent: Vec<u32> = (0..node_idx.len() as u32).collect();
-    // A hanging node joins what it hangs on.
     let hung = hang.iter().map(|(n, m)| std::iter::once(*n).chain(m.iter().map(|x| x.0)).collect::<Vec<u32>>());
     for nodes in cell_nodes.iter().map(|n| n.to_vec()).chain(hung) {
         let r0 = find(&mut parent, nodes[0]);
@@ -95,38 +78,26 @@ pub(super) fn connect(st: &Study, cells: &Cells, holds: &Holds, held: &HeldCells
     let multiple = if keep_free { parent.iter().enumerate().filter(|(i, p)| *i == **p as usize).nth(1).is_some() } else { anchored.iter().filter(|v| **v).nth(1).is_some() };
     let mut kept = std::collections::BTreeMap::<u32, KeptPiece>::new();
     let mut incomplete: Vec<Incomplete> = shared_hold.map(|(fixes, at)| Incomplete::SharedHold { fixes, at }).into_iter().collect();
-    // (A study with a lip the cells cannot carry, or free slivers held with
-    // a fix, where something acts on the lip's face, reads what acts there
-    // wrong: its claims are not settled, not only told. A bar held to a
-    // millionth short of a cell's plane and pulled on its end, its last
-    // 0.004 mm beyond the plane, read 0.00067 N mm for 0.0064 with a band of
-    // 0.0019, and its claim held. Where nothing acts on it, the study says
-    // the lip is there: `idle`.)
-    let idle: Vec<String> = match thin_lip {
-        Some((lip, Some(_))) => {
+    // A lip the cells cannot carry reads whatever acts on it wrong, so an acted lip leaves the study
+    // incomplete (a bar read 0.00067 N mm for 0.0064 and its claim held); an idle one is only warned.
+    let idle: Vec<Warning> = match thin_lip {
+        Some(ThinLip::Acted(lip)) => {
             incomplete.extend(std::iter::once(lip).chain(absorbed_note).map(Incomplete::Held));
             Vec::new()
         }
-        Some((lip, None)) => std::iter::once(lip).chain(absorbed_note).collect(),
-        None => absorbed_note.into_iter().collect(),
+        Some(ThinLip::Idle { fix, thin, at, area, limit, two_cells, held_by }) => {
+            std::iter::once(Warning::IdleLip { fix, thin, at, area, limit, two_cells, held_by }).chain(absorbed_note.map(Warning::Held)).collect()
+        }
+        None => absorbed_note.map(Warning::Held).into_iter().collect(),
     };
     if let Some((film_fi, ci_cls, q, fi)) = film_points.iter().find_map(|&(film_fi, ci_cls, q)| {
         let g = free_material.get(&ci_cls)?;
         (g.2[0] && g.1[0][0] == 0.0).then(|| holds.held_free_at(st, ci_cls, 0, q).map(|fi| (film_fi, ci_cls, q, fi))).flatten()
     }) {
-        incomplete.push(Incomplete::Held(format!(
-            "fix '{}' drops or absorbs free material under {}% of a cell near {:?} mm, and film '{}' acts on it: the cells cannot carry what it puts there, so the study is not settled. To settle it, write the hold's region out to the part's face, or refine (res r) to at least {:.4} mm",
-            s.fixes[fi].name,
-            100.0 * MIN_FRACTION,
-            q.map(|v| (v * 1000.0).round() / 1000.0),
-            s.fixes[film_fi].name,
-            place(grid, &classified[ci_cls]).1 * 0.5
-        )));
+        incomplete.push(Incomplete::Held(HeldIssue::AbsorbedActed { fix: fi, at: rounded(q), by: Actor::Film(film_fi), refine: place(grid, &classified[ci_cls]).1 * 0.5 }));
     }
-    // A dropped sliver cell (`slivers_left`) whose kept face-neighbours are
-    // all held has no trace piece for `thin_lip` to see: if a non-pressure
-    // load or source acts on its free material along a held axis, the study
-    // cannot settle.
+    // A dropped sliver whose kept face-neighbours are all held has no trace for `thin_lip` to see:
+    // a non-pressure load on it along a held axis leaves the study unsettled.
     if !slivers_left.is_empty() && s.loads.iter().any(|l| l.pressure.is_none()) {
         'dropped_lip: for sl in slivers_left {
             if !sl.moments.as_ref().is_some_and(|m| m[0] > 1e-12 * 8.0 * sl.coef) {
@@ -137,15 +108,18 @@ pub(super) fn connect(st: &Study, cells: &Cells, holds: &Holds, held: &HeldCells
                 continue;
             }
             let (ctr, size) = place(grid, sl);
-            let points: Vec<V3> = xis.iter().enumerate().filter(|&(k, _)| sl.mask >> k & 1 == 1).map(|(_, &xi)| at_xi(ctr, size, xi)).collect();
-            for l in s.loads.iter().filter(|l| l.pressure.is_none()) {
-                let weights = l.region.occupied(ctx, &points, size / K as f64);
+            let (points, parts, _) = st.sampled(sl.tape.as_deref().unwrap_or(&s.shape), ctr, size);
+            let at: Vec<V3> = parts.iter().map(|p| at_xi(ctr, size, p.1)).collect();
+            for (li, l) in s.loads.iter().enumerate().filter(|(_, l)| l.pressure.is_none()) {
+                // A sample centre can lie in air; a named face must read the sample's material.
+                let points = if matches!(l.region, RegionSel::Face { .. }) { &at } else { &points };
+                let weights = l.region.occupied(ctx, points, size / K as f64);
                 let Some(fi) = (0..ndof).find_map(|d| {
                     let pushes = l.total_t.is_some() || l.torque.is_some() || l.total[d] != 0.0;
                     if !pushes {
                         return None;
                     }
-                    points.iter().zip(&weights).filter(|(_, w)| w.0 > 0.0).find_map(|(&p, _)| {
+                    points.iter().zip(&weights).enumerate().filter(|(k, (_, w))| sl.mask >> k & 1 == 1 && w.0 > 0.0).find_map(|(_, (&p, _))| {
                         neighbours.iter().find_map(|&ni| {
                             let g = &free_material[&ni];
                             (g.2[d] && g.1[d][0] == 0.0).then(|| holds.held_free_at(st, ni, d, p)).flatten()
@@ -154,26 +128,19 @@ pub(super) fn connect(st: &Study, cells: &Cells, holds: &Holds, held: &HeldCells
                 }) else {
                     continue;
                 };
-                incomplete.push(Incomplete::Held(format!(
-                        "fix '{}' drops free material under {}% of a cell near {:?} mm, and {} '{}' acts on it: the cells cannot carry what it puts there, so the study is not settled. To settle it, write the hold's region out to the part's face, or refine (res r)",
-                        s.fixes[fi].name,
-                        100.0 * MIN_FRACTION,
-                        ctr.map(|v| (v * 1000.0).round() / 1000.0),
-                        if ndof == 1 { "source" } else { "load" },
-                        l.name
-                    )));
+                incomplete.push(Incomplete::Held(HeldIssue::DroppedActed { fix: fi, at: rounded(ctr), by: Actor::Load { index: li, heat: ndof == 1 } }));
                 break 'dropped_lip;
             }
         }
     }
-    if let Some((_, at, what)) = missed_at {
+    if let Some((at, what)) = missed_at {
         incomplete.push(Incomplete::Separation(format!(
             "material the cells' samples missed lies between them near {at:?} mm, and {what}: a web, foil or ligament thinner than a quarter of a cell the mesh does not hold. Make it at least two cells thick, or refine (res r) to a quarter of its thickness"
         )));
     }
     if let Some((at, what)) = &cells.slivers.apart {
         incomplete.push(Incomplete::Separation(format!(
-            "material in cells under {}% full that no cell beside it takes lies near {at:?} mm, and {what}: a foil, web or ligament the mesh drops as a sliver, so what it carries is lost. Make it thicker, or refine (res r) until it fills {}% of its cells",
+            "material in cells under {}% full lies near {at:?} mm, and {what}: a foil, web or ligament the mesh drops as a sliver, so what it carries is lost. Make it thicker, or refine (res r) until it fills {}% of its cells",
             100.0 * MIN_FRACTION,
             100.0 * MIN_FRACTION
         )));
@@ -198,7 +165,7 @@ pub(super) fn connect(st: &Study, cells: &Cells, holds: &Holds, held: &HeldCells
             }
             dropped_at.get_or_insert(ctr);
             dropped_cells += 1;
-            dropped_volume += c.frac * place(grid, c).1.powi(3);
+            dropped_volume += c.frac * side.powi(3);
             false
         })
         .collect();
@@ -206,7 +173,7 @@ pub(super) fn connect(st: &Study, cells: &Cells, holds: &Holds, held: &HeldCells
     for (&root, piece) in &kept {
         let at = grid.pos(piece.cells[0]);
         if insulated.contains(&root) {
-            insulated_notes.push(format!("{:.4} mm^3 in cells near {at:?} mm has no temperature fix or convection surface and was solved as insulated", piece.volume));
+            insulated_notes.push((piece.volume, at));
         }
         if incomplete.is_empty() {
             for (_, other) in kept.range(..root) {

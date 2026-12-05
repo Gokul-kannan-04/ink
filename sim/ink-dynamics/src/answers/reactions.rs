@@ -1,11 +1,6 @@
-//! Reaction values, bounds, and the bodies and loads they account for.
-
 use super::{asserts_at, claim_value, claims_at_moment, every_claim_at, every_value, load_error, model, near, reacting, rotor, words};
 use ink_lang::claims::Status;
 
-/// A still body only a reaction carries is read by that reaction alone: a
-/// toleranced plate under root leaves the pendulum's effort claim decided,
-/// and the claim on root's reaction, which weighs the plate, unknown.
 #[test]
 fn a_tolerance_only_a_reaction_reads_leaves_the_effort_decided() {
     let c = every_claim_at(
@@ -23,11 +18,6 @@ fn a_tolerance_only_a_reaction_reads_leaves_the_effort_decided() {
     assert!(of("held").1 == Status::Unknown && words(&of("held").2).contains(&"T"), "{c:?}");
 }
 
-/// An arm swinging beside a round fan spun by t alone: the
-/// fan is only a reaction's (root's), so the efforts' steps are those
-/// without it, in `ink effort` (every joint's reaction and root's asked,
-/// none claimed) and beside a claim on root's reaction; the round fan,
-/// read at rest, costs that claim no steps for its spin.
 #[test]
 fn a_spin_only_a_reaction_carries_leaves_the_efforts_steps_alone() {
     let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
@@ -42,12 +32,6 @@ fn a_spin_only_a_reaction_carries_leaves_the_efforts_steps_alone() {
     assert!(c.iter().all(|x| x.1 == Status::Holds), "{c:?}");
 }
 
-/// An unround disc (a 5 mm hole 30 mm off its axis) at 6000 rpm over 2 s
-/// its effort claim holds in its own steps beside a claim on
-/// its bearings' load; that claim reads the disc at rest, round, within
-/// its bound m e w^2 = 73.0 N, and holds under 80 N (its true peak m g +
-/// m e w^2 = 79.01 N), and the claim it stays above 0 fails at a
-/// moment's real value.
 #[test]
 fn a_reaction_claim_leaves_an_effort_claim_alone_and_decides_with_its_band() {
     let c = every_claim_at(
@@ -66,8 +50,6 @@ fn a_reaction_claim_leaves_an_effort_claim_alone_and_decides_with_its_band() {
     assert_eq!(of("fz-over").1, Status::Fails, "{c:?}");
 }
 
-/// Friction written as mu times the normal force: a load reading
-/// a reaction, which sums it, is refused, naming the load.
 #[test]
 fn a_load_reading_a_reaction_is_refused() {
     let e = load_error(
@@ -81,9 +63,6 @@ fn a_load_reading_a_reaction_is_refused() {
     assert!(e.contains("the load friction reads a reaction") && e.contains("(slip R)"), "{e}");
 }
 
-/// A payload on the arm assembly, at its forearm's tip: the
-/// assembly moves inside, so the load has no one part to ride: refused,
-/// naming what moves, not dropped from the efforts.
 #[test]
 fn a_load_on_an_assembly_moving_inside_is_refused() {
     let e = match reacting(
@@ -104,9 +83,6 @@ fn a_load_on_an_assembly_moving_inside_is_refused() {
     assert!(e.contains("the load on root/a") && e.contains("root/a/upper, root/a/fore"), "{e}");
 }
 
-/// A block moving with a link but not placed on its frames, and one placed
-/// on frames of the link and a post: each link's reaction names
-/// it as moving with it unseparated; one riding the tip frame is carried.
 #[test]
 fn a_reaction_names_what_moves_with_it_unseparated() {
     let m = reacting(
@@ -129,8 +105,6 @@ fn a_reaction_names_what_moves_with_it_unseparated() {
     assert!(with[0].is_empty() && with[1] == ["root/b/block"] && with[2] == ["root/c/block"], "{with:?}");
 }
 
-/// A ground half-space with a density under root: its mass
-/// would be the window's, so root's reaction is refused, naming it.
 #[test]
 fn an_unbounded_body_leaves_a_reaction_unfound() {
     let m = reacting(
@@ -148,23 +122,6 @@ fn an_unbounded_body_leaves_a_reaction_unfound() {
     assert!(m.reaction_refusal(1, &m.at(0.3)).is_none());
 }
 
-/// A claim on a root reaction over 12 s, a cart carrying a wheel round but
-/// not shown so (four holes at angles computed in floats: turn symmetry of
-/// order 1), turned by a phase of the cart's coordinate whose bounds over
-/// any step are unbounded (a / E, E = 1 + 100 (sin2 u - (1 - cos2 u)): 1,
-/// though its bounds hold 0), as a belt's phase round a moving idler: the
-/// wheel's measure puts its centre off the axis by about a millionth of
-/// its size. The wheel is a disc, which repeats about its own line and has
-/// its centre on it exactly, less four holes, which are measured: what is
-/// not known of its imbalance is what is not known of the holes, 0.023 g
-/// mm (0.081 where the whole wheel's measure was all that was known). The
-/// phase's bounds over the steps the efforts need are wide, and over them
-/// that unknown moved the reaction by 3.2 N, past the 1.14 N the claim has
-/// to spare (by 1.2 N with the larger unknown, whose efforts split the
-/// steps more): a smaller unknown gave a wider band. A claimed reaction's
-/// steps are split until what the unknown moves it by is under 4% of its
-/// peak, so the claim holds, the unknown carried (its spin is about 9 rad/s:
-/// 4.8e-9 kg m times 81 / s^2, 4e-7 N, in truth).
 #[test]
 fn a_departure_within_its_measure_gives_a_reaction_its_band() {
     let c = every_claim_at(
@@ -178,23 +135,10 @@ fn a_departure_within_its_measure_gives_a_reaction_its_band() {
         &[],
     );
     let up = c.iter().find(|x| x.0 == "up").unwrap();
-    // What is not known of the holes, as said last: about 0.023 g mm (as each hole's measure is known
-    // to), well under the whole wheel's 0.081.
     let unknown: f64 = up.3.rsplit("root/m/w (").next().and_then(|s| s.split(" g mm").next()).and_then(|s| s.parse().ok()).unwrap_or(f64::NAN);
     assert!(up.1 == Status::Holds && (0.01..0.03).contains(&unknown) && up.3.contains("a spinning body it carries moving it by no more than that"), "{unknown} {up:?}");
 }
 
-/// A 308 kg steel wheel (250 mm radius, 200 wide: 7.85 x pi 250^2 200 =
-/// 308,269 g) spun at 100 rev/s about a level axis, moved 2e-7 mm off it.
-/// It is a cylinder, which repeats about its own line, so its centre is on
-/// that line exactly, 2e-7 mm off the spin's, whatever its measure reads
-/// (0.5 um off, within the 0.1 mm that measure is known to): its imbalance
-/// is real and exact, 308.27 kg x 2e-10 m x (200 pi / s)^2 = 0.0243 N,
-/// going round with it, and nothing of it is unknown (it read as none,
-/// known only to 12,435 N, while the measure was all that was known). So
-/// its reaction is its weight, 3024 N, and 0.0243 N across; a claim that
-/// what is across stays under 1 N holds. Moved 0.3 mm off, the same:
-/// 308.27 x 0.3e-3 x (200 pi)^2 = 36,510 N across at t = 0.
 #[test]
 fn a_rotor_that_repeats_about_its_own_line_has_its_real_imbalance() {
     let src = |off: &str| {
@@ -219,7 +163,6 @@ fn a_rotor_that_repeats_about_its_own_line_has_its_real_imbalance() {
     let c = every_claim_at(&src("2e-7"), &[]);
     let of = |n: &str| c.iter().find(|x| x.0 == n).unwrap();
     assert!(of("across").1 == Status::Holds && of("far").1 == Status::Holds, "{:?}", of("across"));
-    // Nothing of it is unknown, on its bearings' ratings either.
     let m = reacting(&src("2e-7"), &["root/s/w"], true).unwrap_or_else(|e| panic!("{}", e.message));
     let r = m.reactions.iter().position(|r| r.path == "root/s/w").expect("the wheel's joint's reaction");
     let unknown: f64 = m.unknown_at(r, 0.0).iter().map(|s| s.0).sum();
@@ -228,13 +171,7 @@ fn a_rotor_that_repeats_about_its_own_line_has_its_real_imbalance() {
     near(c.iter().find(|x| x.0 == "fx").unwrap().3.abs(), 36510.0, 0.02 * 36510.0, "a real imbalance");
 }
 
-/// A pulley that repeats about its axis but for a slot cut in from its rim (a set screw's): a 20 mm
-/// disc 10 thick with a 5 mm bore, less a 14 x 3 x 3 slot centred 12 mm out, spun at 100 rev/s. The
-/// disc and its bore repeat about the axis, so that part's centre is on it exactly; the slot is
-/// measured: 126 mm3 of aluminium, 0.3402 g, 12 mm out, 4.082 g mm, which at this spin is 4.082e-6 kg
-/// m x (200 pi / s)^2 = 1.612 N going round. What is not known of the pulley's imbalance is what is
-/// not known of the slot alone, a small share of that, where its whole measure left more unknown
-/// than the slot is.
+/// By hand: the slot, 0.3402 g at 12 mm, at 100 rev/s is 4.082e-6 kg m x (200 pi / s)^2 = 1.612 N.
 #[test]
 fn a_pulley_round_but_for_a_slot_has_the_slots_imbalance_and_the_slots_band() {
     let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s)
@@ -257,11 +194,6 @@ const ROTOR_FAST: &str = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)
     (assembly (spinner (a 0)) (instance disc disc (at (rot-x 90)) (turn z a) (effort-limits -1e4N*mm 1e4N*mm)))
     (assembly root (instance s (spinner (* 360 100 (/ t 1s)))))"#;
 
-/// A bearing-load claim checked at one moment: what the
-/// provider sets is the real value, so at 0.0625 s, where the hole is on
-/// top, fz is m g + m e w^2 = 79.009 N (to the mass's estimate) and the
-/// claim it stays under 50 fails; only the
-/// stepped path reads the round value with its band.
 #[test]
 fn a_reaction_claim_at_one_moment_reads_the_real_value() {
     let c = claims_at_moment(&format!("{ROTOR_FAST}\n(require under (value (nth (reaction root/s/disc (at)) 2) < 50N))"), 0.0625);
@@ -269,11 +201,6 @@ fn a_reaction_claim_at_one_moment_reads_the_real_value() {
     assert!(under.1 == Status::Fails && (under.3 - 79.009).abs() < 0.1, "{under:?}");
 }
 
-/// Over the span the band decides: a hold gives its worst case, 79.23 N
-/// (not the round 5.988). fx + fz peaks at m g + sqrt 2 m e w^2 = 109 N, the
-/// band's box at 152: a claim it stays under 120 is undecided where the
-/// real samples stay under, naming each param it reads with its band's
-/// half-width (fx and fz within m e w^2 = 73.02, and 0.22 its masses' proven bounds, in N).
 #[test]
 fn a_banded_claim_says_its_worst_case_and_its_widths() {
     let c = every_claim_at(
@@ -291,16 +218,9 @@ fn a_banded_claim_says_its_worst_case_and_its_widths() {
     let at = claims_at_moment(&format!("{ROTOR_FAST}\n(require w (value (nth (reaction root/s/disc (at)) 2) < 80N))"), 0.0625);
     assert_eq!(at[0].1, Status::Holds);
     let x = every_value(&format!("{ROTOR_FAST}\n(require fz-under (value (nth (reaction root/s/disc (at)) 2) < 80N))"), "fz-under");
-    // (79.009 from its weight and what departs, and 0.22 its masses' proven bounds.)
     assert!((x - 79.226).abs() < 0.1, "a banded hold's value {x}");
 }
 
-/// The tilting moment on the spinning disc's bearings: its
-/// departure in the plane across the axis moves no moment in a steady spin
-/// on a still frame, so the band is its weight off the axis, h |g| = 1.81 N
-/// mm (1550 before): a claim it stays under 100 N mm decides (its measure
-/// alone left 105 N mm of its second moment unknown at this spin; the disc
-/// repeats about its own line, which leaves that to what is cut from it).
 #[test]
 fn a_bearing_tilting_moment_claim_decides() {
     let c = every_claim_at(&format!("{ROTOR_FAST}\n(require mx-small (value (abs (nth (reaction root/s/disc) 3)) < 100N*mm))"), &[]);
@@ -308,10 +228,6 @@ fn a_bearing_tilting_moment_claim_decides() {
     assert_eq!(mx.1, Status::Holds, "{mx:?}");
 }
 
-/// A bracket bolted on a swinging link's tip, its payload placed by the
-/// link's angle, not on the bracket's frame: the bracket's
-/// reaction (a path with no joint, riding the link's) names the payload as
-/// moving with it unseparated; on the bracket's frame it is carried.
 #[test]
 fn a_path_with_no_joint_names_what_moves_with_it() {
     let m = reacting(
@@ -331,12 +247,6 @@ fn a_path_with_no_joint_names_what_moves_with_it() {
     assert!(m.reactions[0].moves_with == ["root/g/block"] && m.reactions[1].moves_with.is_empty(), "{:?} {:?}", m.reactions[0].moves_with, m.reactions[1].moves_with);
 }
 
-/// A claim reading two reactions: a still bracket's, whose steps
-/// are the 16 uniform ones, and a round disc's spun at 6000 rpm read in its
-/// own spinning frame, whose components need the finest steps. At the
-/// bracket's 16 steps the disc's weight in that frame is sampled along its
-/// x, none of it along y (each middle aliases there), and the claim would
-/// hold; at every step either reaction chooses, it fails.
 #[test]
 fn a_claim_reading_two_reactions_takes_the_steps_of_both() {
     let c = every_claim_at(
@@ -353,12 +263,6 @@ fn a_claim_reading_two_reactions_takes_the_steps_of_both() {
     assert_eq!(both.1, Status::Fails, "{both:?}");
 }
 
-/// A door on a hinge whose return spring the door's own assembly declares,
-/// a pull across the leaf at its tip growing
-/// with the angle, in the door's axes. Placed twice, one turned 90 degrees
-/// about z, each carries it as placed: the actuators need, to rounding, the
-/// efforts the same two loads written at the top level in the world's axes
-/// give, and not the efforts without them.
 #[test]
 fn a_load_an_assembly_declares_is_placed_with_it() {
     let base = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 1s)
@@ -406,8 +310,6 @@ fn a_bearing_claim_measures_the_component_peak_in_its_frame() {
     claim_value(src, "bearing", Status::Fails, 10.0, 1e-7);
 }
 
-/// The rotor's reaction about its axis is its drive's torque, and reads
-/// the same 12.8077: `< 12.806` failed, though it holds.
 #[test]
 fn a_reaction_within_its_masses_accuracy_of_its_bound_is_not_decided() {
     let r = asserts_at(&rotor("12.806", "(require held (value (nth (reaction root/j/r) 5) < 12.806N*mm))"), &[]).into_iter().find(|x| x.name == "held").unwrap();

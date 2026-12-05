@@ -1,81 +1,39 @@
-//! Forking interval evaluation across jumps and tracking differences between sides.
-
 use super::context::{Ctx, fixed};
 use crate::graph::{BinOp, UnOp};
 use crate::interval::{self, I};
 use crate::tape::{Op, Tape};
 
-/// An interval evaluator's state over a region, which a jump forks
-/// (`forked`): its slots, and whatever it keeps beside them.
 pub(super) trait Fork {
     type Out: Copy;
-    /// Instruction `i`'s arguments as they are before it is stepped (its
-    /// output's slot may be one's): what a side of a jump there is taken
-    /// from.
     type Args;
-    /// Instruction `i` bounded and stored.
     fn step(&mut self, i: usize, choices: Option<&mut [u8]>) -> I;
-    /// The instructions it runs (the tape's code, or its SSA form).
     fn code(&self) -> &[crate::tape::Ins];
-    /// The bound slot `k` holds.
     fn value(&self, k: u32) -> I;
     fn args(&self, i: usize) -> Self::Args;
-    /// The bounds of the first two arguments.
     fn bounds(args: &Self::Args) -> (I, I);
     fn ctx(&self) -> &Ctx;
-    /// Instruction `i`'s value taken as side `k` (0 below, 1 above) of its
-    /// jump, bounded by `side` where it takes that side (jump_sides).
     fn side(&mut self, i: usize, args: &Self::Args, k: usize, side: I);
-    /// What instruction `i`'s slot holds.
     fn out(&self, i: usize) -> Self::Out;
-    /// Instruction `i`'s slot set to hold `o`.
     fn put(&mut self, i: usize, o: Self::Out);
-    /// Instruction `i`'s slot bounding a value either of two bound.
     fn join(&mut self, i: usize, a: Self::Out, b: Self::Out);
-    /// The sides of select `i` (its arguments `args`), as a jump, where
-    /// this evaluator forks one: None, but for scope_run's.
     fn select_sides(&mut self, _i: usize, _args: &Self::Args) -> Option<[I; 2]> {
         None
     }
-    /// Whether select `i` (its arguments `args`) is decided by a fork it is
-    /// inside, and if so it is set to that fork's side: one on the same
-    /// condition joining where it does (Tape::rejoin). At each point both
-    /// read one sign of it, so each side of the fork is the tape with
-    /// every select on it taking that side: forking each again would bound
-    /// combinations of sides no point takes, twice as many per select.
-    /// None but scope_run's forks selects.
+    /// Every select on one condition takes the fork's side: forking each again would
+    /// bound combinations of sides no point takes.
     fn ride(&mut self, _i: usize, _args: &Self::Args) -> bool {
         false
     }
-    /// Whether every value is read after the run (an evaluator over the
-    /// tape's SSA form), not only the output: then every value a fork sets
-    /// is joined (the jump's own, taken as each side, and each its window
-    /// computes), not only the one it joins at.
     fn every_value(&self) -> bool {
         false
     }
-    /// Whether a floor the box straddles more than once is forked too, its
-    /// sides runs of whole numbers (jump_sides): for an evaluator that
-    /// gains by it (Grad: a slope bound needs only that the field is
-    /// continuous at each crossing), not one bounding values, where the
-    /// runs' hull is the floor's own bound.
     fn many(&self) -> bool {
         false
     }
 }
 
-/// Instructions `from..to` of the tape's code by `run`. A jump the region
-/// straddles once (`jump_sides`) is a choice between two sides, each
-/// continuous over the region, as a min is between its operands: what
-/// follows it is bounded once with each side, up to where the two bounds
-/// join without loss (Tape::rejoin), and their hull taken there. So a polar
-/// repeat's copy is bounded as one copy turned near its seam, not as every
-/// angle, and an angle near atan2's cut as near pi or near -pi, not as
-/// anything between. A jump whose join lies past `to` (one also read
-/// outside the side it is in) is bounded across it, as is one straddled
-/// more than once (the cell is halved). A choice of a min, max or select
-/// holds where both sides make it. Only jumps `live` are forked (all,
-/// where it is empty; see forked_live).
+/// A jump straddled once is a choice between two continuous sides, as a min is:
+/// bounded once per side up to where they rejoin without loss (Tape::rejoin).
 pub(super) fn forked<F: Fork>(tape: &Tape, run: &mut F, from: usize, to: usize, mut choices: Option<&mut [u8]>, live: &[bool]) {
     let mut i = from;
     let first = tape.jumps.partition_point(|&j| (j as usize) < from);
@@ -92,11 +50,7 @@ pub(super) fn forked<F: Fork>(tape: &Tape, run: &mut F, from: usize, to: usize, 
     (i..to).for_each(|k| _ = run.step(k, choices.as_deref_mut()));
 }
 
-/// `forked` from a jump instruction `i` (Tape::jumps): bounded, and where
-/// the region straddles it once (`jump_sides`; a select, `select_sides`), its window bounded once
-/// with each side and joined; unless its join lies past `to`. Where the run
-/// goes on. Out of line, as jumps are rare: the loop over the rest stays as
-/// tight as one with none.
+/// Out of line, as jumps are rare: the loop over the rest stays tight.
 #[inline(never)]
 pub(super) fn fork<F: Fork>(tape: &Tape, run: &mut F, i: usize, to: usize, mut choices: Option<&mut [u8]>, live: &[bool]) -> usize {
     // Before the output's slot (which may be an argument's) is written.
@@ -106,26 +60,43 @@ pub(super) fn fork<F: Fork>(tape: &Tape, run: &mut F, i: usize, to: usize, mut c
     if live.get(i) == Some(&false) || run.ride(i, &args) {
         return i + 1;
     }
-    // Forks inside a fork's window bound it twice each: nested past FORK_DEPTH they would double the
-    // work at every level (a polar repeat of rollers, each read by a paint that reads them all, nested
-    // one per roller), and are bounded across instead, as a jump straddled twice is: a wider bound.
+    // Nested past FORK_DEPTH, forks would double the work at every level: bounded
+    // across instead, a wider bound.
     if FORK_DEPTH_NOW.with(|d| d.get()) >= FORK_DEPTH {
+        THROTTLED.with(|c| c.set(c.get() + 1));
         return i + 1;
     }
     let Some((sides, r)) = sides_of(tape, run, i, to, &args, y, x, v) else { return i + 1 };
     FORKED.with(|c| c.set(c.get() + 1));
     FORK_DEPTH_NOW.with(|d| d.set(d.get() + 1));
-    // What the window's slots held before it: the values it reads from
-    // before the jump, which the first side may overwrite. One per slot
-    // (many of the window's instructions share one).
-    let mut slots: Vec<(u32, usize)> = (i + 1..=r).map(|k| (run.code()[k].out, k)).collect();
-    slots.sort_unstable();
-    slots.dedup_by_key(|x| x.0);
-    let keep: Vec<(usize, F::Out)> = slots.iter().map(|&(_, k)| (k, run.out(k))).collect();
+    // What the window's slots held before it, which the first side may overwrite.
+    let keep: Vec<(usize, F::Out)> = SLOT_SEEN.with_borrow_mut(|(seen, epoch)| {
+        let need = if run.every_value() { tape.ssa.len() } else { tape.nslots };
+        if seen.len() < need {
+            seen.resize(need, 0);
+        }
+        *epoch = epoch.wrapping_add(1);
+        if *epoch == 0 {
+            seen.fill(0);
+            *epoch = 1;
+        }
+        let g = *epoch;
+        let code = run.code();
+        let mut out = Vec::new();
+        for k in i + 1..=r {
+            let s = code[k].out as usize;
+            if s >= seen.len() {
+                seen.resize(s + 1, 0);
+            }
+            if seen[s] != g {
+                seen[s] = g;
+                out.push((k, run.out(k)));
+            }
+        }
+        out
+    });
     run.side(i, &args, 0, sides[0]);
     forked(tape, run, i + 1, r + 1, choices.as_deref_mut(), live);
-    // The value it joins at, and where every value is read, every value
-    // the sides set: the jump's own (one side each) and its window's.
     let first = run.out(r);
     let window: Vec<F::Out> = if run.every_value() { (i..r).map(|k| run.out(k)).collect() } else { Vec::new() };
     let picked = choices.as_deref().map(|ch| ch[i + 1..=r].to_vec());
@@ -147,38 +118,39 @@ pub(super) fn fork<F: Fork>(tape: &Tape, run: &mut F, i: usize, to: usize, mut c
 
 thread_local! {
     static FORKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// How many forks the one being bounded on this thread sits inside.
+    static THROTTLED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FORK_DEPTH_NOW: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static SLOT_SEEN: std::cell::RefCell<(Vec<u32>, u32)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
 }
 
-/// The most forks one may sit inside: past it a jump is bounded across (`fork`). Not tuned, and
-/// nothing measured separates it from its neighbours: on the catalog's sample and the drafted outlines
-/// (581 files, 10,621 claims) 1, 2, 4 and no limit answer every claim alike, and their times differ
-/// by less than the machine's noise; what grows with it is the worst case, a mecanum wheel's paint
-/// (89, 108, 150 and 234 s at 0, 2, 4 and 6 deep; no limit, hours).
+/// Not tuned: 1, 2, 4 and no limit answer the catalog's 10,621 claims alike,
+/// within noise. The worst case, a mecanum wheel's paint, takes 89, 108, 150 and
+/// 234 s at 0, 2, 4 and 6 deep; with no limit, hours.
 const FORK_DEPTH: u32 = 2;
 
-/// How many jumps interval bounds have forked on this thread (each bounds
-/// its window twice): the work a fork costs, for tests to hold.
 pub fn forked_count() -> u64 {
     FORKED.with(|c| c.get())
 }
 
-/// Where jump `i` (bounds of its arguments `y`, `x`, of its value `v`) is
-/// forked in a run up to `to`: its sides (jump_sides) and the instruction
-/// they join at, before `to`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn forks(tape: &Tape, ctx: &Ctx, i: usize, to: usize, y: I, x: I, v: I, many: bool) -> Option<([I; 2], usize)> {
-    let r = tape.rejoin(i);
-    if r <= i || r >= to {
-        return None;
-    }
-    jump_sides(tape, ctx, i, &tape.code[i], y, x, v, many).map(|s| (s, r))
+pub fn throttled_count() -> u64 {
+    THROTTLED.with(|c| c.get())
 }
 
-/// `forks` for jump `i` of `run`, a select's sides from the run
-/// (Fork::select_sides): it joins at itself where it is the output, its
-/// sides' gap its jump.
+// Grad's pairs are its forks: each keeps its sides' differences.
+const _: () = assert!(FORK_DEPTH as usize <= PAIRED);
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn may_fork(tape: &Tape, ctx: &Ctx, i: usize, y: I, x: I, v: I, many: bool) -> bool {
+    jump_sides(tape, ctx, i, &tape.code[i], y, x, v, many).is_some()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn forks(tape: &Tape, ctx: &Ctx, i: usize, to: usize, y: I, x: I, v: I, many: bool) -> Option<([I; 2], usize)> {
+    let sides = jump_sides(tape, ctx, i, &tape.code[i], y, x, v, many)?;
+    let r = tape.rejoin(i);
+    (r > i && r < to).then_some((sides, r))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sides_of<F: Fork>(tape: &Tape, run: &mut F, i: usize, to: usize, args: &F::Args, y: I, x: I, v: I) -> Option<([I; 2], usize)> {
     if !matches!(tape.code[i].op, Op::Select) {
@@ -191,24 +163,16 @@ fn sides_of<F: Fork>(tape: &Tape, run: &mut F, i: usize, to: usize, args: &F::Ar
     run.select_sides(i, args).map(|s| (s, r))
 }
 
-/// `forked` over all of `run`'s code, its jumps forked only where the
-/// output reads them. A fork bounds its window twice, so forks inside it
-/// four times, and a window reaching the output (a jump's value read twice,
-/// one read through a negation: a screw's thread, and the same thread cut
-/// from its nut) holds every jump after it: a cell beside a row of tapped
-/// holes, on the half-plane each hole's atan2 cuts at, forks once per hole,
-/// nested. So the first pass bounds every jump across, noting the min, max
-/// and select branches it decides. A jump the output reads only through
-/// branches decided against it (Tape::live) is bounded across again: no
-/// value the output reads depends on it, and the bounds a fork narrows
-/// keep the same branches decided, so the output's bound is the forked
-/// one. The rest are forked in a second pass; where none straddled, the
-/// first is the run. Where forking every jump would take at most two runs
-/// (Tape::forked_steps), as many as the first pass and one more, all are
-/// forked at once.
+/// A window reaching the output holds every jump after it, so forking all nests
+/// (once per tapped hole). The first pass bounds jumps across; a jump the output
+/// reads only through branches decided against it stays across; the rest fork.
 pub(super) fn forked_live<F: Fork>(tape: &Tape, run: &mut F, mut choices: Option<&mut [u8]>) {
     use crate::tape::BOTH;
     let n = run.code().len();
+    if tape.jumps.is_empty() {
+        (0..n).for_each(|k| _ = run.step(k, choices.as_deref_mut()));
+        return;
+    }
     if tape.forked_steps() <= 2 * n as u64 {
         forked(tape, run, 0, n, choices, &[]);
         return;
@@ -243,22 +207,9 @@ pub(super) fn forked_live<F: Fork>(tape: &Tape, run: &mut F, mut choices: Option
     }
 }
 
-/// The two sides of a jump instruction `i` straddles once over the box
-/// (bound `v`; an atan2's arguments' bounds `y`, `x`), each a bound of its value
-/// where it takes that side, continuous there: a floor whose value is one
-/// of two integers, each; atan2 across its cut away from the origin (x < 0
-/// throughout), near -pi where y < 0 and near pi where y >= 0 (atan2 is odd
-/// in y). None for any other instruction or box.
-///
-/// A floor's integers are its bound's ends rounded inward: a bound met with
-/// another (a first-order one, rounded outward) may end between integers,
-/// [-5e-324, 1] for a floor of 0 or 1, and a side at -5e-324 bounds what
-/// reads it at a value the floor never takes (atan2 of it near -pi, not pi).
-///
-/// With `many`, a floor straddling several integers lo..=hi (whole numbers
-/// a float holds exactly, under 2^52) has the sides lo..=hi-1 and
-/// lo+1..=hi: each a bound of its value wherever it takes one of them,
-/// constant between its crossings.
+/// A floor's integers are its bound's ends rounded inward: a bound met with an
+/// outward-rounded one may end between integers ([-5e-324, 1] for a floor of 0
+/// or 1), and a side at -5e-324 would read atan2 near -pi, not pi.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn jump_sides(tape: &Tape, ctx: &Ctx, i: usize, ins: &crate::tape::Ins, y: I, x: I, v: I, many: bool) -> Option<[I; 2]> {
@@ -281,21 +232,16 @@ fn jump_sides(tape: &Tape, ctx: &Ctx, i: usize, ins: &crate::tape::Ins, y: I, x:
             }
             let atan2 = |y: I| interval::bin(BinOp::Atan2, y, x).0;
             let below = atan2(I::new(0.0, -y.lo));
-            Some([I::new(-below.hi, -below.lo), atan2(I::new(0.0, y.hi))])
+            Some([-below, atan2(I::new(0.0, y.hi))])
         }
         _ => None,
     }
 }
 
-/// Forks whose sides are paired (the innermost PAIRED a run is inside).
 pub(super) const PAIRED: usize = 4;
 
-/// A difference between a fork's sides: `v` plus `turns` whole turns (2 pi
-/// each, pi exact; a whole number, counted in integers so no sum of them
-/// rounds), so a whole turn of degrees read in radians (UnOp::Rad) or
-/// atan2's branches stay exact to the sine and cosine that read them.
-/// What is not shown a whole number of turns goes into `v`, rounded
-/// outward.
+/// Whole turns counted in integers, so no sum of them rounds: a whole turn of
+/// degrees, or atan2's branches, stay exact to the sine and cosine that read them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Gap {
     pub(super) v: I,
@@ -306,7 +252,6 @@ impl Gap {
     pub(super) fn of(v: I) -> Gap {
         Gap { v, turns: 0 }
     }
-    /// As an interval (the count and 2 pi rounded outward).
     pub(super) fn bound(self) -> I {
         use std::f64::consts::TAU;
         if self.turns == 0 {
@@ -316,9 +261,7 @@ impl Gap {
         let k = if k as i128 == self.turns as i128 { I::point(k) } else { I::new(k.next_down(), k.next_up()) };
         interval::add_o(self.v, interval::mul_o(k, I::new(TAU, TAU.next_up())))
     }
-    /// The whole turns `d` degrees are, where d is a float that is 360 k
-    /// for a whole k (shown in integers, not by a rounded quotient: 1e20
-    /// is 280 degrees past a whole turn).
+    /// Shown in integers, not by a rounded quotient: 1e20 is 280 degrees past a turn.
     fn of_degrees(d: f64) -> Option<i64> {
         if !(d.is_finite() && d == d.trunc() && d.abs() < 1e38) {
             return None;
@@ -329,14 +272,11 @@ impl Gap {
         }
         i64::try_from(d / 360).ok()
     }
-    /// `turns` turns in degrees, where that is a float.
     fn degrees(turns: i64) -> Option<f64> {
         let d = 360 * turns as i128;
         let f = d as f64;
         (f as i128 == d).then_some(f)
     }
-    /// a + b or a - b: the counts added where their sum is a whole number
-    /// an i64 holds, else both as bounds.
     pub(super) fn sum(op: BinOp, a: Gap, b: Gap) -> Gap {
         let turns = if op == BinOp::Add { a.turns.checked_add(b.turns) } else { a.turns.checked_sub(b.turns) };
         match turns {
@@ -345,11 +285,6 @@ impl Gap {
         }
     }
 
-    /// Instruction `ins`'s difference between the sides, from its
-    /// arguments' (`g`, None where the same), where whole turns carry it
-    /// exactly: through sums; from degrees that are a whole number of 360s
-    /// into radians and back; and none left by a sine, cosine or tangent of
-    /// whole turns alone. None where no rule here gives it.
     pub(super) fn exact(ins: &crate::tape::Ins, g: impl Fn(u32) -> Option<Gap>) -> Option<Gap> {
         let zero = I::point(0.0);
         let turns = |s: u32| g(s).map_or(0, |x| x.turns);
@@ -375,15 +310,7 @@ impl Gap {
     }
 }
 
-/// Whether select instruction `i`'s two branches are the same field, up to
-/// names (tags): then it is continuous where its condition changes sign.
 pub(super) fn same_branches(tape: &Tape, i: usize) -> bool {
-    let ssa = &tape.ssa;
-    let strip = |mut j: usize| {
-        while let Op::Tag(_) = ssa[j].op {
-            j = ssa[j].a as usize;
-        }
-        j
-    };
-    strip(ssa[i].b as usize) == strip(ssa[i].c as usize)
+    let ins = &tape.ssa[i];
+    Tape::strip_tags(&tape.ssa, ins.b) == Tape::strip_tags(&tape.ssa, ins.c)
 }

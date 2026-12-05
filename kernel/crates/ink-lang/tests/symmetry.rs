@@ -1,13 +1,9 @@
-//! Turn symmetry (ink_core::symmetry) of fields built from std: what a
-//! motion check over a turning body can reduce to.
-
 use ink_core::symmetry::{Order, turn_symmetry};
 use ink_lang::{Doc, Registry};
 use std::path::Path;
 
 static CORE: Registry = Registry::new(&[]);
 
-/// Each body of `src` (after std) with its order.
 fn orders(src: &str) -> Vec<(String, Order)> {
     let d = Doc::load_str_in(&CORE, &format!("(import \"std\")\n{src}"), "t", Path::new("."), &[]).unwrap_or_else(|e| panic!("{e:?}"));
     d.bodies.iter().map(|b| (b.name.clone(), turn_symmetry(&d.g, b.shape).order)).collect()
@@ -35,14 +31,9 @@ fn std_shapes_show_their_turns() {
         ("shaft", Order::Every),
         ("keyed", Order::Of(1)),
         ("turned", Order::Of(15)),
-        // Two folds of other pitches: nothing (each is off by its own
-        // error after a turn).
-        ("twelve-eight", Order::Of(1)),
+        ("twelve-eight", Order::Of(4)),
         ("six", Order::Of(6)),
-        // Copies at float angles are not exactly symmetric in reals.
         ("bolt-circle", Order::Of(1)),
-        // x and y scaled alike by deg->rad's exact pi / 180 (Of(1) when
-        // the scaling was not a factor).
         ("round-in-radians", Order::Every),
     ];
     let got = orders(src);
@@ -53,9 +44,6 @@ fn std_shapes_show_their_turns() {
 
 #[test]
 fn motor_rotors_show_their_flats_and_keys() {
-    // Rotors built as motors' are: a stepper's core and chamfered shaft, its
-    // D-flat a tagged fillet-intersect over the shaft's end; a keyed shaft,
-    // its keyway a warped rounded slot under a floor, cut at a pilot.
     let src = r#"
 (body stepper (shape (min (cylinder-z 10 30)
   (tag shaft (subtract (chamfer-intersect (circle-2d 2.5) (slab-z 0 24) 0.3) (tag flat (fillet-intersect (- 2 y) (- 4 z) 1 90)))))))
@@ -70,11 +58,6 @@ fn motor_rotors_show_their_flats_and_keys() {
 
 #[test]
 fn two_folds_whose_difference_is_selected_show_nothing() {
-    // Two quarter-turn folds of pitches 1e-10 apart, each within 1e-9 of
-    // pi / 2: their difference is a tiny value that changes sign within the
-    // quarter, and a select on it makes the field -1 at (7, -7, 0) and +1
-    // at its quarter turn (7, 7, 0). Each fold's slack is small; their
-    // difference after a turn is not bounded by it.
     let src = r#"
 (def angle (atan2 y x))
 (def p (/ pi 2))

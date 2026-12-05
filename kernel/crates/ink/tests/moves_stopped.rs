@@ -1,15 +1,10 @@
-//! Whether a claim's shapes move (claims::moves) past the call's time
-//! limit (ink::stop): a binary of its own, as the limit stops every search
-//! in its process.
+//! Separate binary because `ink::stop` sets a process-wide deadline.
 
 mod common;
 
 use ink::claims::{ClaimOptions, Status, moves, run_asserts};
 use ink::eval::forked_count;
 
-/// Past the limit, a part switched by t is taken as moving without a run
-/// of its field, and the search over the motion that follows stops at
-/// once: the claim is unknown, said to be stopped, having forked nothing.
 #[test]
 fn moves_runs_nothing_past_the_time_limit() {
     let dir = common::Scratch::new("moves-stopped");

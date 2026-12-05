@@ -1,12 +1,9 @@
-//! Reading a study's loads, and the ranges its material's numbers may
-//! take.
+//! Reading a study's loads, and its material's plausible ranges.
 use super::*;
 
-/// (load name (force fx fy fz) | (torque tx ty tz) | (pressure MPa) (region r)), or (source name (power w) (region r)).
 pub(super) fn read_load(r: &mut Reader, c: &Sexp, head: &str, lname: &Sexp, rest: &[Sexp], usage: &str) -> R<StudyLoad> {
     let (mut vector, mut region, mut vector_t, mut pressure, mut torque) = (None, None, None, None, None);
     let mut from_model: Option<[NodeId; 3]> = None;
-    // Components that read what the model works out are fields until the study is asked.
     let modelled = |d: &mut Reader, es: &[&Sexp], q: Quantity, what: &str| -> R<Option<[NodeId; 3]>> {
         let mut nodes = [0; 3];
         for (i, e) in es.iter().enumerate() {
@@ -23,7 +20,6 @@ pub(super) fn read_load(r: &mut Reader, c: &Sexp, head: &str, lname: &Sexp, rest
         nodes.iter().for_each(|&n| d.at_worst(n));
         Ok(Some(nodes))
     };
-    // Components: numbers known at load time, or expressions of t.
     let comps = |d: &mut Reader, vector: &mut Option<[f64; 3]>, vector_t: &mut Option<[NodeId; 3]>, es: &[&Sexp], q: Quantity, what: &str| -> R<()> {
         let mut nodes = [0; 3];
         for (i, e) in es.iter().enumerate() {
@@ -37,7 +33,6 @@ pub(super) fn read_load(r: &mut Reader, c: &Sexp, head: &str, lname: &Sexp, rest
             nodes[2] = nodes[1];
         }
         if nodes.iter().any(|&n| d.graph().depends_on(n, |v| v == Var::T) || d.graph().motion_reads(n).iter().any(|r| matches!(r, crate::graph::MotionRead::Drive(_)))) {
-            // Its t is the transient's own time, not the model's.
             for &n in &nodes[..es.len()] {
                 d.on_own_clock(n);
             }
@@ -90,11 +85,25 @@ pub(super) fn read_load(r: &mut Reader, c: &Sexp, head: &str, lname: &Sexp, rest
     })
 }
 
-/// Young's moduli of real materials, MPa: soft gels' (about 1e-4) to
-/// diamond's (about 1.1e6).
+/// MPa: soft gels (about 1e-4) to diamond (about 1.1e6).
 pub const MODULUS_RANGE: (f64, f64) = (1e-4, 1.2e6);
 
-pub(super) const MODULUS: Magnitude = Magnitude { name: "E (MPa)", range: MODULUS_RANGE, strict: false, zero: false, why: modulus_message };
+pub(super) const MODULUS: Magnitude = Magnitude {
+    name: "E (MPa)",
+    range: MODULUS_RANGE,
+    strict: false,
+    zero: false,
+    why: |e| {
+        let why = if e <= 0.0 {
+            "is not positive".to_string()
+        } else if e > MODULUS_RANGE.1 {
+            format!("is stiffer than any material in MPa, ink's modulus unit (diamond's is about 1.1e6): if it is in Pa, write {e:e}Pa; if in psi, {e:e}psi")
+        } else {
+            "is softer than any solid in MPa, ink's modulus unit (a soft gel's is about 1e-3): converted twice? write it with its unit, e.g. 200GPa".to_string()
+        };
+        format!("E {e:e} {why}")
+    },
+};
 pub(super) const YIELD: Magnitude = Magnitude {
     name: "yield strength (MPa)",
     range: (1e-3, 1e5),
@@ -103,15 +112,3 @@ pub(super) const YIELD: Magnitude = Magnitude {
     why: |v| format!("yield {v} MPa is outside the supported strength range; write its stress unit, e.g. 250MPa or 250e6Pa"),
 };
 pub(super) const POISSON: Magnitude = Magnitude { name: "nu", range: (-1.0, 0.5), strict: true, zero: false, why: |_| "nu must be in (-1, 0.5)".into() };
-
-fn modulus_message(e: f64) -> String {
-    let (_, hi) = MODULUS_RANGE;
-    let why = if e <= 0.0 {
-        "is not positive".to_string()
-    } else if e > hi {
-        format!("is stiffer than any material in MPa, ink's modulus unit (diamond's is about 1.1e6): if it is in Pa, write {e:e}Pa; if in psi, {e:e}psi")
-    } else {
-        "is softer than any solid in MPa, ink's modulus unit (a soft gel's is about 1e-3): converted twice? write it with its unit, e.g. 200GPa".to_string()
-    };
-    format!("E {e:e} {why}")
-}

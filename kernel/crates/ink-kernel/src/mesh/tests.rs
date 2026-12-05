@@ -1,7 +1,8 @@
-use super::brick::{B, Brick, brick};
+use super::brick::{B, Brick, brick, cell_of};
 use super::contour::split_quads;
-use super::proof::{sheet, split};
+use super::proof::{CROSSED, resolve_untried, sheet, split};
 use super::report::Ran;
+use super::search::{finest_length, lattice_points, search};
 use super::{Limit, mesh_checked};
 use crate::octree::{Cell, Grid, Local};
 use ink_core::V3;
@@ -11,21 +12,17 @@ use ink_core::interval::I;
 use ink_core::tape::{Pass, Sheet, Tape};
 use std::sync::Arc;
 
-/// The brick at the origin's cell 0 (`[0, 1]^3` at h = 1), and whether
-/// it is shown drawn (not left open).
 fn cell_0(g: &Graph, f: ink_core::graph::NodeId) -> (Brick, bool) {
     let (tape, ctx) = (Tape::new(g, f), Ctx::new(0.0, vec![]));
-    let b = brick(&Arc::new(tape.clone()), &tape, &ctx, &Grid::new([0.0; 3], 1.0), Cell { i: [0; 3], size: B }, None, (&Default::default(), usize::MAX), Some(&Ran::default()))
-        .unwrap();
+    let b =
+        brick(&Arc::new(tape.clone()), &tape, &ctx, &Grid::new([0.0; 3], 1.0), Cell { i: [0; 3], size: B }, None, (&Default::default(), usize::MAX), Some(&Ran::default()), false)
+            .unwrap();
     let drawn = !b.open.iter().any(|o| o.0 == 0);
     (b, drawn)
 }
 
 #[test]
 fn a_cell_is_shown_drawn_over_all_its_vertex_may_reach() {
-    // z + max(|x - .5|, |y - .5|) - 1.2, a cone: one sheet round cell 0,
-    // whose vertex is placed above it (z 1.19): it lies in the box
-    // shown, the cell grown by half a cell.
     let mut g = Graph::new();
     let [x, y, z] = [Var::X, Var::Y, Var::Z].map(|v| g.var(v));
     let (half, top) = (g.constant(0.5), g.constant(1.2));
@@ -37,9 +34,6 @@ fn a_cell_is_shown_drawn_over_all_its_vertex_may_reach() {
     let (b, drawn) = cell_0(&g, f);
     let p = b.patches.iter().find(|q| q.0 == [0; 3]).unwrap().2;
     assert!(drawn && p.iter().all(|&v| (-0.5..=1.5).contains(&v)), "{p:?}");
-    // (z - .5) (1 - 8 max(x - 1.05, 0)): a plane in cell 0, turning over
-    // past x = 1.175, within half a cell of it. One sheet in the cell,
-    // not round it: not shown drawn.
     let mut g = Graph::new();
     let [x, z] = [Var::X, Var::Z].map(|v| g.var(v));
     let (half, at, zero, eight, one) = (g.constant(0.5), g.constant(1.05), g.constant(0.0), g.constant(8.0), g.constant(1.0));
@@ -53,12 +47,6 @@ fn a_cell_is_shown_drawn_over_all_its_vertex_may_reach() {
 
 #[test]
 fn a_crossed_cells_box_holding_a_piece_besides_its_sheet_is_not_shown_drawn() {
-    // A plane, z = 0.25, crossing cell 0, and in its box a double cone
-    // from x 0.3 to 0.7 at y 0.5, z 1.25, widest (0.05) at x 0.5: a
-    // piece of its own beside the sheet. Not shown drawn. (A guard: a
-    // rule accepting the box part by part is argued unsound here, a
-    // closed piece across parts each one sheet along its own way, but
-    // this cone is not accepted by such a rule either.)
     let mut g = Graph::new();
     let [x, y, z] = [Var::X, Var::Y, Var::Z].map(|v| g.var(v));
     let c = |g: &mut Graph, v: f64| g.constant(v);
@@ -81,11 +69,6 @@ fn a_crossed_cells_box_holding_a_piece_besides_its_sheet_is_not_shown_drawn() {
 
 #[test]
 fn a_comparison_that_jumps_past_equality_is_a_seam() {
-    // select(a - y, x + 0.2 a^2 + z^2 - 0.05, x + 0.2 y^2 + z^2 - 0.05),
-    // a = 2 floor(x) + 1: the sides agree where a = y, but a jumps from
-    // -1 to 1 at x = 0, never meeting y, and the field jumps there,
-    // a closed piece 0 <= x < 0.05 beside the sheet near x = -0.15.
-    // Cell [-0.25, 0.25]^3 at h 0.5 is not shown drawn.
     let mut g = Graph::new();
     let [x, y, z] = [Var::X, Var::Y, Var::Z].map(|v| g.var(v));
     let (offset, two, one, k) = (g.constant(0.05), g.constant(2.0), g.constant(1.0), g.constant(0.2));
@@ -100,8 +83,18 @@ fn a_comparison_that_jumps_past_equality_is_a_seam() {
     let (left, right) = (g.sub(xa, offset), g.sub(xb, offset));
     let f = g.select(cond, left, right);
     let (tape, ctx) = (Tape::new(&g, f), Ctx::new(0.0, vec![]));
-    let b = brick(&Arc::new(tape.clone()), &tape, &ctx, &Grid::new([-0.25; 3], 0.5), Cell { i: [0; 3], size: B }, None, (&Default::default(), usize::MAX), Some(&Ran::default()))
-        .unwrap();
+    let b = brick(
+        &Arc::new(tape.clone()),
+        &tape,
+        &ctx,
+        &Grid::new([-0.25; 3], 0.5),
+        Cell { i: [0; 3], size: B },
+        None,
+        (&Default::default(), usize::MAX),
+        Some(&Ran::default()),
+        false,
+    )
+    .unwrap();
     let mut v = Vec::new();
     eval_points(&tape, &ctx, &[[-0.2, 0.0, 0.0], [-0.1, 0.0, 0.0], [0.025, 0.0, 0.0], [0.1, 0.0, 0.0]], &mut v);
     assert_eq!(v.iter().map(|v| *v < 0.0).collect::<Vec<_>>(), [true, false, true, false]);
@@ -110,12 +103,6 @@ fn a_comparison_that_jumps_past_equality_is_a_seam() {
 
 #[test]
 fn a_seams_reach_reads_the_boxs_bounds_once() {
-    // select(x + y + z, y - 0.1, y - 0.2): it may switch along every
-    // axis, so no axis shows one sheet, and its reach (0.1 over a rate
-    // of 1) is found along the direction tried from the box's bounds
-    // and slopes, found once, and the slopes at its centre: 11 passes
-    // of the tape (bounds 1, slopes 3 and 3, four walks), not the
-    // box's bounds and slopes again (12, counting the centre's as 1).
     let mut g = Graph::new();
     let [x, y, z] = [Var::X, Var::Y, Var::Z].map(|v| g.var(v));
     let (lower, upper) = (g.constant(0.1), g.constant(0.2));
@@ -132,11 +119,6 @@ fn a_seams_reach_reads_the_boxs_bounds_once() {
 
 #[test]
 fn a_split_box_is_bounded_once_for_every_direction() {
-    // max(-x, y - 0.25) over [-1, 1]^3, a face over the half x > 0,
-    // split where y meets 0.25: asked along five directions at once
-    // its halves are bounded once, each direction getting what it gets
-    // alone, for under 3/5 of the instructions of asking each alone
-    // (about half: 204 against 402).
     let mut g = Graph::new();
     let [x, y] = [Var::X, Var::Y].map(|v| g.var(v));
     let quarter = g.constant(0.25);
@@ -157,8 +139,6 @@ fn a_split_box_is_bounded_once_for_every_direction() {
 
 #[test]
 fn a_seams_bound_is_kept_whole() {
-    // At h = 1e6 a seam's reach is about 800000.03; a ball 800000.019
-    // across fits in the slab it may hide. Its bound is no less.
     let h = 1e6;
     let mut g = Graph::new();
     let [x, y, z] = [Var::X, Var::Y, Var::Z].map(|v| g.var(v));
@@ -174,7 +154,8 @@ fn a_seams_bound_is_kept_whole() {
     let f = g.select(cond, top, b);
     let (tape, ctx) = (Tape::new(&g, f), Ctx::new(0.0, vec![]));
     let br =
-        brick(&Arc::new(tape.clone()), &tape, &ctx, &Grid::new([0.0; 3], h), Cell { i: [0; 3], size: B }, None, (&Default::default(), usize::MAX), Some(&Ran::default())).unwrap();
+        brick(&Arc::new(tape.clone()), &tape, &ctx, &Grid::new([0.0; 3], h), Cell { i: [0; 3], size: B }, None, (&Default::default(), usize::MAX), Some(&Ran::default()), false)
+            .unwrap();
     let k = br.open.iter().position(|o| o.0 == 0).unwrap();
     let (_, u) = mesh_checked(&Arc::new(tape), &ctx, [0.0; 3], [h; 3], h, Limit::GRID, 0.0).unwrap();
     assert!(br.thin[k] >= 0.800000019 * h && u.thinner_than >= 0.800000019 * h, "{} {}", br.thin[k], u.thinner_than);
@@ -182,11 +163,6 @@ fn a_seams_bound_is_kept_whole() {
 
 #[test]
 fn a_bricks_samples_run_the_field_of_its_own_box() {
-    // z - 4.5 (off the grid's points: none on 0) and a branch, min'd
-    // with it, that loses throughout the brick at the origin ([0, 8]^3
-    // at h = 1) but may win in the half cell round it its tape holds:
-    // the brick's samples run the field as simplified over its own box,
-    // as handed that tape.
     let mut g = Graph::new();
     let (x, z) = (g.var(Var::X), g.var(Var::Z));
     let (four, k, eight) = (g.constant(4.0), g.constant(8.25), g.constant(8.0));
@@ -204,7 +180,7 @@ fn a_bricks_samples_run_the_field_of_its_own_box() {
     assert!(own.len() < tape.len(), "the branch is dropped over the brick");
     let ran = |t: &Tape| {
         let r = Ran::default();
-        let b = brick(&Arc::new(t.clone()), &tape, &ctx, &grid, c, None, (&Default::default(), usize::MAX), Some(&r)).unwrap();
+        let b = brick(&Arc::new(t.clone()), &tape, &ctx, &grid, c, None, (&Default::default(), usize::MAX), Some(&r), false).unwrap();
         (b.patches.len(), r.points.load(std::sync::atomic::Ordering::Relaxed))
     };
     assert_eq!(ran(&tape), ran(&own));
@@ -212,9 +188,6 @@ fn a_bricks_samples_run_the_field_of_its_own_box() {
 
 #[test]
 fn a_walls_face_is_one_sheet_in_a_box_reaching_its_middle() {
-    // |z| - w: cell 0's box, z from -0.5 to 1.5, reaches the wall's
-    // middle (z = 0). With w = 0.6 it holds one face only: drawn. With
-    // w = 0.3 it holds both: not shown drawn.
     let wall = |w: f64| {
         let mut g = Graph::new();
         let z = g.var(Var::Z);
@@ -236,10 +209,6 @@ fn split_quads_breaks_roundoff_ties_by_grid_coords_and_keeps_creases() {
         split_quads(&local, verts, cells, quads, 1.0, &|| false).unwrap()
     };
 
-    // Flat face z = 0.5 perturbed by +/- 1e-14 * x: the two diagonal midpoints
-    // differ only by floating-point roundoff, so both perturbations must pick
-    // the same diagonal (ordered grid coords: ([0,0,0],[1,1,0]) < ([0,1,0],[1,0,0])),
-    // regardless of cyclic vertex order.
     let flat_verts = [[0.1, 0.1, 0.5], [0.9, 0.2, 0.5], [0.9, 0.9, 0.5], [0.2, 0.9, 0.5]];
     let flat_cells = [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]];
     let tilted = |eps: f64| {
@@ -257,13 +226,9 @@ fn split_quads_breaks_roundoff_ties_by_grid_coords_and_keeps_creases() {
     let tn = run(&gn, fn_, &flat_verts, &flat_cells, vec![[0, 1, 2, 3]]);
     assert_eq!(tp, vec![[0, 1, 2], [0, 2, 3]]);
     assert_eq!(tp, tn);
-    // Rotating the quad keeps the same geometric diagonal (0-2).
     let rot = run(&gp, fp, &flat_verts, &flat_cells, vec![[1, 2, 3, 0]]);
     assert_eq!(rot, vec![[1, 2, 0], [2, 3, 0]]);
 
-    // Sharp V-crease z = |x - y|: diagonal 1-3 runs along the crease (f = 0)
-    // while diagonal 0-2 cuts across (f = 1). Even though 0-2 has smaller
-    // ordered grid coordinates, the crease diagonal 1-3 must win.
     let mut g = Graph::new();
     let [x, y, z] = [Var::X, Var::Y, Var::Z].map(|v| g.var(v));
     let d = g.sub(x, y);
@@ -273,4 +238,142 @@ fn split_quads_breaks_roundoff_ties_by_grid_coords_and_keeps_creases() {
     let crease_cells = [[0, 0, 0], [0, 1, 0], [1, 0, 0], [1, 1, 0]];
     let tc = run(&g, f, &crease_verts, &crease_cells, vec![[0, 1, 2, 3]]);
     assert_eq!(tc, vec![[0, 1, 3], [1, 2, 3]]);
+}
+
+#[test]
+fn a_seam_that_does_not_need_thickness_skips_centre_evaluation_when_slopes_differ() {
+    let mut g = Graph::new();
+    let [x, y] = [Var::X, Var::Y].map(|v| g.var(v));
+    let (half, k) = (g.constant(0.5), g.constant(0.25));
+    let cond = g.add(x, y);
+    let a = g.sub(y, half);
+    let kx = g.mul(k, x);
+    let b = g.add(a, kx);
+    let f = g.select(cond, a, b);
+    let (tape, ctx) = (Tape::new(&g, f), Ctx::new(0.0, vec![]));
+    let bx = [I::new(-0.5, 0.5); 3];
+    let mut ch = vec![ink_core::tape::BOTH; tape.len()];
+    eval_interval(&tape, &ctx, bx, Some(&mut ch));
+    let live = tape.live(&ch);
+    let grads = ink_core::eval::eval_interval_grad_live(&tape, &ctx, bx, &ch, &live);
+    let sheets = tape.sheets_live(&ch, &grads, live);
+    assert!(sheets.switches());
+    let mut scratch = ink_core::tape::SheetScratch::default();
+    let mut pv = ink_core::tape::PointValues::new(&tape, &ctx, [0.0; 3], &ch, sheets.live());
+    let held = sheets.sheet_lazy(&mut pv, [0.5; 3], false, [0.0, 1.0, 0.0], &mut scratch);
+    assert_eq!(held, Sheet::Unknown);
+    assert_eq!(pv.read, 0, "centre should not be evaluated when slopes differ and thickness is not needed");
+    let held_thin = sheets.sheet_lazy(&mut pv, [0.5; 3], true, [0.0, 1.0, 0.0], &mut scratch);
+    assert!(matches!(held_thin, Sheet::Thin(_)), "{held_thin:?}");
+    assert!(pv.read > 0);
+}
+
+#[test]
+fn lattice_points_stay_within_box_at_ulp_boundary() {
+    let lo = [-1.0 + 2.0f64.powi(-53); 3];
+    let hi = [2.0f64.powi(-54); 3];
+    assert!(lo[0] + (hi[0] - lo[0]) > hi[0], "naive lo + (hi - lo) overshoots hi by 1 ULP");
+
+    let pts: Vec<V3> = lattice_points(lo, hi).collect();
+    assert_eq!(pts.len(), 27);
+    for &p in &pts {
+        for a in 0..3 {
+            assert!(lo[a] <= p[a] && p[a] <= hi[a], "lattice point {p:?} escaped [{lo:?}, {hi:?}] on axis {a}");
+        }
+    }
+
+    // A select switching strictly above `hi` simplifies away over [lo, hi]; every lattice
+    // point must stay inside [lo, hi] so the simplified tape agrees with the full tape.
+    let mut g = Graph::new();
+    let x = g.var(Var::X);
+    let cut = g.constant(hi[0].next_up());
+    let cond = g.sub(x, cut);
+    let (neg, pos) = (g.constant(-1.0), g.constant(1.0));
+    let f = g.select(cond, neg, pos);
+    let (tape, ctx) = (Tape::new(&g, f), Ctx::new(0.0, vec![]));
+    let bx: [I; 3] = std::array::from_fn(|a| I::new(lo[a], hi[a]));
+    let mut ch = vec![ink_core::tape::BOTH; tape.len()];
+    eval_interval(&tape, &ctx, bx, Some(&mut ch));
+    let focused = tape.simplify(&ch);
+    assert!(focused.len() < tape.len());
+    let (mut v_full, mut v_focused) = (Vec::new(), Vec::new());
+    eval_points(&tape, &ctx, &pts, &mut v_full);
+    eval_points(&focused, &ctx, &pts, &mut v_focused);
+    assert_eq!(v_full, v_focused);
+}
+
+#[test]
+fn demand_driven_untried_resolution_reports_a_hidden_feature_beside_a_seam() {
+    // Jump seam across x = 0.5 with gap 3.4 > 2h (for h = 1.0): settles the brick at cell (0,0,0),
+    // leaving later crossed cells (including adjacent (0,3,1) and distant (7,3,7)) untried.
+    // A small sphere in uncrossed cell (0,4,1) sits inside (0,3,1)'s covering range.
+    let mut g = Graph::new();
+    let [x, y, z] = [Var::X, Var::Y, Var::Z].map(|v| g.var(v));
+    let (half, c0, c1) = (g.constant(0.5), g.constant(0.1), g.constant(3.5));
+    let cond = g.sub(x, half);
+    let (a, b) = (g.sub(y, c0), g.sub(y, c1));
+    let seam_plane = g.select(cond, a, b);
+    let (sx, sy, sz) = (g.constant(0.5), g.constant(4.2), g.constant(1.5));
+    let (dx, dy, dz) = (g.sub(x, sx), g.sub(y, sy), g.sub(z, sz));
+    let (dx2, dy2, dz2) = (g.un(UnOp::Square, dx), g.un(UnOp::Square, dy), g.un(UnOp::Square, dz));
+    let s = g.add(dx2, dy2);
+    let s = g.add(s, dz2);
+    let r = g.un(UnOp::Sqrt, s);
+    let rad = g.constant(0.15);
+    let dot = g.sub(r, rad);
+    let f = g.min(seam_plane, dot);
+    let (tape, ctx) = (Arc::new(Tape::new(&g, f)), Ctx::new(0.0, vec![]));
+
+    // 1. End-to-end: hidden sphere beside an untried failing seam cell is found, while
+    //    unqueried untried cells stay in the unresolved report.
+    let (m, u) = mesh_checked(&tape, &ctx, [0.0; 3], [8.0; 3], 1.0, Limit { bricks: usize::MAX, search: 1e6 }, 0.0).unwrap();
+    assert!(!m.tris.is_empty());
+    assert!(u.material > 0, "hidden sphere beside seam must still be found: {u:?}");
+    assert!(u.untried > 0, "unqueried untried cells must remain in unresolved report: {u:?}");
+    assert!(u.cells >= u.untried && u.thinner_than >= 2.0, "{u:?}");
+
+    // 2. Direct search check: an untried cell in `cells` is never treated as covering before
+    //    resolution, is resolved on demand when queried, and unqueried untried cells stay untouched.
+    let grid = Grid::new([0.0; 3], 1.0);
+    let make_brick = || brick(&tape, &tape, &ctx, &grid, Cell { i: [0; 3], size: B }, None, (&Default::default(), usize::MAX), Some(&Ran::default()), true).unwrap();
+    let br = make_brick();
+    let k_adj = (3 * B + B * B) as u16; // cell (0, 3, 1), adjacent to sphere cell (0, 4, 1)
+    let k_far = (7 + 3 * B + 7 * B * B) as u16; // cell (7, 3, 7), far from sphere
+    assert!(br.untried.iter().any(|&(k, _)| k == k_adj), "expected adjacent seam cell (0,3,1) to start untried");
+    assert!(br.untried.iter().any(|&(k, _)| k == k_far), "expected distant cell (7,3,7) to start untried");
+
+    let cells: std::collections::HashMap<[i64; 3], (u32, u8)> = br.patches.iter().enumerate().map(|(idx, p)| (p.0, (idx as u32, 1u8))).collect();
+    assert!(cells.contains_key(&cell_of(br.i0, k_adj)));
+    let mut failing: std::collections::HashSet<[i64; 3]> = br.open.iter().filter(|o| o.1 & CROSSED != 0).map(|o| cell_of(br.i0, o.0)).collect();
+    let mut untried_cells: std::collections::HashMap<[i64; 3], (usize, u16)> = br.untried.iter().map(|&(k, _)| (cell_of(br.i0, k), (0usize, k))).collect();
+    let mut bricks = vec![br];
+    let ran = Ran::default();
+    let (found, _, _, _) = search(&mut bricks, &tape, &ctx, &grid, 1e6, finest_length([0.0; 3], [8.0; 3]), &cells, &mut failing, &mut untried_cells, &ran);
+    assert!(found.iter().any(|f| f.0 == [0, 4, 1]), "untried cell must not cover hidden hit before resolution: {found:?}");
+    assert!(!untried_cells.contains_key(&cell_of(bricks[0].i0, k_adj)), "queried untried cell should be resolved");
+    assert!(failing.contains(&cell_of(bricks[0].i0, k_adj)), "resolved seam cell should be marked failing");
+    assert!(untried_cells.contains_key(&cell_of(bricks[0].i0, k_far)), "unqueried untried cell should remain untried");
+    assert!(bricks[0].untried.iter().any(|&(k, _)| k == k_far));
+
+    // 3. `resolve_untried` produces identical output regardless of `by_brick` key/cell ordering.
+    let mut bricks_asc = vec![make_brick(), make_brick()];
+    let mut bricks_rev = vec![make_brick(), make_brick()];
+    let ks_asc: Vec<u16> = bricks_asc[0].untried.iter().map(|&(k, _)| k).take(6).collect();
+    assert!(ks_asc.len() >= 4);
+    let mut ks_rev = ks_asc.clone();
+    ks_rev.reverse();
+    let mut by_asc = std::collections::HashMap::new();
+    by_asc.insert(0usize, ks_asc.clone());
+    by_asc.insert(1usize, ks_asc);
+    let mut by_rev = std::collections::HashMap::new();
+    by_rev.insert(1usize, ks_rev.clone());
+    by_rev.insert(0usize, ks_rev);
+    let failed_asc = resolve_untried(&mut bricks_asc, &by_asc, &ctx, &grid, &Ran::default());
+    let failed_rev = resolve_untried(&mut bricks_rev, &by_rev, &ctx, &grid, &Ran::default());
+    assert_eq!(failed_asc, failed_rev);
+    for bi in 0..2 {
+        assert_eq!(bricks_asc[bi].open, bricks_rev[bi].open);
+        assert_eq!(bricks_asc[bi].thin, bricks_rev[bi].thin);
+        assert_eq!(bricks_asc[bi].untried, bricks_rev[bi].untried);
+    }
 }

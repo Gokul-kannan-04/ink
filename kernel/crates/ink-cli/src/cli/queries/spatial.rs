@@ -1,5 +1,3 @@
-//! Point and ray queries, bounds, and distance between targets.
-
 use super::left_out;
 use super::mesh_output::regions_json;
 use super::target::whole_placed_field;
@@ -21,10 +19,6 @@ pub(crate) fn cmd_eval(s: &mut Session, a: &Args) -> Result<J, InkError> {
             .iter()
             .map(|&p| {
                 let d = eval_dual(&tape, &s.ctx, p);
-                // Each rate is a partial, every other param held: no form gives one through what it sets.
-                // Inside by the field's outward-rounded bounds at the point, as a probe claim reads it: where
-                // they reach across 0 (a float that rounds to the other side), not known, and the bounds given.
-                // At a 0 the sign rule reads a cube about the point.
                 let b = ink::eval::eval_interval(&tape, &s.ctx, p.map(ink::interval::I::point), None);
                 let band = (d[0] != 0.0 && b.lo <= 0.0 && b.hi >= 0.0 && b.lo < b.hi).then_some(b);
                 let inside = if band.is_some() { None } else { ink::sign::at(&tape, &s.ctx, p, d[0]) };
@@ -35,9 +29,6 @@ pub(crate) fn cmd_eval(s: &mut Session, a: &Args) -> Result<J, InkError> {
                 if shape.wants("d_dparams") {
                     r["d_dparams"] = (0..s.doc.params.len()).map(|k| (s.doc.params[k].name.clone(), n(d[5 + k]))).collect::<serde_json::Map<_, _>>().into();
                 }
-                // Attributes evaluate their own fields: only when wanted. A
-                // record (a part's datasheet, its JSON) is the same at every
-                // point: only when --keys names it (ink check lists its keys).
                 if shape.wants("attrs") {
                     r["attrs"] = attrs
                         .iter()
@@ -46,7 +37,6 @@ pub(crate) fn cmd_eval(s: &mut Session, a: &Args) -> Result<J, InkError> {
                         .collect::<serde_json::Map<_, _>>()
                         .into();
                 }
-                // Undefined cases this value passed through (each gave 0).
                 let undefined: Vec<J> = ink::eval::undefined_cases(&tape, &s.ctx, &[p])
                     .iter()
                     .map(|u| {
@@ -69,18 +59,16 @@ pub(crate) fn cmd_eval(s: &mut Session, a: &Args) -> Result<J, InkError> {
 
 pub(crate) fn cmd_bounds(s: &mut Session, a: &Args) -> Result<J, InkError> {
     let items = s.items(a)?;
-    let boxes: Vec<_> = items.iter().filter_map(|it| s.item_bounds(it)).map(|b| (b.0, b.1)).collect();
+    let enclosures: Vec<_> = items.iter().map(|it| s.item_bounds_checked(it).map_err(|_| InkError::bounds_stopped(&it.label))).collect::<Result<_, _>>()?;
+    let boxes = enclosures.iter().filter_map(|(b, _)| b.map(|b| (b.0, b.1)));
     let fields = s.doc.placed_reads(&items);
     ink::validity::refuse(&s.doc, &s.ctx, &fields, boxes, a.cell("res")?.unwrap_or(f64::INFINITY))?;
     let mut out = Vec::new();
     let mut all = Vec::new();
     let mut open = false;
-    for it in &items {
-        // A shape not proven bounded has no box: what lies in the window is
-        // reported, as that.
-        let whole = s.item_whole(it);
+    for (it, (bounds, whole)) in items.iter().zip(enclosures) {
         open |= !whole;
-        let mut r = match s.item_bounds(it) {
+        let mut r = match bounds {
             Some((lo, hi, h)) => {
                 if whole {
                     all.push((lo, hi, h));
@@ -90,8 +78,6 @@ pub(crate) fn cmd_bounds(s: &mut Session, a: &Args) -> Result<J, InkError> {
             None if whole => json!({"target": it.label, "empty": true}),
             None => json!({"target": it.label}),
         };
-        // Not proven bounded: min and max (if any) bound the part in the
-        // window only.
         if !whole {
             r["unbounded"] = json!(true);
         }
@@ -106,15 +92,12 @@ pub(super) fn parse_v3(a: &Args, key: &str) -> Result<V3, InkError> {
     json_v3(&v).ok_or_else(|| InkError::msg(format!("--{key} must be a JSON array of 3 numbers [x,y,z]")))
 }
 
-/// Construction names (outermost first) at a point, by provenance.
 fn names_at(s: &Session, tape: &Tape, p: V3) -> Vec<String> {
     ink::eval::provenance(tape, &s.ctx, p).iter().map(|&t| s.doc.g.tag_names[t as usize].clone()).collect()
 }
 
 pub(crate) fn cmd_ray(s: &mut Session, a: &Args) -> Result<J, InkError> {
     use rayon::prelude::*;
-    // One ray (--from, --dir) or many (--rays '[[[ox,oy,oz],[dx,dy,dz]], ...]',
-    // or @file / - like --points): the targets compile once for all of them.
     let rays: Vec<(V3, V3)> = match json_arg(a, "rays")? {
         Some(v) => v
             .as_array()
@@ -136,26 +119,22 @@ pub(crate) fn cmd_ray(s: &mut Session, a: &Args) -> Result<J, InkError> {
     let items = s.items(a)?;
     let fields: Vec<u32> = items.iter().map(|it| s.doc.placed_field(it)).collect();
     let targets: Vec<(String, Arc<Tape>, Tape)> = items.iter().zip(&fields).map(|(it, &f)| (it.label.clone(), s.clipped(f), Tape::new(&s.doc.g, f))).collect();
-    // Where the targets can be: their reaches (the window for those not
-    // proven bounded, which a ray may hit beyond).
     let reaches: Vec<Reach> = fields.iter().map(|&f| s.reach(f)).collect();
+    for (it, r) in items.iter().zip(&reaches) {
+        r.check_stopped(&it.label)?;
+    }
     let (lo, hi) = reaches.iter().map(|r| (r.lo, r.hi)).fold(ink::v3::EMPTY_BOX, ink::v3::box_union);
     let open = reaches.iter().any(|r| !r.whole);
     let (ctx, tag_names) = (&s.ctx, &s.doc.g.tag_names);
-    // Tapes simplified per block of where the targets can be, shared by
-    // the rays through each block.
     let ext = max_extent(lo, hi);
     let locals: Vec<ink::octree::Local> = targets.iter().map(|(_, tape, _)| ink::octree::Local::new(tape, ctx, lo, ext / 256.0)).collect();
     let out: Vec<J> = rays
         .par_iter()
         .map(|&(o, dir)| {
-            // Default reach: until the ray leaves where the targets can be.
             let exit = (0..3).filter(|&k| dir[k] != 0.0).map(|k| ((if dir[k] > 0.0 { hi[k] } else { lo[k] }) - o[k]) / dir[k]).fold(f64::INFINITY, f64::min).max(0.0);
             let tmax = exit;
             let mut hits = Vec::new();
             for ((label, _, raw), local) in targets.iter().zip(&locals) {
-                // Where the ray enters material. One starting inside says
-                // so, at its origin: it has entered nowhere, so no normal.
                 if let Some(query::RayHit { t, rounding }) = query::ray_to(local, o, dir, (0.0, tmax), query::Side::Inside, 1e-9 * tmax.abs().max(1.0)) {
                     let p = [o[0] + t * dir[0], o[1] + t * dir[1], o[2] + t * dir[2]];
                     let g = ink::eval::eval_grads(raw, ctx, &[p])[0];
@@ -180,15 +159,11 @@ pub(crate) fn cmd_ray(s: &mut Session, a: &Args) -> Result<J, InkError> {
             json!({"from": v3(o), "dir": v3(dir), "max": n(tmax), "nearest": hits.first().cloned(), "hits": hits})
         })
         .collect();
-    // Hits are sign changes found with interval pruning (never skipped); t
-    // is the distance along the unit direction.
     let records = Records::new(a);
     let mut r = match a.get("rays") {
-        // One ray, not as a table: its record is the output.
         None => records.picked(out, &[], &[])?.remove(0),
         Some(_) => json!({"rays": records.shape(out, &[])?}),
     };
-    // A target not proven bounded: hits are searched in the window only.
     if open {
         r["unbounded"] = json!(true);
     }
@@ -196,8 +171,6 @@ pub(crate) fn cmd_ray(s: &mut Session, a: &Args) -> Result<J, InkError> {
 }
 
 pub(crate) fn cmd_distance(s: &mut Session, a: &Args) -> Result<J, InkError> {
-    // A target's bodies as one shape (of none, an empty assembly's, the
-    // empty shape, as shape-of reads it: the distance query refuses it).
     let union = |s: &mut Session, t: &str| -> Result<(u32, String), InkError> {
         let items = s.doc.items(t)?;
         let shapes: Vec<u32> = items.iter().map(|it| s.doc.placed_field(it)).collect();
@@ -207,22 +180,21 @@ pub(crate) fn cmd_distance(s: &mut Session, a: &Args) -> Result<J, InkError> {
     let (fb, lb) = union(s, a.get("b").ok_or_else(|| InkError::msg("distance needs --a TARGET --b TARGET"))?)?;
     let res = a.cell("res")?;
     let (ra, rb) = (s.reach(fa), s.reach(fb));
+    if let Err(e) = ra.check_stopped(&la).and_then(|()| rb.check_stopped(&lb)) {
+        return Ok(json!({"a": la, "b": lb, "overlapping": null, "stopped": true, "reason": e.message, "boxes": 0,
+            "distance": {"lower_proven": 0.0, "upper_witness": null},
+            "witness": {"on_a": null, "on_b": null, "name_a": null, "name_b": null}}));
+    }
     let finest = res.unwrap_or(f64::INFINITY).min(s.accuracy());
     ink::validity::refuse(&s.doc, &s.ctx, &[fa, fb], [(ra.lo, ra.hi), (rb.lo, rb.hi)], finest)?;
     let both = s.doc.g.max(fa, fb);
-    // What the targets read that is not exact (sampled fields, solved
-    // values not certified): whether they overlap is then not said, as no
-    // claim on such inputs is guaranteed (claims::check); the bracket's
-    // lower bound is proven only by guaranteed answers already.
     let inexact = s.doc.inexact(&[fa, fb], &s.certified());
-    // A point inside both, exactly: a witness needs no accuracy, however
-    // shallow the overlap (one in the window is one all the same).
     let (meet, all) = s.prove_with(both, &s.proof_options(res, 0.0));
     if meet.disproven() && !inexact.any() {
         return Ok(json!({"a": la, "b": lb, "overlapping": true, "distance": 0, "overlap": proof_json(&meet, &Names { all: &param_names(s), read: &[] }, None)}));
     }
     let (ta, tb) = (Tape::new(&s.doc.g, fa), Tape::new(&s.doc.g, fb));
-    let whole = s.whole(fa) || s.whole(fb);
+    let whole = ra.whole || rb.whole;
     let d = ink::claims::distance(s, fa, fb, ink::claims::ClaimOptions { res, ..Default::default() })?;
     let mut distance = json!({"lower_proven": n(d.lower), "upper_witness": d.upper.map(|u| n(u.0))});
     if let Some(u) = d.undecided {
@@ -231,17 +203,7 @@ pub(crate) fn cmd_distance(s: &mut Session, a: &Args) -> Result<J, InkError> {
     let (p, q) = d.upper.map_or(([f64::NAN; 3], [f64::NAN; 3]), |x| (x.1, x.2));
     let fa_names = names_at(s, &ta, p);
     let fb_names = names_at(s, &tb, q);
-    // The true minimum distance lies in [lower_proven, upper_witness]:
-    // lower_proven proven (every point of each target at least that from
-    // the other; where the clearance at undecided_at could not be decided
-    // at the finest cells the search reaches, that clearance), and the
-    // distance between witness points confirmed inside their targets, to
-    // the model's accuracy by one search of `boxes` boxes (stopped: by the
-    // call's time limit).
     let boxes = d.boxes;
-    // Apart where their intersection is proven empty, all of it, or a
-    // clearance above 0 is proven; else (surfaces that coincide, or inputs
-    // that are not exact) unknown.
     let overlapping = if !inexact.any() && ((meet.exact() && all) || d.lower > 0.0) { json!(false) } else { J::Null };
     let mut r = json!({"a": la, "b": lb, "overlapping": overlapping, "distance": distance, "boxes": boxes,
               "witness": {"on_a": v3(p), "on_b": v3(q), "name_a": fa_names.last(), "name_b": fb_names.last()}});
@@ -253,13 +215,19 @@ pub(crate) fn cmd_distance(s: &mut Session, a: &Args) -> Result<J, InkError> {
 }
 
 pub(crate) fn cmd_components(s: &mut Session, a: &Args) -> Result<J, InkError> {
-    // Each target's shells, from a mesh (an estimate), and its cavities
-    // counted as the `cavities` claim counts them (ModelView::components).
     let res = a.cell("res")?;
     let mut out = Vec::new();
     let mut warnings = Vec::new();
     for it in s.items(a)? {
-        let field = whole_placed_field(s, &it)?;
+        let field = match whole_placed_field(s, &it) {
+            Ok(field) => field,
+            Err(e) if e.open == Some(ink::lang::Open::Stopped) => {
+                warnings.push(format!("{}: the call's time limit passed before its enclosure was proven", it.label));
+                out.push(json!({"target": it.label, "cavities": null, "proven": {"cavities": {"ended": ink::query::Ended::Stopped}}}));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let Some(m) = s.components(field, res).map_err(|e| InkError { message: format!("'{}': {}", it.label, e.message), ..e })? else {
             warnings.push(format!("{}: empty target", it.label));
             continue;

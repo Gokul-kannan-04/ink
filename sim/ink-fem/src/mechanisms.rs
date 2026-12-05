@@ -1,12 +1,6 @@
-//! The rigid motions the supports leave free, and a study whose loads drive
-//! one.
-
 use crate::eigen::dense_sym_eigen;
 use ink_core::{V3, v3};
 
-/// The failure of a study whose loads drive a free rigid motion (what it
-/// is, the loads' work along it per unit, and that work's unit): no
-/// static solution.
 pub(crate) fn driven_failure(what: &str, work: f64, unit: &str) -> String {
     format!(
         "the supports leave the part free to {what}, and the loads drive it ({} {unit}): a mechanism, \
@@ -15,9 +9,6 @@ pub(crate) fn driven_failure(what: &str, work: f64, unit: &str) -> String {
     )
 }
 
-/// The six rigid motions of a piece at a point: translations along x, y, z,
-/// and turns about x, y, z through its centroid, scaled by its size so
-/// none moves a point of it more than 1.
 pub(crate) fn rigid_mode(p: V3, cent: V3, size: f64, r: usize) -> V3 {
     let mut out = [0.0; 3];
     if r < 3 {
@@ -32,17 +23,8 @@ pub(crate) fn rigid_mode(p: V3, cent: V3, size: f64, r: usize) -> V3 {
     out
 }
 
-/// The rigid motions the supports leave free, as a description and their
-/// displacement per unit (1 rad for a turn, 1 mm for a slide) over the
-/// dofs. Per piece (`comp_of` per node, its centroid and size), `blocks`
-/// is the supports' penalty energy over its six rigid motions (6 x 6) and
-/// `scale` that of a translation were every support held on every axis;
-/// the low-rank terms add theirs, coupling the pieces a support's free
-/// motions span. The elastic stiffness gives a rigid motion no energy, so a
-/// motion is free when the supports give it none: under 1e-9 of the scale
-/// (a support's own weakest hold, a thin band turning about its axis, is
-/// about its (thickness / size)^2, and rounding 1e-16).
-#[allow(clippy::too_many_arguments)]
+/// A motion is free where the supports give it under 1e-9 of the scale: a support's own weakest hold
+/// (a thin band turning about its axis) is about (thickness / size)^2, rounding 1e-16.
 pub(crate) fn free_rigid_motions(
     pos: &[V3],
     comp_of: &[usize],
@@ -53,8 +35,6 @@ pub(crate) fn free_rigid_motions(
     lowrank: &[(f64, Vec<f64>)],
 ) -> Vec<(String, Vec<f64>, bool)> {
     let nc = cent.len();
-    // Each low-rank term over the pieces' rigid motions, and the pieces it
-    // couples.
     let terms: Vec<(f64, Vec<f64>)> = lowrank
         .iter()
         .map(|(w, g)| {
@@ -94,7 +74,6 @@ pub(crate) fn free_rigid_motions(
             continue;
         }
         let dim = 6 * members.len();
-        // The energy, scaled per piece by its translation scale.
         let mut a = vec![0.0; dim * dim];
         let at = |i: usize| members[i / 6] * 6 + i % 6;
         for i in 0..dim {
@@ -112,15 +91,12 @@ pub(crate) fn free_rigid_motions(
         if null.is_empty() {
             continue;
         }
-        // A basis that separates slides from turns: combinations with no
-        // turn first (the null space of the turn parts), then the turns,
-        // with the slides' share taken out.
         let m = null.len();
-        let turn_part = |x: &[f64]| -> Vec<f64> { (0..dim).filter(|i| i % 6 >= 3).map(|i| x[i]).collect() };
+        let turn_part = |i: usize| null[i].as_chunks::<6>().0.iter().flat_map(|piece| &piece[3..]);
         let mut tt = vec![0.0; m * m];
         for i in 0..m {
             for j in 0..m {
-                tt[i * m + j] = turn_part(&null[i]).iter().zip(turn_part(&null[j])).map(|(a, b)| a * b).sum();
+                tt[i * m + j] = turn_part(i).zip(turn_part(j)).map(|(a, b)| a * b).sum();
             }
         }
         let (tv, tvec) = dense_sym_eigen(&tt, m);
@@ -136,14 +112,10 @@ pub(crate) fn free_rigid_motions(
             basis.push(x);
         }
         for (mode, x) in basis.into_iter().enumerate() {
-            // Back to amplitudes of the rigid motions, then of the piece that
-            // moves most: its translation of the centroid and its turn.
             let mut amp: Vec<f64> = (0..dim).map(|i| x[i] / scale[members[i / 6]].sqrt()).collect();
             let (k, _) = (0..members.len()).map(|k| (k, (0..6).map(|r| amp[k * 6 + r].powi(2)).sum::<f64>())).fold((0, -1.0), |a, b| if b.1 > a.1 { b } else { a });
             let c = members[k];
-            // An eigenvector's sign is arbitrary: the motion is said along
-            // its direction (the turn's axis, else the slide's) with the
-            // largest component positive.
+            // An eigenvector's sign is arbitrary: orient it so its largest component is positive.
             let part = |o: usize| -> V3 { std::array::from_fn(|d| amp[k * 6 + o + d]) };
             let dir = if v3::norm(part(3)) > 1e-6 * v3::norm(part(0)) { part(3) } else { part(0) };
             if dir[(0..3).fold(0, |m, d| if dir[d].abs() > dir[m].abs() { d } else { m })] < 0.0 {
@@ -154,12 +126,11 @@ pub(crate) fn free_rigid_motions(
             let (tl, wl) = (v3::norm(t), v3::norm(w));
             let r6 = |v: f64| (v * 1e4).round() / 1e4 + 0.0;
             let f3 = |v: V3| format!("({}, {}, {})", r6(v[0]), r6(v[1]), r6(v[2]));
-            // Per unit: a turn per radian, a slide per mm.
-            let unit = if wl * size[c] > 1e-6 * tl { wl } else { tl };
-            let mut what = if wl * size[c] > 1e-6 * tl {
+            let turns = wl * size[c] > 1e-6 * tl;
+            let unit = if turns { wl } else { tl };
+            let mut what = if turns {
                 let axis = w.map(|v| v / wl);
-                // The axis's point nearest the origin (w x u0 / |w|^2, u0 the
-                // motion there), and any pitch along it.
+                // The axis's point nearest the origin is w x u0 / |w|^2, u0 the motion there.
                 let wc = v3::cross(w, cent[c]);
                 let u0: V3 = std::array::from_fn(|d| t[d] - wc[d]);
                 let p = v3::cross(w, u0).map(|x| x / (wl * wl));

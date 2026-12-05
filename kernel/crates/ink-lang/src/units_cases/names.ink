@@ -10,3 +10,7 @@
 (def dC (- 30degC 20degC))
 (def linear (* 2mm 60rpm))
 (fn multiply (a b) (* a b))
+(def p20 20bar)
+(def factor 2)
+(def L 10mm)
+(fn twice () (* factor 1))

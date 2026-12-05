@@ -33,9 +33,3 @@ if failed:
     sys.exit("failed: " + " ".join(os.path.relpath(f) for f in failed))
 PY
 cargo test --doc "$@"
-# Beside it in the private repository, the viewer builds on the kernel's
-# graph (a new node kind breaks it unseen): built, not tested, for every
-# kernel change. Not shipped with the kernel, so not there for a release.
-if [ -f ../viewer/Cargo.toml ]; then
-    cargo check --manifest-path ../viewer/Cargo.toml --locked --bin ink-view
-fi

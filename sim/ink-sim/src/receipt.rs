@@ -1,33 +1,49 @@
-//! A solve's setup receipt: where each support and load landed, what each
-//! holds or pushes, the material and where each property came from, and
-//! the bodies left out, so a setup is checked in a minute (a force on the
-//! wrong end, a clamp where the bolt is not, reads at a glance). `ink
-//! solve` gives it in its JSON, and in words with `--plain`.
+//! A solve's setup receipt: where each support and load landed, the
+//! material's sources and the bodies left out, so a misplaced load or
+//! clamp reads at a glance.
 
-use crate::{Boundary, Footprint, SolvedStudy, Study, StudyPhysics};
+use crate::eval::Ctx;
+use crate::tape::Tape;
+use crate::{Boundary, Footprint, Landing, Report, SolvedStudy, Study, StudyPhysics};
+use ink_core::V3;
 use ink_core::v3 as vec3;
 use ink_lang::command::{n, v3};
 use ink_lang::view::ModelView;
 use serde_json::{Value as J, json};
 
-/// At most this many bodies are each checked against the study's shape.
 const MAX_BODIES: usize = 200;
-/// Points a side of a body's box sampled to find whether the study holds it.
 const BODY_SAMPLES: usize = 16;
 
-/// The receipt, into `out` (`study_summary`'s): each load's and fix's place,
-/// each fix's directions and share, the material's sources, and the bodies.
-pub(crate) fn add(out: &mut J, s: &mut ModelView, sv: &SolvedStudy, name: &str) {
-    let r = &sv.sol.report;
+pub(crate) struct Of<'a> {
+    physics: StudyPhysics,
+    report: &'a Report,
+    shape: (&'a std::sync::Arc<Tape>, &'a Ctx),
+    holds: Box<dyn Fn(V3) -> bool + 'a>,
+    /// Fixes go in `out["reactions"]` when solved, else in `out["fixes"]`.
+    solved: bool,
+}
+
+impl<'a> Of<'a> {
+    pub(crate) fn solved(sv: &'a SolvedStudy) -> Self {
+        Of { physics: sv.physics, report: &sv.sol.report, shape: (&sv.shape_field.0, &sv.shape_field.1), holds: Box::new(|p| sv.sol.value_at(p).is_some()), solved: true }
+    }
+
+    /// `solved`: the landing's report carries its held solve's reactions.
+    pub(crate) fn set_up(l: &'a Landing, physics: StudyPhysics, shape: (&'a std::sync::Arc<Tape>, &'a Ctx), solved: bool) -> Self {
+        Of { physics, report: &l.report, shape, holds: Box::new(|p| l.holds(p)), solved }
+    }
+}
+
+pub(crate) fn add(out: &mut J, s: &mut ModelView, sv: &Of, name: &str) {
+    let r = sv.report;
     let st = s.doc.form::<Study>(name).expect("a solved study");
     let heat = matches!(sv.physics, StudyPhysics::Heat { .. });
-    // (the part's centroid: what moments are also given about)
     let center = r.centroid;
     let about_center = |force: [f64; 3], moment: [f64; 3]| v3(vec3::sub(moment, vec3::cross(center, force)));
     if !heat {
         out["part_centroid_mm"] = v3(center);
     }
-    // Loads: gravity's first, where the study has it.
+    // Gravity's load, where there is one, comes first.
     let body = r.applied.len().saturating_sub(st.loads.len());
     for (i, (_, total)) in r.applied.iter().enumerate() {
         let Some(load) = out["loads"].get_mut(i) else { break };
@@ -45,11 +61,7 @@ pub(crate) fn add(out: &mut J, s: &mut ModelView, sv: &SolvedStudy, name: &str) 
             load["moment_about_part_centroid_nmm"] = about_center(*total, *m);
         }
     }
-    // Fixes: what each holds, where, and its share of all the reactions.
-    let size = |v: &[f64; 3]| if heat { v[0].abs() } else { vec3::norm(*v) };
-    let all: f64 = r.reactions.iter().map(|(_, v)| size(v)).sum();
-    for (j, (fx, (_, total))) in st.fixes.iter().zip(&r.reactions).enumerate() {
-        let Some(rx) = out["reactions"].get_mut(j) else { break };
+    let place = |j: usize, fx: &crate::StudyFix, rx: &mut J| {
         let (dofs, holds) = holds(s, fx, heat);
         rx["dofs"] = json!(dofs);
         rx["holds"] = json!(holds);
@@ -58,12 +70,31 @@ pub(crate) fn add(out: &mut J, s: &mut ModelView, sv: &SolvedStudy, name: &str) 
             (_, Some(Some(f))) => landed(f),
             _ => json!({"unavailable": "its region meets none of the part's surface or material"}),
         };
-        rx["share"] = if all > 0.0 { n(size(total) / all) } else { J::Null };
-        if !heat && let Some(m) = r.reaction_moments.get(j) {
-            rx["moment_about_part_centroid_nmm"] = about_center(*total, *m);
+    };
+    if sv.solved {
+        let size = |v: &[f64; 3]| if heat { v[0].abs() } else { vec3::norm(*v) };
+        let all: f64 = r.reactions.iter().map(|(_, v)| size(v)).sum();
+        for (j, (fx, (_, total))) in st.fixes.iter().zip(&r.reactions).enumerate() {
+            let Some(rx) = out["reactions"].get_mut(j) else { break };
+            place(j, fx, rx);
+            rx["share"] = if all > 0.0 { n(size(total) / all) } else { J::Null };
+            if !heat && let Some(m) = r.reaction_moments.get(j) {
+                rx["moment_about_part_centroid_nmm"] = about_center(*total, *m);
+            }
         }
+    } else {
+        out["fixes"] = J::Array(
+            st.fixes
+                .iter()
+                .enumerate()
+                .map(|(j, fx)| {
+                    let mut o = json!({"name": fx.name});
+                    place(j, fx, &mut o);
+                    o
+                })
+                .collect(),
+        );
     }
-    // The material, and where each property came from.
     let num = |f: Option<crate::graph::NodeId>| f.map(|f| s.doc.g.as_const(f).map_or(json!("a field"), n));
     let from: serde_json::Map<String, J> = st.material_from.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
     match sv.physics {
@@ -91,7 +122,6 @@ pub(crate) fn add(out: &mut J, s: &mut ModelView, sv: &SolvedStudy, name: &str) 
     }
 }
 
-/// A footprint as JSON: where, how big, and a pressure's range.
 fn landed(f: &Footprint) -> J {
     let mut o = json!({"at": v3(f.at), "lo": v3(f.lo), "hi": v3(f.hi)});
     if f.area > 0.0 {
@@ -106,8 +136,6 @@ fn landed(f: &Footprint) -> J {
     o
 }
 
-/// What a fix holds: its directions (`x`, `y`, `z`, `normal`, `temperature`,
-/// `convection`), and in words, with what it leaves free.
 fn holds(s: &ModelView, fx: &crate::StudyFix, heat: bool) -> (Vec<&'static str>, String) {
     let num = |f: crate::graph::NodeId| s.doc.g.as_const(f);
     if heat {
@@ -144,20 +172,21 @@ fn holds(s: &ModelView, fx: &crate::StudyFix, heat: bool) -> (Vec<&'static str>,
     (dofs, said.join("; "))
 }
 
-/// The model's bodies the solve holds, and those it left out and why: by
-/// points through each body's box, inside it, against the study's shape and
-/// the cells solved. None where the model has no bodies (a study of a field);
-/// says why where there are more than `MAX_BODIES`.
-fn bodies(s: &mut ModelView, sv: &SolvedStudy) -> Option<J> {
+/// Which bodies the solve holds and which it left out, by sampling each body's box.
+fn bodies(s: &mut ModelView, sv: &Of) -> Option<J> {
     let items = s.doc.default_items().ok().filter(|v| !v.is_empty())?;
     if items.len() > MAX_BODIES {
         return Some(json!({"unavailable": format!("more than {MAX_BODIES} bodies ({})", items.len())}));
     }
-    let (study, ctx) = &sv.shape_field;
-    let dropped = sv.sol.report.dropped_cells > 0;
+    let (study, ctx) = sv.shape;
+    let dropped = sv.report.dropped_cells > 0;
     let (mut solved, mut left) = (Vec::new(), Vec::new());
     for it in &items {
-        let Some((lo, hi, _)) = s.item_bounds(it) else { continue };
+        let (bounds, _) = match s.item_bounds_checked(it) {
+            Ok(bounds) => bounds,
+            Err(_) => return Some(json!({"unavailable": ink_lang::InkError::bounds_stopped(&it.label).message})),
+        };
+        let Some((lo, hi, _)) = bounds else { continue };
         let f = s.doc.placed_field(it);
         let tape = crate::tape::Tape::new(&s.doc.g, f);
         let k = BODY_SAMPLES;
@@ -166,12 +195,11 @@ fn bodies(s: &mut ModelView, sv: &SolvedStudy) -> Option<J> {
         crate::eval::eval_points(&tape, &s.ctx, &pts, &mut body);
         let inside: Vec<[f64; 3]> = pts.iter().zip(&body).filter(|(_, v)| **v < 0.0).map(|(p, _)| *p).collect();
         if inside.is_empty() {
-            // (thinner than its samples: not judged)
             continue;
         }
         crate::eval::eval_points(study, ctx, &inside, &mut shape);
         let in_shape: Vec<[f64; 3]> = inside.iter().zip(&shape).filter(|(_, v)| **v < 0.0).map(|(p, _)| *p).collect();
-        let in_cells = in_shape.iter().filter(|p| sv.sol.value_at(**p).is_some()).count();
+        let in_cells = in_shape.iter().filter(|p| (sv.holds)(**p)).count();
         let (all, shape, cells) = (inside.len() as f64, in_shape.len() as f64, in_cells as f64);
         let why = if in_shape.is_empty() {
             Some("outside the study's shape".to_string())
@@ -197,7 +225,6 @@ pub(crate) mod words {
     use serde_json::Value as J;
     use std::fmt::Write;
 
-    /// A number to 4 significant digits.
     pub(crate) fn g(v: f64) -> String {
         if !v.is_finite() {
             return "none".into();
@@ -221,21 +248,15 @@ pub(crate) mod words {
         format!("({}, {}, {})", g(c[0]), g(c[1]), g(c[2]))
     }
 
-    fn num(v: &J) -> Option<f64> {
-        v.as_f64()
-    }
-
     fn vec(v: &J) -> Option<String> {
         let a = v.as_array().filter(|a| a.len() == 3)?;
-        Some(point([num(&a[0])?, num(&a[1])?, num(&a[2])?]))
+        Some(point([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?]))
     }
 
-    /// A value: a number, a vector, or a string as it is.
     fn any(v: &J) -> String {
-        vec(v).or_else(|| num(v).map(g)).or_else(|| v.as_str().map(str::to_string)).unwrap_or_else(|| "none".into())
+        vec(v).or_else(|| v.as_f64().map(g)).or_else(|| v.as_str().map(str::to_string)).unwrap_or_else(|| "none".into())
     }
 
-    /// Where a footprint lies: its measures, its box, its centre.
     fn place(l: &J, centre: &str) -> String {
         if let Some(p) = l["plane"].as_str() {
             return format!("on the plane {p}");
@@ -244,13 +265,13 @@ pub(crate) mod words {
             return format!("nowhere: {why}");
         }
         let mut said = Vec::new();
-        if let Some(a) = num(&l["area_mm2"]) {
+        if let Some(a) = l["area_mm2"].as_f64() {
             said.push(format!("{} mm2 of surface", g(a)));
         }
-        if let Some(v) = num(&l["volume_mm3"]) {
+        if let Some(v) = l["volume_mm3"].as_f64() {
             said.push(format!("{} mm3 of material", g(v)));
         }
-        let range = |a: usize| format!("{} {}..{}", ["x", "y", "z"][a], g(num(&l["lo"][a]).unwrap_or(f64::NAN)), g(num(&l["hi"][a]).unwrap_or(f64::NAN)));
+        let range = |a: usize| format!("{} {}..{}", ["x", "y", "z"][a], g(l["lo"][a].as_f64().unwrap_or(f64::NAN)), g(l["hi"][a].as_f64().unwrap_or(f64::NAN)));
         let mut s = format!("on {}, {} {} {}, {centre} {} mm", said.join(" and "), range(0), range(1), range(2), any(&l["at"]));
         if let Some(p) = l.get("pressure_mpa") {
             let _ = write!(s, "; pressure {}..{} MPa, mean {}", any(&p["min"]), any(&p["max"]), any(&p["mean"]));
@@ -258,11 +279,23 @@ pub(crate) mod words {
         s
     }
 
-    /// The receipt (`receipt::add`'s, in `out`), and what the solve found, in words.
     pub(crate) fn of(out: &J) -> String {
         let mut s = String::new();
         let heat = out["material"].get("k_w_mk").is_some();
-        let _ = writeln!(s, "study {} on cells of {} mm ({})", any(&out["study"]), any(&out["res"]), any(&out["estimate"]));
+        let setup = out["setup_only"] == J::Bool(true);
+        let reacted = out["reactions"].is_array();
+        if setup && reacted {
+            let _ = writeln!(
+                s,
+                "study {} set up on cells of {} mm; its reactions are the solve ink holds; no displacement, stress or temperature",
+                any(&out["study"]),
+                any(&out["res"])
+            );
+        } else if setup {
+            let _ = writeln!(s, "study {} set up on cells of {} mm, not solved: no displacement, stress, temperature or reaction", any(&out["study"]), any(&out["res"]));
+        } else {
+            let _ = writeln!(s, "study {} on cells of {} mm ({})", any(&out["study"]), any(&out["res"]), any(&out["estimate"]));
+        }
         let m = &out["material"];
         let from = |k: &str| m["from"][k].as_str().map_or(String::new(), |f| format!(" from {f}"));
         let props: &[(&str, &str, &str)] = if heat {
@@ -278,16 +311,20 @@ pub(crate) mod words {
             } else {
                 let names = |v: &J| v.as_array().map_or(String::new(), |a| a.iter().map(any).collect::<Vec<_>>().join(", "));
                 let left: Vec<String> = b["left_out"].as_array().into_iter().flatten().map(|l| format!("{} ({})", any(&l["body"]), any(&l["why"]))).collect();
-                let _ = writeln!(s, "bodies: solved {}{}", names(&b["solved"]), if left.is_empty() { String::new() } else { format!("; left out {}", left.join(", ")) });
+                let held = if setup { "included" } else { "solved" };
+                let _ = writeln!(s, "bodies: {held} {}{}", names(&b["solved"]), if left.is_empty() { String::new() } else { format!("; left out {}", left.join(", ")) });
             }
         }
         let unit = if heat { "W" } else { "N" };
         let centre = out.get("part_centroid_mm").map(|c| format!(" (moments in N mm; about the part's centroid {} mm)", any(c))).unwrap_or_default();
         let _ = writeln!(s, "fixes{centre}:");
-        for rx in out["reactions"].as_array().into_iter().flatten() {
+        for rx in out[if reacted { "reactions" } else { "fixes" }].as_array().into_iter().flatten() {
             let _ = writeln!(s, "  {}: holds {}", any(&rx["name"]), any(&rx["holds"]));
             let _ = writeln!(s, "    {}", place(&rx["landed"], "centred at"));
-            let share = num(&rx["share"]).map_or(String::new(), |v| format!(", {}% of all", g(100.0 * v)));
+            if !reacted {
+                continue;
+            }
+            let share = rx["share"].as_f64().map_or(String::new(), |v| format!(", {}% of all", g(100.0 * v)));
             let moment = rx.get("moment_about_part_centroid_nmm").map_or(String::new(), |m| format!("; moment {}", any(m)));
             let _ = writeln!(s, "    takes {} {unit}{share}{moment}", any(&rx["total"]));
         }
@@ -301,21 +338,23 @@ pub(crate) mod words {
                 let _ = writeln!(s, "    moment {} about the origin, {} about the part's centroid", any(m), any(&l["moment_about_part_centroid_nmm"]));
             }
         }
-        let r = &out["results"];
-        let read = |key: &str, what: &str, unit: &str| r.get(key).and_then(|v| num(&v["value"]).map(|x| format!("{what} {}{unit} at {}", g(x), any(&v["at"]))));
-        let mut found: Vec<String> = [
-            read("max_displacement_mm", "max displacement", " mm"),
-            read("max_von_mises_mpa", "max von Mises", " MPa"),
-            read("min_safety_factor", "least safety factor", ""),
-            read("max_temperature", "max temperature", " C"),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        found.extend(r["modes"].as_array().and_then(|m| m.first()).map(|m| format!("lowest mode {} Hz", any(&m["frequency_hz"]))));
-        found.extend(r.get("unavailable").map(|w| format!("none: {}", any(w))));
-        let _ = writeln!(s, "results: {}", found.join("; "));
-        let _ = writeln!(s, "equilibrium imbalance {}", any(&out["equilibrium_imbalance"]));
+        if !setup {
+            let r = &out["results"];
+            let read = |key: &str, what: &str, unit: &str| r.get(key).and_then(|v| v["value"].as_f64().map(|x| format!("{what} {}{unit} at {}", g(x), any(&v["at"]))));
+            let mut found: Vec<String> = [
+                read("max_displacement_mm", "max displacement", " mm"),
+                read("max_von_mises_mpa", "max von Mises", " MPa"),
+                read("min_safety_factor", "least safety factor", ""),
+                read("max_temperature", "max temperature", " C"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            found.extend(r["modes"].as_array().and_then(|m| m.first()).map(|m| format!("lowest mode {} Hz", any(&m["frequency_hz"]))));
+            found.extend(r.get("unavailable").map(|w| format!("none: {}", any(w))));
+            let _ = writeln!(s, "results: {}", found.join("; "));
+            let _ = writeln!(s, "equilibrium imbalance {}", any(&out["equilibrium_imbalance"]));
+        }
         for w in out["warnings"].as_array().into_iter().flatten() {
             let _ = writeln!(s, "warning: {}", any(w));
         }

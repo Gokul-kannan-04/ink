@@ -1,27 +1,16 @@
-//! What this release holds back, refused by name: a model or a command
-//! that uses it reads that it is not in this release, never that it is
-//! unknown or misspelt. Each is a package not yet ready to be relied on,
-//! kept and tested apart; it joins a release as a package again once it
-//! is.
-
 use ink::lang::command::{Args, Command, Run};
 use ink::lang::sexp::Sexp;
 use ink::lang::{Form, InkError, Package, Reader, Registry, Value};
 use std::sync::Arc;
 
-/// A package held back: the heads it owned, each refused.
 pub struct Withheld {
-    /// The package's name (`flow`).
     pub name: &'static str,
-    /// What it did, for the refusal (`flow (lattice Boltzmann on the GPU, with conjugate heat)`).
     pub what: &'static str,
-    /// Its top-level forms, values and commands.
     pub forms: &'static [&'static str],
     pub values: &'static [&'static str],
     pub commands: &'static [Command],
 }
 
-/// Every package this release holds back.
 pub static WITHHELD: [&Withheld; 2] = [&FLOW, &LEAST_TIME];
 
 static FLOW: Withheld = Withheld { name: "flow", what: "flow (lattice Boltzmann on the GPU, with conjugate heat)", forms: &["flow"], values: &[], commands: &[refused("flow")] };
@@ -35,8 +24,6 @@ impl Withheld {
     }
 }
 
-/// A command of a withheld package: listed, so `ink help` and MCP say it
-/// is held back, and refused whatever it is given.
 const fn refused(name: &'static str) -> Command {
     Command {
         name,
@@ -59,6 +46,20 @@ impl Package for Withheld {
 
     fn forms(&self) -> &'static [&'static str] {
         self.forms
+    }
+
+    /// This file, this package's fields, and the language: ink-ext has no `code()` (the crates of its commands have none).
+    fn code(&self) -> Option<u128> {
+        let mut fp = ink::graph::Fingerprint::default();
+        fp.raw(include_bytes!("withheld.rs")).key(ink::code()).str(self.name).str(self.what).word(self.forms.len() as u64);
+        for f in self.forms {
+            fp.str(f);
+        }
+        fp.word(self.values.len() as u64);
+        for v in self.values {
+            fp.str(v);
+        }
+        Some(fp.value())
     }
 
     fn values(&self) -> &'static [&'static str] {

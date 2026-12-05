@@ -1,6 +1,3 @@
-//! Targets: what a name asked of a document is (its items, each a placed
-//! shape with attributes), and placing fields and attributes.
-
 use super::*;
 
 impl Doc {
@@ -11,8 +8,6 @@ impl Doc {
         }
     }
 
-    /// An expression's target, before its source name is qualified. A
-    /// local field def can have the same spelling as a caller's body.
     pub(super) fn scoped_items(&mut self, written: &str) -> Result<(String, Vec<Item>), String> {
         if !self.files[self.scope.file as usize].objects.contains_key(written)
             && !written.contains('/')
@@ -25,8 +20,6 @@ impl Doc {
         Ok((path, items))
     }
 
-    /// Resolve a body, assembly, def, or instance path (`asm/inst/...`) to
-    /// its items: each body's own field and its placement (Item).
     pub fn items(&mut self, target: &str) -> Result<Vec<Item>, String> {
         let parts: Vec<&str> = target.split('/').collect();
         if parts.len() == 1 {
@@ -51,9 +44,6 @@ impl Doc {
             return Err(format!("'{asm_name}' is not an assembly"));
         }
         let mut xf = self.identity();
-        // The instances from the world down to the target: an item's links
-        // start with them, as its world placement does (a placement above
-        // the target moves and scales what is under it too).
         let mut above: Vec<Link> = Vec::new();
         for (k, seg) in parts[1..].iter().enumerate() {
             let asm = self.assembly(&asm_name).unwrap();
@@ -80,8 +70,6 @@ impl Doc {
         unreachable!()
     }
 
-    /// The items of assembly `asm` placed at `parent`, labelled under
-    /// `prefix`, each with the instances above it (`links`, then its own).
     pub(super) fn flatten(&mut self, asm: &str, parent: &Xf, prefix: &str, links: &[Link]) -> Result<Vec<Item>, String> {
         let a = self.assembly(asm).unwrap();
         let insts: Vec<(String, String, Xf, Option<Joint>, Vec<String>)> =
@@ -101,8 +89,6 @@ impl Doc {
         Ok(out)
     }
 
-    /// A part's declared tolerance, its `(attr tolerance x)`: how far the
-    /// made part may differ from its shape (claims::finest).
     pub fn tolerance(&self, attrs: &[(String, Value)]) -> Option<f64> {
         match attrs.iter().find(|(k, _)| k == "tolerance")? {
             (_, Value::Field(f, _)) => self.g.as_const(*f),
@@ -110,13 +96,6 @@ impl Doc {
         }
     }
 
-    /// The parts field `f` is made of, for its accuracy (claims::finest):
-    /// each body whose shape it reaches at any depth by the tag every body's
-    /// shape carries, through unions, assemblies, placements, warps and the
-    /// shapes of other bodies alike, with its declared tolerance (None: it
-    /// declares none); and None for material of no body, a coordinate read
-    /// outside every body's tag. A tag only adds a part, so naming one never
-    /// hides another.
     pub fn parts_of(&self, f: NodeId) -> Vec<Option<(String, f64)>> {
         use crate::graph::Node;
         let mut bodies: HashMap<u32, Vec<&Body>> = HashMap::new();
@@ -125,7 +104,6 @@ impl Doc {
                 bodies.entry(t).or_default().push(b);
             }
         }
-        // Each node with whether a body's tag is above it.
         let (mut out, mut seen, mut tags, mut stack) = (Vec::new(), HashSet::new(), HashSet::new(), vec![(f, false)]);
         let mut loose = false;
         while let Some((n, inside)) = stack.pop() {
@@ -152,11 +130,6 @@ impl Doc {
         out
     }
 
-    /// An item's field where it is placed (`warped`), recorded as its
-    /// body's field and placement (`Doc::placed`).
-    /// What world field `w` was placed from, where it was (`Doc::placed`,
-    /// or a field warped by a placement: a zone, an attribute): its field
-    /// in its own frame and the placement.
     pub fn placement_of(&self, w: NodeId) -> Option<Placed> {
         self.placed
             .get(&w)
@@ -164,13 +137,9 @@ impl Doc {
             .or_else(|| self.placed_fields.iter().filter(|(k, x)| **x == w && k.0 != w).map(|(k, _)| Placed { shape: k.0, at: k.1 }).min_by_key(|p| p.shape))
     }
 
-    /// Every world field placed (`placement_of`), in node order.
     pub fn placements(&self) -> Vec<(NodeId, Placed)> {
         let mut out: Vec<(NodeId, Placed)> = self.placed.iter().map(|(w, p)| (*w, *p)).collect();
         out.extend(self.placed_fields.iter().filter(|((f, _), w)| *w != f && !self.placed.contains_key(w)).map(|(k, w)| (*w, Placed { shape: k.0, at: k.1 })));
-        // A named field placed is its name on the field placed (a placement is a substitution, which
-        // keeps a tag where it is), and what is made of it (max with a slab) reads the field without
-        // the name: that is the unnamed shape placed the same way.
         let mut i = 0;
         while i < out.len() {
             let (w, p) = out[i];
@@ -195,8 +164,6 @@ impl Doc {
         f
     }
 
-    /// A field of an item's frame (an attribute) where the item is placed:
-    /// one reading none of x, y and z is itself.
     pub fn place(&mut self, f: NodeId, it: &Item) -> NodeId {
         match &it.instance {
             Some((_, xf)) if self.xyz_reads(f).contains(&true) => self.warped(f, xf),
@@ -204,8 +171,6 @@ impl Doc {
         }
     }
 
-    /// `f` warped by placement `xf`, once per field and placement (by the
-    /// identity: itself).
     pub fn warped(&mut self, f: NodeId, xf: &Xf) -> NodeId {
         if let Some(&w) = self.placed_fields.get(&(f, *xf)) {
             return w;
@@ -217,9 +182,6 @@ impl Doc {
         w
     }
 
-    /// A value as an error message shows it: text as written, a number (a
-    /// param's at its value) in its shortest form (24, 2.5), a vec's items, a
-    /// record as JSON, anything else by kind.
     pub(super) fn value_text(&self, v: &Value) -> String {
         match v {
             Value::Str(s) => s.clone(),
@@ -230,7 +192,6 @@ impl Doc {
         }
     }
 
-    /// An item's attributes where it is placed: their fields `place`d.
     pub fn placed_attrs(&mut self, it: &Item) -> Attrs {
         fn placed(doc: &mut Doc, v: &Value, it: &Item) -> Value {
             match v {
@@ -248,9 +209,6 @@ impl Doc {
         Attrs::new(it.attrs.iter().map(|(k, v)| (k.clone(), placed(self, v, it))).collect())
     }
 
-    /// Fields reading what the items' placed fields read (params, samples,
-    /// t), none of them placed: each item's own field and, for each of x, y
-    /// and z it reads, what its placement puts there.
     pub fn placed_reads(&mut self, items: &[Item]) -> Vec<NodeId> {
         let mut out = Vec::new();
         for it in items {
@@ -265,7 +223,6 @@ impl Doc {
         out
     }
 
-    /// Which of x, y and z field `f` reads (once per field).
     fn xyz_reads(&mut self, f: NodeId) -> [bool; 3] {
         let g = &self.g;
         *self.xyz_read.entry(f).or_insert_with(|| {
@@ -274,10 +231,6 @@ impl Doc {
         })
     }
 
-    /// The default target: `root` if it exists, else every body.
-    /// The assemblies written in the file loaded that none of its other
-    /// assemblies places, in the order written: the models it puts
-    /// together (what `ink render` draws without a target or a root).
     pub fn top_assemblies(&self) -> Vec<&str> {
         let own: Vec<&Assembly> = self.assemblies.iter().filter(|a| a.of.is_none() && self.is_own_file(&a.file)).collect();
         own.iter().filter(|a| !own.iter().any(|b| b.instances.iter().any(|i| i.child == a.name))).map(|a| a.name.as_str()).collect()

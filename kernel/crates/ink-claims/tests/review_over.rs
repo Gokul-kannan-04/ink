@@ -1,5 +1,3 @@
-//! `over` against an outside read's cases: each was once a wrong answer.
-
 use ink_claims::*;
 
 struct Sample(Option<f64>);
@@ -32,7 +30,6 @@ fn check(samples: &[Option<f64>], fixed: &Fixed, terms: Vec<Term>) -> (Fact, usi
 fn a_tool_that_offers_nothing_first_can_still_fail_later() {
     let terms = vec![Term::Read(about("load", "")), Term::Number(5.0, "N".into())];
     let (fact, at) = check(&[None, Some(8.0)], &Fixed("load", 2.0), terms.clone());
-    // Nothing is decided from the first moment: the second's 8 N is over the 5.
     assert_eq!((fact.held, at), (Some(Verdict::No), 1));
     let (late, _) = check(&[Some(8.0)], &Fixed("load", 2.0), terms);
     assert_eq!(late.held, Some(Verdict::No));
@@ -42,7 +39,6 @@ fn a_tool_that_offers_nothing_first_can_still_fail_later() {
 fn a_fact_known_at_one_time_does_not_cover_three() {
     let terms = vec![Term::Read(about("load", "")), Term::Read(about("limit", ""))];
     let (fact, _) = check(&[Some(2.0), Some(3.0), Some(4.0)], &Fixed("limit", 5.0), terms);
-    // Three loads against a limit known at one moment: shown at one value of t, not three.
     assert_eq!(fact.held, Some(Verdict::Yes));
     assert_eq!(fact.covers, vec![("t".into(), Covers::One)]);
 }
@@ -66,7 +62,6 @@ fn a_gap_that_is_no_number_does_not_hide_the_worst_case() {
     let terms = vec![Term::Read(about("load", "")), Term::Read(about("load", "")), Term::Number(5.0, "N".into())];
     let (late, _) = check(&[Some(f64::INFINITY)], &Fixed("unrelated", 0.0), terms.clone());
     let (fact, at) = check(&[Some(6.0), Some(f64::INFINITY)], &Fixed("unrelated", 0.0), terms);
-    // A load without end is the worse of the two, and its room is no "not a number" that sorts as plenty.
     assert_eq!((late.held, late.margin), (Some(Verdict::No), Some(f64::NEG_INFINITY)));
     assert_eq!((fact.held, at, fact.margin), (Some(Verdict::No), 1, Some(f64::NEG_INFINITY)));
 }

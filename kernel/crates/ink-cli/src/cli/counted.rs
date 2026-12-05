@@ -1,20 +1,7 @@
-//! The CPU instructions a piece of work retires, counted by the processor
-//! (Linux perf events, user space only; elsewhere none is counted): what the view budget's ratios
-//! and Tape::work are calibrated on, by hand
-//! (scripts/view-budget-calibrate.sh runs the measurements, ignored tests,
-//! which print what the tests then hold the kernel's counts to). Counted,
-//! not timed, they do not move with the machine's load or clock, only with
-//! its instruction set and the build.
-
-/// Run `f` on a pool of one thread: its parallel work runs on that thread,
-/// so `instructions` there counts all of it.
 pub fn on_one_thread<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("a thread").install(f)
 }
 
-/// What a piece of work cost the thread that ran it: the instructions it
-/// retired, and the cycles and CPU seconds they took (which move with the
-/// machine, and its load).
 #[derive(Clone, Copy, Debug)]
 pub struct Cost {
     pub instructions: u64,
@@ -22,7 +9,6 @@ pub struct Cost {
     pub seconds: f64,
 }
 
-/// The calling thread's CPU time.
 #[cfg(target_os = "linux")]
 fn cpu() -> f64 {
     let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
@@ -31,10 +17,7 @@ fn cpu() -> f64 {
     t.tv_sec as f64 + t.tv_nsec as f64 * 1e-9
 }
 
-/// `f`'s result and what the calling thread spent running it (all of its
-/// work on a pool of one: `on_one_thread`). None where the system does not
-/// let a process count its own (perf_event_paranoid above 2, or no such
-/// counter).
+/// None where perf_event_paranoid > 2 or the counter is missing.
 #[cfg(target_os = "linux")]
 pub fn instructions<R>(f: impl FnOnce() -> R) -> Option<(R, Cost)> {
     let first = open(1)?;
@@ -58,15 +41,12 @@ pub fn instructions<R>(f: impl FnOnce() -> R) -> Option<(R, Cost)> {
     Some((r, Cost { instructions: n[0]?, cycles: n[1]?, seconds }))
 }
 
-/// A counter of the calling thread's hardware event `config` in user space
-/// (0 cycles, 1 instructions retired), counting from now.
 #[cfg(target_os = "linux")]
 fn open(config: u64) -> Option<i32> {
-    // struct perf_event_attr as of its first version (64 bytes): type,
-    // size, config, then (after sample_period, sample_type, read_format)
-    // the flags: exclude_kernel (bit 5) and exclude_hv (bit 6).
     let mut attr = [0u64; 8];
-    attr[0] = 64u64 << 32; // PERF_TYPE_HARDWARE (0), size
+    // perf_event_attr v0 (64 bytes): type PERF_TYPE_HARDWARE (0) | size << 32, config,
+    // then flags at word 5: exclude_kernel (bit 5), exclude_hv (bit 6).
+    attr[0] = 64u64 << 32;
     attr[1] = config;
     attr[5] = (1 << 5) | (1 << 6);
     // SAFETY: perf_event_open with a valid attr for this thread (pid 0,
@@ -75,14 +55,12 @@ fn open(config: u64) -> Option<i32> {
     (fd >= 0).then_some(fd as i32)
 }
 
-/// No counter outside Linux: perf events are Linux's.
 #[cfg(not(target_os = "linux"))]
 pub fn instructions<R>(_f: impl FnOnce() -> R) -> Option<(R, Cost)> {
     None
 }
 
 mod tests {
-    /// A loop's instructions are counted, and twice the loop about twice.
     #[test]
     #[ignore = "a calibration's, run by hand"]
     fn counts_instructions() {
@@ -97,9 +75,6 @@ mod tests {
     }
 }
 
-/// How far, as a factor either way, Tape::work and Tape::simplify_work
-/// may be from what evaluating and simplifying a tape retired when last
-/// counted (`ops::COUNTED`).
 const OP_TOLERANCE: f64 = 1.3;
 
 mod ops {
@@ -107,7 +82,6 @@ mod ops {
     use ink::interval::I;
     use ink::tape::{BOTH, Pass, Tape};
 
-    /// Tapes of 64 terms of each kind of instruction, summed.
     fn cases() -> Vec<(&'static str, Tape, Ctx)> {
         let terms = |f: &dyn Fn(usize) -> String| (0..64).map(f).collect::<Vec<_>>().join(" ");
         let c = |i: usize| 1.0 + i as f64 / 97.0;
@@ -150,7 +124,6 @@ mod ops {
         points().iter().take(512).map(|p| p.map(|v| I::new(v, v + 0.05))).collect()
     }
 
-    /// Each case's tape simplified over each box.
     fn simplified(tape: &Tape, ctx: &Ctx) -> Vec<Tape> {
         let simplify = |b: &[I; 3]| {
             let mut ch = vec![BOTH; tape.len()];
@@ -160,10 +133,7 @@ mod ops {
         boxes().iter().map(simplify).collect()
     }
 
-    /// What each case's tape retired, as `measure_op_work` printed it: a
-    /// point's evaluation, a gradient's, a box's, and simplifying it over
-    /// a box beyond that box's pass, on one thread of a Zen 5 (AVX-512),
-    /// the test build.
+    // Retired on one Zen 5 (AVX-512) thread, test build; refresh with scripts/view-budget-calibrate.sh.
     const COUNTED: &[(&str, [f64; 4])] = &[
         ("arithmetic", [189.4, 14922.7, 32056.5, 156636.7]),
         ("mul", [274.0, 22428.9, 55568.9, 210746.0]),
@@ -184,11 +154,6 @@ mod ops {
         ("grid", [101204.0, 1115657.5, 923281.9, 795908.9]),
     ];
 
-    /// What a pass of a tape retires (Tape::work: at points, their
-    /// gradients and over boxes) and simplifying it (simplify_work), over
-    /// 64 terms of each kind of instruction, is within OP_TOLERANCE of what
-    /// was last counted (COUNTED). Counted by the kernel, so it checks the
-    /// same on any machine.
     #[test]
     fn a_tapes_work_is_what_it_retires() {
         let (mut off, cases) = (Vec::new(), cases());
@@ -209,7 +174,6 @@ mod ops {
         assert!(off.is_empty(), "counted over said: {off:?}");
     }
 
-    /// What each case retires, counted on one thread, as COUNTED's rows.
     #[test]
     #[ignore = "a calibration's, run by hand"]
     fn measure_op_work() {

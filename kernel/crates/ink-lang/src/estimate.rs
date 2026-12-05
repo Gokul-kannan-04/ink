@@ -1,6 +1,3 @@
-//! An empirical expression remains a field. A derived zero carries the
-//! condition under which it applies and the estimate's standing through
-//! arithmetic, without freezing the expression at one parameter value.
 use super::{Doc, Env, Form, Param, ParamProvider, R, Reads, Refused, Sexp, Value};
 use crate::eval::{Ctx, eval_interval, eval_point};
 use crate::graph::{NodeId, Var};
@@ -34,14 +31,10 @@ fn marker(doc: &mut Doc, site: &Sexp, root: NodeId, reason: String) -> R<NodeId>
     let k = doc.add_param(Param { name: "conditional estimate".into(), default: f64::NAN, tol: None });
     let estimate = Estimate { owns: [k], root, condition: Tape::new(&doc.g, root), on_t: doc.g.depends_on(root, |v| v == Var::T), reason };
     doc.solved_params.insert(k);
-    // Only the condition is provided. The value stays a field, including over ranges.
     doc.keep_form("std", "estimate-when", site, Arc::new(estimate), Reads { fields: vec![root], ..Reads::default() })?;
-    // A marker: the estimate less itself, or 0 times it, still reads it (Graph::marker).
     Ok(doc.g.marker(k as u32))
 }
 
-/// A time substitution must reach the condition hidden behind each marker.
-/// Visit outer guards first to find nested ones, then rebuild in dependency order.
 pub(super) fn retime(doc: &mut Doc, site: &Sexp, value: &Value, map: &mut Vec<(Var, NodeId)>) -> R<()> {
     let mut roots = Vec::new();
     value.fields_into(&mut roots, false);
@@ -69,8 +62,6 @@ impl Estimate {
         (form.form.as_ref() as &dyn std::any::Any).downcast_ref()
     }
 
-    /// The marker is identically zero wherever this whole scope is applicable.
-    /// Proving applicability never certifies the empirical field it marks.
     pub(super) fn provide_over(&self, ctx: &mut Ctx) -> Result<(), String> {
         let ok = eval_interval(&self.condition, ctx, [I::point(0.0); 3], None);
         if ok.lo.is_finite() && ok.hi.is_finite() && (ok.lo > 0.0 || ok.hi < 0.0) {
@@ -82,27 +73,17 @@ impl Estimate {
     }
 }
 
-/// What is said where an estimate's condition (`why`: its reason) is not shown at every moment of
-/// `span`, the times what reads it reads it at.
 pub(super) fn not_over(why: &str, span: (f64, f64)) -> String {
     let sig = crate::claims::sig;
     format!("an estimate it reads applies only under a condition, which is read at every moment of t {} to {} and not shown at each: {why}", sig(span.0), sig(span.1))
 }
 
 impl Doc {
-    /// Of solve `i`, where it is an estimate's guard (estimate-when): whether its condition keeps one sign
-    /// over all of `over` (its params' ranges, a band's among them), so the guard is 0 at every value there
-    /// and what it reads moves nothing through it: a formula, not a solve. Err: its reason, where the
-    /// condition may change sign there (the estimate does not apply over all of it). None: not a guard.
     pub(crate) fn guard_over(&self, i: usize, over: &Ctx) -> Option<Result<(), String>> {
         let guard = Estimate::of(&self.ext[self.solves[i].ext])?;
         Some(guard.provide_over(&mut over.clone()))
     }
 
-    /// Of solve `i`, where it is an estimate's guard: its condition shown at `ctx`'s moment over its
-    /// params' ranges (interval bounds), and where readers read it on clocks of their own, over those
-    /// times too (`provide_one`). The one check every way of reaching a moment over ranges makes (want,
-    /// set_moment, scope_spans), so they agree. Ok: its marker 0 there. None: not a guard.
     pub(crate) fn show_guard(&self, i: usize, ctx: &Ctx) -> Option<Result<(), String>> {
         let s = &self.solves[i];
         let guard = Estimate::of(&self.ext[s.ext])?;
@@ -117,10 +98,6 @@ impl Doc {
         }))
     }
 
-    /// Whether every estimate the fields `roots` read under a condition on t (estimate-when) applies at
-    /// every moment of `span`, the params at `params`: what reads them at other times than the one its
-    /// params were filled at (a model stepping the whole motion) asks this first, since a condition
-    /// filled at one moment says nothing of another. Err: the first that is not shown to, with its reason.
     pub fn estimates_apply_over(&self, roots: &[NodeId], params: &[f64], span: (f64, f64)) -> Result<(), String> {
         for i in self.solves_read(roots) {
             if let Some(guard) = Estimate::of(&self.ext[self.solves[i].ext]).filter(|g| g.on_t) {
@@ -167,8 +144,6 @@ impl ParamProvider for Estimate {
     }
 }
 
-/// Differentiating a sum drops its constant term. The estimate marker is
-/// numerically zero, but its applicability and standing also govern the rate.
 pub(super) fn keep_conditions(doc: &mut Doc, root: NodeId, mut rate: NodeId) -> NodeId {
     let mut estimates = doc.forms::<Estimate>().peekable();
     if estimates.peek().is_none() {

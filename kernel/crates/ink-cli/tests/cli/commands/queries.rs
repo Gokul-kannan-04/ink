@@ -1,6 +1,3 @@
-//! Refusals of bad arguments, and the plain queries: eval, bounds, mass's volume,
-//! slice (its DXF too) and components.
-
 use super::*;
 use serde_json::json;
 use std::collections::HashMap;
@@ -20,15 +17,12 @@ fn a_cell_size_or_moment_that_is_not_a_finite_positive_number_is_refused() {
         let e = &ink_err(["require", &sphere, "--res", v])["error"];
         assert!(e["message"].as_str().unwrap().contains(&format!("--res expects a cell size above 0, got '{v}'")), "--res {v}: {}", pretty(e));
     }
-    // A moment is a finite number of seconds: --t nan is refused, not a
-    // solve on t giving its load-time values, as if solved.
     for v in ["nan", "inf"] {
         let e = &ink_err(["check", &sphere, "--t", v])["error"];
         assert!(e["message"].as_str().unwrap().contains(&format!("--t expects a moment, a finite number of seconds, got '{v}'")), "--t {v}: {}", pretty(e));
     }
 }
 
-/// `ink ARGS` is refused, its message containing `says` and its hint `hint`.
 fn refused(args: &[&str], says: &str, hint: Option<&str>) {
     let e = &ink_err(args)["error"];
     assert!(
@@ -41,7 +35,6 @@ fn refused(args: &[&str], says: &str, hint: Option<&str>) {
 
 #[test]
 fn an_option_a_command_does_not_read_or_reads_once_given_twice_or_a_stray_argument_is_refused() {
-    // A mistyped --t-span would leave a claim proven at t = 0 only.
     let s = Scratch::new("options");
     let moving = s.model("moving-value.ink", "(require late (value t < 0.5s))\n");
     let sphere = sphere();
@@ -55,7 +48,11 @@ fn an_option_a_command_does_not_read_or_reads_once_given_twice_or_a_stray_argume
         (&["spec", "model.ink"], "unexpected argument 'model.ink'", Some("ink spec --section NAME; use ink check FILE")),
         (&["help", "--typo"], "unknown option --typo for 'help'", Some("'help' takes no options")),
         (&["help", "requir"], "no command 'requir'", Some("did you mean 'require'?")),
-        (&["mesh", &sphere, "--format", "stl"], "unknown option --format for 'mesh'", Some("'mesh' takes --compact --timeout --param --t --nominal --target --out --res")),
+        (&["mesh", &sphere, "--format", "stl"], "unknown option --format for 'mesh'", Some("'mesh' writes .stl, .3mf or .glb, by --out's extension")),
+        (&["render", &sphere, "--format", "png"], "unknown option --format for 'render'", Some("'render' writes .png, by --out's extension")),
+        (&["render", &sphere, "--clean", "-o"], "--out (-o) takes a file, given none", Some("-o FILE: 'render' writes .png")),
+        (&["mesh", &sphere, "-o", "--res", "2"], "--out (-o) takes a file, given none", Some("-o FILE: 'mesh' writes .stl, .3mf or .glb")),
+        (&["mesh", &sphere, "--fromat", "stl"], "unknown option --fromat for 'mesh'", Some("'mesh' takes --compact --timeout --param --t --nominal --target --out --res")),
         (&["require", &moving, "--timeout", "0"], "--timeout expects seconds above 0", None),
         (&["require", &moving, "--timeout", "-2"], "--timeout expects seconds above 0", None),
         (&["require", &moving, "--timeout", "nope"], "unknown unit 'nope'", None),
@@ -65,22 +62,26 @@ fn an_option_a_command_does_not_read_or_reads_once_given_twice_or_a_stray_argume
         (&["require", &moving, &sphere], &format!("unexpected argument '{sphere}'"), Some("usage: ink require")),
         (&["render", &sphere, "--out", &jpg], "render writes a PNG", None),
         (&["mesh", &sphere, "--accuracy", "nan"], "--accuracy must be 0 (uniform) or positive", None),
-        // An option read once, given twice, would answer for the last alone.
-        (&["require", &moving, "--name", "late", "--name", "early"], "--name takes one value, given 2: 'late', 'early'", Some("a call per value")),
-        (&["render", &sphere, "--target", "a", "--target", "b"], "--target takes one value, given 2", None),
+        (&["mesh", &sphere, "-o", "a.stl", "--out", "b.stl"], "--out takes one value, given 2: 'a.stl', 'b.stl'", Some("a call per value")),
+        (
+            &["render", &sphere, "--target", "a", "--target", "b"],
+            "--target takes one value, given 2",
+            Some("only --param and --keys repeat, and check's --name, require's --name, render's --hide"),
+        ),
     ];
     for (args, says, hint) in cases {
         refused(args, says, *hint);
     }
     refused(&["check", &moving, "--name", "lat"], "no def named 'lat'", None);
-    // help asked of one command: it, and what each of its options does.
+    let stl = s.path("short.stl");
+    let d = ink(["mesh", &sphere, "--res", "2", "-o", &stl]);
+    assert!(d["out"] == stl.as_str() && std::fs::metadata(&stl).is_ok_and(|m| m.len() > 84), "{}", pretty(&d));
     let h = Ink::new(["help", "require"]).text();
     assert!(h.starts_with("usage: ink require <file.ink> [options]") && h.contains("  --imports ") && h.contains("  --param ") && h.contains("  --timeout "), "{h}");
 }
 
 #[test]
 fn a_mesh_of_empty_targets_names_them_and_why() {
-    // A max of shapes apart is empty: the set written as an intersection.
     let s = Scratch::new("empty-mesh");
     let m = s.model("apart.ink", "(import \"std\")\n(body set (shape (max (box 2 2 2) (move (box 2 2 2) 10 0 0))))\n");
     refused(&["mesh", &m, "--out", &s.path("set.stl")], "nothing to mesh: every target is empty (set)", Some("a union is their min"));
@@ -97,16 +98,17 @@ fn assert_keys_pick_each_claims_fields() {
 
 #[test]
 fn check_names_one_defs_value_whole() {
-    // Past the list's shortening: a vec of 200 numbers is listed in brief.
     let s = Scratch::new("check-name");
     let m = s.model("defs.ink", "(param w 40)\n(def half (/ w 2))\n(def many (map (lambda (i) (* i half)) (range 200)))\n");
     let d = ink(["check", &m, "--name", "half", "--param", "w=10"]);
     assert!(d["name"] == "half" && d["value"] == 5.0, "{}", pretty(&d));
+    let both = ink(["check", &m, "--name", "half", "--name", "many", "--param", "w=10"]);
+    let values = both["values"].as_array().unwrap();
+    assert!(values.len() == 2 && values[0]["name"] == "half" && values[0]["value"] == 5.0 && values[1]["name"] == "many" && values[1]["value"][199] == 995.0, "{}", pretty(&both));
+    refused(&["check", &m, "--name", "half", "--name", "hlf"], "no def named 'hlf'", None);
     let listed = ink(["check", &m]);
     let many = ink(["check", &m, "--name", "many"]);
     assert!(listed["defs"][1]["value"]["items"] == 200 && many["value"].as_array().map(Vec::len) == Some(200) && many["value"][199] == 3980.0, "{}", pretty(&many));
-    // What it was found from, as plain check says: sampled data (a box of
-    // it and what that was found from).
     let found = s.model(
         "found.ink",
         "(import \"std\")\n(def baked (grid-bake (sphere 2) (res 1)))\n(def b (bounds baked))\n\
@@ -115,14 +117,12 @@ fn check_names_one_defs_value_whole() {
     let b = ink(["check", &found, "--name", "b"]);
     let kinds: Vec<&Value> = b["samples"].as_array().map_or(vec![], |x| x.iter().map(|x| &x["kind"]).collect());
     assert!(kinds == [&json!("bounds"), &json!("bake")], "{}", pretty(&b));
-    // A frame's too.
     let beside = ink(["check", &found, "--name", "beside"]);
     assert!(beside["samples"][0]["kind"] == "bounds" && beside["value"]["frame"]["origin"][0].as_f64().is_some(), "{}", pretty(&beside));
 }
 
 #[test]
 fn a_claims_corner_is_a_point_or_a_vec_of_three_numbers() {
-    // Written (x y z), as a vec, or taken from a bounds box.
     let s = Scratch::new("corners");
     let m = s.model(
         "corners.ink",
@@ -148,9 +148,6 @@ fn eval_reads_points_from_a_file_beyond_what_argv_could_hold() {
 
 #[test]
 fn eval_keys_pick_nested_fields_and_compact_makes_a_table() {
-    // Batch output for agents: a table, columns once and a row per point;
-    // --keys picks keys (a dot steps into an object); --compact, a row a
-    // line. The values are the sphere's field and its derivative in r.
     let sphere = sphere();
     let base = ["eval", &sphere, "--points", "[[3,4,0],[0,0,0]]", "--param", "r=10", "--keys"];
     let want = json!({"columns": ["value", "d_dparams.r"], "rows": [[-5.0, -1.0], [-10.0, -1.0]]});
@@ -165,6 +162,30 @@ fn eval_keys_pick_nested_fields_and_compact_makes_a_table() {
 }
 
 #[test]
+fn an_extrusion_bevels_the_ends_it_is_given() {
+    let s = Scratch::new("chamfer-ends");
+    let m = s.model(
+        "c.ink",
+        "(import \"std\")\n(def g (rect-2d 20 20))\n\
+         (body top (shape (extrude-z-chamfer g 0 10 1.5)))\n(body bottom (shape (extrude-z-chamfer-ends g 0 10 1.5 0)))\n\
+         (body both (shape (extrude-z-chamfer-ends g 0 10 1.5 1.5)))\n(body top-ends (shape (extrude-z-chamfer-ends g 0 10 0 1.5)))\n\
+         (body square (shape (extrude-z-chamfer-ends g 0 10 0 0)))\n(body plain (shape (extrude-z g 0 10)))\n\
+         (body moving (shape (extrude-z-chamfer-ends g 0 10 (* 1.5 (/ t 1s)) (* -1 (/ t 1s)))))\n",
+    );
+    let d = ink(["eval", &m, "--t", "1", "--points", "[[9.8,0,0.2],[9.8,0,9.8],[9,0,0.5],[0,5,5]]", "--keys", "value"]);
+    let values: HashMap<String, Vec<f64>> = d["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| (t["target"].as_str().unwrap().to_string(), t["results"]["rows"].as_array().unwrap().iter().map(|r| num(&r[0])).collect()))
+        .collect();
+    let inside = |k: &str| values[k][..2].iter().map(|v| *v < 0.0).collect::<Vec<_>>();
+    assert_eq!([inside("top"), inside("bottom"), inside("both"), inside("square")], [[true, false], [false, true], [false, false], [true, true]], "{values:?}");
+    assert!((values["bottom"][2]).abs() < 1e-12 && values.values().all(|v| (v[3] + 5.0).abs() < 1e-12), "on the bevel's face, and a distance inside: {values:?}");
+    assert!(values["top-ends"] == values["top"] && values["square"] == values["plain"] && values["moving"] == values["bottom"], "{values:?}");
+}
+
+#[test]
 fn bounds_of_a_target_enclose_its_shape() {
     let d = ink(["bounds", &shelf(), "--target", "bracket"]);
     let b = &d["targets"][0];
@@ -173,7 +194,6 @@ fn bounds_of_a_target_enclose_its_shape() {
 
 #[test]
 fn a_curved_bodys_volume_estimate_is_close() {
-    // `ink mass`'s volume: an estimate.
     let d = ink(["mass", &sphere(), "--res", "0.2"]);
     let v = &d["targets"][0]["volume"];
     let exact = 4.0 / 3.0 * std::f64::consts::PI * 20f64.powi(3);
@@ -216,9 +236,6 @@ fn published_inner_mass_only_cancels_over_the_same_bodies_at_the_same_size() {
             ),
         )
     };
-    // A pair weighs 20 mg; A on its own weighs 10 mg. At double width A weighs
-    // 20 mg and B still weighs 10 mg. Reusing the pair's published 20 mg in either
-    // latter case would give a proven interval missing the true remainder.
     let wide = format!(r#"(attr mass-params (read-json "{configuration}"))"#);
     for (children, config, expected) in
         [("(instance p1 pair) (instance p2 pair (at (move 30 0 0)))", "", 0.010), ("(instance a a)", "", 0.040), ("(instance pair pair)", wide.as_str(), 0.020)]
@@ -278,8 +295,6 @@ fn a_published_remainder_encloses_the_mass_left_by_a_ball_and_its_fasteners() {
     let measured = ink(["mass", &model, "--target", "root/p"]);
     let plug = &measured["targets"][0];
     let (lo, hi) = (num(&plug["mass_bounds"][0]), num(&plug["mass_bounds"][1]));
-    // The known mass is refined to within 2% of the remainder. The plug's
-    // reported range also includes the uncertainty in the measured volume.
     assert!(lo <= remainder && remainder <= hi && hi - lo <= 0.06 * remainder, "{plug}");
 }
 
@@ -313,9 +328,6 @@ fn an_outer_mass_reports_an_undecided_inner_mass_through_a_deforming_share() {
     }
 }
 
-/// A sheet 600 times wider than thick, flat or tilted, settles with
-/// bounds round its mass: a box holding one of its faces bounds it exactly,
-/// however wide the box.
 #[test]
 fn a_sheet_far_wider_than_thick_is_measured_within_its_bounds() {
     let dir = Scratch::new("thin-sheet");
@@ -329,8 +341,6 @@ fn a_sheet_far_wider_than_thick_is_measured_within_its_bounds() {
     }
 }
 
-/// A target not proven bounded has no mass bounds: they would bound only
-/// the window's part of a half-space.
 #[test]
 fn an_unbounded_targets_mass_has_no_bounds() {
     let dir = Scratch::new("unbounded-mass");
@@ -342,7 +352,6 @@ fn an_unbounded_targets_mass_has_no_bounds() {
 
 #[test]
 fn an_empty_instance_measured_once_gives_no_spread() {
-    // No mass answer states a spread: an estimate and its proven bounds.
     let dir = Scratch::new("empty-instance");
     let m = dir.model("empty.ink", "(import \"std\")\n(body gone (shape (max (sphere 1) (move (sphere 1) 5 0 0))))\n(assembly root (instance g gone))\n");
     let d = ink(["mass", &m, "--res", ".1"]);
@@ -351,7 +360,6 @@ fn an_empty_instance_measured_once_gives_no_spread() {
 
 #[test]
 fn a_mass_key_no_target_has_is_refused() {
-    // Every record has its target, so a typo kept only that, silently.
     let sphere = sphere();
     refused(&["mass", &sphere, "--res", "2", "--keys", "mass,absent"], "--keys: no record has 'absent'", Some("center_of_mass"));
     let d = ink(["mass", &sphere, "--res", "2", "--keys", "volume"]);
@@ -377,8 +385,6 @@ fn a_slice_gives_its_loops_areas_and_bounds_and_points_only_when_asked() {
     let loops = records(&d["loops"]);
     let kinds: Vec<&str> = loops.iter().map(|l| l["kind"].as_str().unwrap()).collect();
     assert!(kinds.iter().filter(|k| **k == "outer").count() == 1 && kinds.iter().filter(|k| **k == "hole").count() == 2 && kinds.len() == 3, "outer and 2 holes: {kinds:?}");
-    // A loop's points only when --keys names them (70 loops of a keyboard
-    // plate are 22 KB).
     assert!(loops.iter().all(|l| l.get("points").is_none() && l["min"].as_array().map(Vec::len) == Some(2)), "{}", pretty(&d["loops"]));
     let t = arm(&["--keys", "kind,points", "--compact"]);
     let t = &t["loops"];
@@ -392,7 +398,6 @@ fn a_slice_gives_its_loops_areas_and_bounds_and_points_only_when_asked() {
 
 #[test]
 fn a_dxf_slice_is_one_closed_polyline_per_loop_at_the_models_accuracy() {
-    // --out FILE.dxf: the outline to cut, at the model's accuracy.
     let s = Scratch::new("dxf");
     let dxf = s.path("bracket.dxf");
     let d = arm(&["--out", &dxf]);
@@ -421,8 +426,6 @@ fn a_dxf_slice_is_one_closed_polyline_per_loop_at_the_models_accuracy() {
     assert!(!verts.is_empty() && verts.iter().all(|&(x, y)| inside(x, y)), "vertices outside the outline's bounds {b0} {b1}");
 }
 
-/// A DXF's entities (table entries included), in order: each its type
-/// and its group codes, the first of each.
 fn dxf_entities(path: &str) -> Vec<(String, HashMap<String, String>)> {
     let text = std::fs::read_to_string(path).unwrap();
     let lines: Vec<&str> = text.split('\n').collect();
@@ -437,16 +440,12 @@ fn dxf_entities(path: &str) -> Vec<(String, HashMap<String, String>)> {
     ents
 }
 
-/// A model of one 40 x 20 x 2 box (x -20..20, y -10..10) marked by MARK.
 fn marked_box(s: &Scratch, name: &str, mark: &str) -> String {
     s.model(name, &format!("(import \"std\")\n(body flat (shape (box 40 20 2)) {mark})\n"))
 }
 
 #[test]
 fn a_mark_sharing_a_cut_layer_is_refused() {
-    // A cut layer and a mark's are told apart by name, as DXF reads them
-    // (any case, its forbidden characters as _): sharing one would cut a
-    // mark or dash an outline.
     let s = Scratch::new("dxf-clash");
     let out = s.path("clash.dxf");
     for mark in ["(mark flat (vec x -1))", "(mark FLAT (vec x -1))"] {
@@ -457,7 +456,6 @@ fn a_mark_sharing_a_cut_layer_is_refused() {
 
 #[test]
 fn a_mark_ends_at_its_parts_bounds() {
-    // Its region is everywhere: the line x = 0 runs across the part, y -10..10.
     let s = Scratch::new("dxf-mark-bounds");
     let m = marked_box(&s, "scribe.ink", "(mark scribe (vec x -1))");
     let d = ink(["slice", &m, "--target", "flat", "--keys", "kind,points"]);
@@ -469,8 +467,6 @@ fn a_mark_ends_at_its_parts_bounds() {
 
 #[test]
 fn a_curved_marks_dashes_run_on_across_its_vertices() {
-    // A polyline's dash pattern restarts at each vertex unless its flags
-    // carry 128 (continuous linetype generation): short chords draw solid.
     let s = Scratch::new("dxf-mark-circle");
     let m = s.model("circle.ink", "(import \"std\")\n(body flat (shape (box 60 60 2)) (mark circle (vec (- (len2 x y) 20) -1)))\n");
     let out = s.path("circle.dxf");
@@ -480,16 +476,10 @@ fn a_curved_marks_dashes_run_on_across_its_vertices() {
     assert_eq!(flags, [("flat", "1"), ("circle", "129")], "the outline closed; the mark closed, its linetype continuous");
 }
 
-/// x = C lies on a column of the slicing grid's corners for a 40 x 20 x 2
-/// box sliced at z = 0, res 0.125: fields 0 there are 0 at the corners.
 const GRID_X: &str = "-0.019531249999989342";
 
 #[test]
 fn a_field_touching_zero_on_grid_corners_is_reported_and_one_crossing_there_draws_one() {
-    // -(x - C)^2 is 0 on the corners at x = C and negative beside them: it
-    // touches 0 there, never crossing. Nothing shows its 0 has no width,
-    // so the corners read as air: lines drawn there are reported. x - C
-    // crosses there: one line through the corners, nothing unresolved.
     let s = Scratch::new("dxf-mark-corner");
     for (g, lines) in [(format!("(neg (square (- x {GRID_X})))"), 0), (format!("(- x {GRID_X})"), 1)] {
         let m = marked_box(&s, "corner.ink", &format!("(mark m (vec {g} -1))"));
@@ -505,9 +495,6 @@ fn a_field_touching_zero_on_grid_corners_is_reported_and_one_crossing_there_draw
 
 #[test]
 fn an_outline_touching_zero_on_grid_corners_is_one_loop_or_reported() {
-    // The plate's field is 0 on the corners at x = C, negative beside
-    // them. Nothing shows that 0 has no width: if the outline is cut there
-    // into two halves, the slice says so.
     let s = Scratch::new("slice-corner");
     let m = s.model("slit.ink", &format!("(import \"std\")\n(body flat (shape (max (box 40 20 2) (neg (square (- x {GRID_X}))))))\n"));
     let d = ink(["slice", &m, "--target", "flat", "--at", "0", "--res", "0.125"]);
@@ -517,8 +504,6 @@ fn an_outline_touching_zero_on_grid_corners_is_one_loop_or_reported() {
 
 #[test]
 fn a_mark_in_the_slice_plane_draws_nothing_and_leaves_the_cut() {
-    // g = z is 0 over the slice at z = 0: no sign changes there, so no
-    // curve, as a field touching 0 makes no material; the outline is cut.
     let s = Scratch::new("dxf-mark-plane");
     let m = marked_box(&s, "plane.ink", "(mark level (vec z -1))");
     let out = s.path("plane.dxf");
@@ -530,9 +515,6 @@ fn a_mark_in_the_slice_plane_draws_nothing_and_leaves_the_cut() {
 
 #[test]
 fn a_sheets_dxf_has_its_bend_lines_dashed_on_a_layer_of_their_own() {
-    // A flat 60 wide, its top edge from (0, 30) up to (60, 40), bent along
-    // x = 30 and x = 45. Each bend's line is marked from y = 0 to the
-    // slanted edge, at y = 30 + x / 6: 35 and 37.5.
     let s = Scratch::new("dxf-bends");
     let m = s.model(
         "u.ink",
@@ -574,7 +556,6 @@ fn a_sheets_dxf_has_its_bend_lines_dashed_on_a_layer_of_their_own() {
 fn components_count_solids_even_of_a_sheet_thinner_than_its_sizes_res() {
     let d = ink(["components", &shelf(), "--target", "bracket", "--res", "0.3"]);
     assert!(d["targets"][0]["solids"] == 1, "the bracket is one solid: {}", pretty(&d));
-    // A sheet thinner than its size's res (1.48): meshed again finer, not 0 solids.
     let s = Scratch::new("components-sheet");
     let sheet = s.model("sheet.ink", "(import \"std\")\n(body sheet (shape (box 235 235 0.5)))\n");
     let d = ink(["components", &sheet]);
@@ -585,13 +566,6 @@ fn components_count_solids_even_of_a_sheet_thinner_than_its_sizes_res() {
 #[test]
 #[ignore = "slow: owed for a change to the void count"]
 fn faces_meeting_flush_are_no_surface_to_a_void_count() {
-    // A shape is where its field is negative; its surface is where the sign
-    // changes. A pocket cut ending flush with the top face reads 0 across
-    // its mouth, air either side: no surface, so it seals no void (it ran
-    // the count to its cell budget, unknown). Pieces meeting on a face (a
-    // turned hub under a flange with a toothed ring below it) read 0
-    // across it inside the metal: air no wider than 0, which no bound
-    // shows airless; counted to the accuracy, it is set aside: no void.
     let s = Scratch::new("flush-voids");
     let m = s.model(
         "flush.ink",
@@ -609,9 +583,6 @@ fn faces_meeting_flush_are_no_surface_to_a_void_count() {
 
 #[test]
 fn a_name_whose_only_zero_is_inside_the_metal_is_not_seen() {
-    // A rod filling its sleeve's bore exactly, both ends capped: its field
-    // and the sleeve's are 0 together across the bore, a zero the field
-    // keeps negative around, so no surface. It read as the rod's face.
     let s = Scratch::new("buried-rod");
     let m = s.model(
         "rod.ink",
@@ -624,8 +595,6 @@ fn a_name_whose_only_zero_is_inside_the_metal_is_not_seen() {
     assert!(w.contains("'rod' was not seen"), "{}", pretty(&d["warnings"]));
 }
 
-/// What 0.1 had and 0.2 has not says what to write now: `ink assert` and `ink optimize`, and the forms
-/// `(solve ...)` and `(optimize ...)`.
 #[test]
 fn what_left_since_0_1_says_what_to_write_now() {
     let s = Scratch::new("left-since-0-1");
@@ -642,14 +611,12 @@ fn what_left_since_0_1_says_what_to_write_now() {
 
 #[test]
 fn version_names_the_kernel() {
-    // `ink --version` was refused as an unknown command.
     let v = Ink::new(["--version"]).text();
     assert_eq!(v, format!("ink {}\n", env!("CARGO_PKG_VERSION")));
 }
 
 #[test]
 fn ray_gives_the_fields_its_help_lists() {
-    // Help said `face`, which ray answered as `name` since the rename.
     let help = Ink::new(["help"]).text();
     let line = help.lines().find(|l| l.trim_start().starts_with("ray ")).expect("ray in help");
     let fields: Vec<&str> = line.rsplit(':').next().unwrap().trim_end().trim_end_matches('.').split(',').map(str::trim).collect();
@@ -659,13 +626,11 @@ fn ray_gives_the_fields_its_help_lists() {
 
 #[test]
 fn a_ray_from_inside_says_so_at_its_origin() {
-    // It answered its origin as if a surface, with a zero normal.
     let s = Scratch::new("ray-inside");
     let m = s.model("box.ink", "(import \"std\")\n(body b (shape (box 4 6 8)))\n");
     let d = ink(["ray", &m, "--from", "[0,0,0]", "--dir", "[1,0,0]"]);
     let h = &d["nearest"];
     assert!(h["starts_inside"] == true && num(&h["t"]) == 0.0 && h["normal"].is_null(), "{}", pretty(&d));
-    // From outside: where it enters, with its normal, not starting inside.
     let d = ink(["ray", &m, "--from", "[-10,0,0]", "--dir", "[1,0,0]"]);
     let h = &d["nearest"];
     assert!((num(&h["t"]) - 8.0).abs() < 1e-6 && (num(&h["normal"][0]) + 1.0).abs() < 1e-6 && h.get("starts_inside").is_none(), "{}", pretty(&d));
@@ -673,8 +638,6 @@ fn a_ray_from_inside_says_so_at_its_origin() {
 
 #[test]
 fn an_error_follows_compact_as_an_answer_does() {
-    // An error is printed on one line under --compact, so over ink mcp
-    // (compact by default) too.
     let s = Scratch::new("compact-error");
     let bad = s.model("bad.ink", "(body b (shape (sphre 2)))\n");
     for args in [vec!["check", bad.as_str(), "--compact"], vec!["check", "no-such-file.ink", "--compact"], vec!["check", bad.as_str(), "--bogus", "1", "--compact"]] {
@@ -685,8 +648,6 @@ fn an_error_follows_compact_as_an_answer_does() {
 
 #[test]
 fn a_mark_s_undecided_samples_reach_the_slice_s_report() {
-    // The mark's field reads 0 along x = y, air a picometre wide: samples
-    // on it are undecided.
     let s = Scratch::new("mark-unresolved");
     let m = s.model("marks.ink", "(import \"std\")\n(body p (shape (box 12 12 12)) (mark line (vec (min 0 (- 1e-12 (abs (- x y)))) -1)))\n");
     let d = ink(["slice", &m, "--axis", "z", "--at", "0.3", "--res", "1"]);
@@ -696,8 +657,6 @@ fn a_mark_s_undecided_samples_reach_the_slice_s_report() {
 #[test]
 fn the_window_cannot_prove_a_remote_sealed_cavity_absent() {
     let s = Scratch::new("window-cavities");
-    // Twisting a sphere about its axis preserves it. The entire subtracted
-    // ball is inside the sphere and outside the 1 m window.
     let model = s.model(
         "void.ink",
         r#"(import "std")
@@ -718,9 +677,6 @@ fn the_window_cannot_prove_a_remote_sealed_cavity_absent() {
 #[test]
 fn components_use_a_placed_bodys_bound_in_world_coordinates() {
     let s = Scratch::new("placed-components");
-    // z bounds x through their product. The placed field's intervals
-    // lose this relation after rotation. Put all its material beyond the
-    // window so falling back to the window would give no shells at all.
     let model = s.model(
         "placed.ink",
         r#"(import "std")

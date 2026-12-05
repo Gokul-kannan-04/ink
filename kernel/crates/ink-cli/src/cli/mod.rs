@@ -1,5 +1,3 @@
-//! The commands behind `ink`'s verbs (main.rs parses arguments and dispatches).
-
 mod claims;
 #[cfg(test)]
 pub(crate) mod counted;

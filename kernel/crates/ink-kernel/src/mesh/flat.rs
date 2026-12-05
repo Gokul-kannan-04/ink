@@ -8,31 +8,14 @@ use ink_core::interval::I;
 use ink_core::tape::{Pass, Tape};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 
-/// Whether what a mesh draws besides its shape (its paint) is the same
-/// throughout a box, so a block of it may be drawn whole (`Flat`).
 pub type Even<'a> = dyn Fn([I; 3]) -> bool + Sync + 'a;
 
-/// The largest block drawn whole (`Flat`), in cells: the least is a brick.
 pub(super) const FLAT_MOST: i64 = 64 * B;
 
-/// A slab of a block of cells drawn whole: the block's cells `lo..hi` along
-/// `axis` (grid indices). Over it, grown by half a cell across `axis`
-/// (where its rim's vertices may lie), the field's rate along `axis` is
-/// shown never 0 (at least `rate` across: it changes sign at most once
-/// along each line that way), and on its two faces square to `axis` one
-/// sign each, apart: the surface there is a height field over the square
-/// across it, one sheet crossing each line along `axis` once, between the
-/// faces, and nothing else lies there. `slopes`: the rates along the next
-/// two axes over the rate along `axis` there, bounding the height field's
-/// slopes. `tape`: the field there; `way`: the sign of the rate along
-/// `axis`; `span`: where its faces lie along `axis` (a cell thick, the
-/// field may keep one sign between one and its cells' side). The block's other slabs
-/// along `axis` are drawn whole too, hold no surface, or are a cell thick
-/// and meshed as the grid is (`plain`: a face of a wall too thin for a
-/// plane of the grid between it and the wall's middle) (`slabs`). Slabs beside each
-/// other with one axis and way are joined in a region (`regions`), meshed
-/// only round its rim (`rim_cell`) and triangulated inside it (`disc`).
+/// Over the slab (grown half a cell across `axis`) the rate along `axis` is never 0 and its faces
+/// have opposite signs: the surface is a height field crossing each line along `axis` once.
 pub(super) struct Flat {
     pub(super) cell: Cell,
     pub(super) axis: usize,
@@ -46,27 +29,14 @@ pub(super) struct Flat {
     pub(super) tape: Arc<Tape>,
 }
 
-/// Whether cell `c` within block `q` touches one of its sides along other
-/// axes than `a`: holds a cell of its rim.
 pub(super) fn rim(c: Cell, q: Cell, a: usize) -> bool {
     (0..3).filter(|&k| k != a).any(|k| c.i[k] == q.i[k] || c.i[k] + c.size == q.i[k] + q.size)
 }
 
-/// Block `c` as one drawn whole, where it is one: along the axis the
-/// field's rate may be largest along over it, its slabs (`Flat`) each
-/// drawn whole, holding no surface, or a cell thick and meshed as the grid
-/// is (no more than PLAIN_SLABS of those), halving each that is none of
-/// these while its field is not monotone along the axis; and one drawn
-/// whole. Not tried where the rates across the axis spread over the block
-/// more than a slab drawn whole's slopes may, at the largest rate along it:
-/// an edge's other face, a hole's wall, a curve, where a slab's spread as
-/// wide; but also a wall's face whose block reaches into a hollow behind
-/// it as far as where another wall is nearer, which a slab could draw:
-/// trying those too cost a swerve base's meshes 7% more than it saved.
 pub(super) fn flat(tape: &Arc<Tape>, ctx: &Ctx, grid: &Grid, c: Cell, within: f64, even: &Even<'_>, ran: &Ran) -> Option<Vec<Flat>> {
     let h = grid.h;
     let (lo, hi) = (grid.pos(c.i), grid.pos(c.i.map(|x| x + c.size)));
-    ran.boxes.fetch_add(4 * tape.work(Pass::Box), std::sync::atomic::Ordering::Relaxed);
+    ran.boxes.fetch_add(4 * tape.work(Pass::Box), Relaxed);
     let g = ink_core::eval::eval_interval_grad(tape, ctx, std::array::from_fn(|k| I::new(lo[k] - 0.5 * h, hi[k] + 0.5 * h))).d;
     let a = (0..3).max_by(|&x, &y| ink_core::interval::mag(g[x]).total_cmp(&ink_core::interval::mag(g[y])))?;
     let across = [1, 2].map(|k| ink_core::interval::div_o(g[(a + k) % 3], I::point(ink_core::interval::mag(g[a]))));
@@ -77,24 +47,15 @@ pub(super) fn flat(tape: &Arc<Tape>, ctx: &Ctx, grid: &Grid, c: Cell, within: f6
     (slabs(tape, ctx, grid, c, a, c.i[a], c.i[a] + c.size, within, even, ran, &mut out) && out.iter().any(|f| !f.plain)).then_some(out)
 }
 
-/// The most slabs of a block drawn whole that are meshed as the grid is:
-/// a face of a wall too thin for a plane of the grid between it and the
-/// wall's middle, each side.
 const PLAIN_SLABS: usize = 2;
 
-/// Slab `lo..hi` along `a` of block `c`, added to `out` where it is drawn
-/// whole (`slab`; a cell thick, on one side of a plane through it where
-/// the field keeps one sign on the other), or is a cell thick (meshed as
-/// the grid is, while no more than PLAIN_SLABS are); else true where the
-/// field over it (grown by half a cell across `a`) keeps one sign, or its
-/// halves along `a` are each one of these.
 #[allow(clippy::too_many_arguments)]
 fn slabs(tape: &Arc<Tape>, ctx: &Ctx, grid: &Grid, c: Cell, a: usize, lo: i64, hi: i64, within: f64, even: &Even<'_>, ran: &Ran, out: &mut Vec<Flat>) -> bool {
     let h = grid.h;
     let (clo, chi) = (grid.pos(c.i), grid.pos(c.i.map(|x| x + c.size)));
     let mut b: [I; 3] = std::array::from_fn(|k| I::new(clo[k] - 0.5 * h, chi[k] + 0.5 * h));
     b[a] = I::new(grid.pos([lo; 3])[a], grid.pos([hi; 3])[a]);
-    ran.boxes.fetch_add(tape.work(Pass::Box), std::sync::atomic::Ordering::Relaxed);
+    ran.boxes.fetch_add(tape.work(Pass::Box), Relaxed);
     let r = eval_interval(tape, ctx, b, None);
     if r.clear_of_surface() || r.all_inside() {
         return true;
@@ -109,27 +70,18 @@ fn slabs(tape: &Arc<Tape>, ctx: &Ctx, grid: &Grid, c: Cell, a: usize, lo: i64, h
         Slab::Halve => {}
     }
     if hi - lo == 1 {
-        // A cell thick: drawn whole on one side of a plane through it (at
-        // a half, a quarter or three quarters) where the field keeps one
-        // sign on the other (a wall's middle, where its faces' pieces meet),
-        // its proof reaching to the cell's side, which may read 0 there
-        // where the quarter cell past it holds no material (a face on a
-        // plane of the grid: its samples read 0, drawn as air, so it is the
-        // cells' on its material's side). Never past the side: the cells
-        // there are meshed apart, and a sheet in them drawn twice.
+        // Never past the cell's side: the cells there are meshed apart, and a sheet would be drawn twice.
         let (s0, s1) = (b[a].lo, b[a].hi);
         let q = 0.25 * (s1 - s0);
         for t in [0.5, 0.25, 0.75] {
             let at = s0 + t * (s1 - s0);
-            // Past the cells' side above, air is there where the field rises
-            // along the axis; below, where it falls.
             for (one, rest, beyond, past) in [((s0, at), (at, s1), (s1, s1 + q), 1.0), ((at, s1), (s0, at), (s0 - q, s0), -1.0)] {
                 let part = |r: (f64, f64)| {
                     let mut p = b;
                     p[a] = I::new(r.0, r.1);
                     p
                 };
-                ran.boxes.fetch_add(tape.work(Pass::Box), std::sync::atomic::Ordering::Relaxed);
+                ran.boxes.fetch_add(tape.work(Pass::Box), Relaxed);
                 let r = eval_interval(tape, ctx, part(one), None);
                 if !(r.all_inside() || r.clear_of_surface()) {
                     continue;
@@ -138,7 +90,7 @@ fn slabs(tape: &Arc<Tape>, ctx: &Ctx, grid: &Grid, c: Cell, a: usize, lo: i64, h
                     out.push(f);
                     return true;
                 }
-                ran.boxes.fetch_add(tape.work(Pass::Box), std::sync::atomic::Ordering::Relaxed);
+                ran.boxes.fetch_add(tape.work(Pass::Box), Relaxed);
                 if eval_interval(tape, ctx, part(beyond), None).none_inside()
                     && let Slab::Flat(f) = slab(tape, ctx, c, a, (lo, hi), part(rest), Some(past), within, even, ran)
                     && f.way == past
@@ -156,17 +108,9 @@ fn slabs(tape: &Arc<Tape>, ctx: &Ctx, grid: &Grid, c: Cell, a: usize, lo: i64, h
     slabs(tape, ctx, grid, c, a, lo, mid, within, even, ran, out) && slabs(tape, ctx, grid, c, a, mid, hi, within, even, ran, out)
 }
 
-/// Slab `lo..hi` along `a` of block `c` (`b` its box, grown by half a cell
-/// across `a`) as one drawn whole (`Flat`), where it is one: the surface
-/// flat enough that a triangle across it (no longer than its square's
-/// diagonal, grown) strays no more than half of `within`, and `even`
-/// holding over it. Its halves are worth trying where its field is not
-/// shown monotone along `a`, or its faces one sign each. `zero`: its face
-/// at that end (1, above; -1, below) may read 0 as air. `ran` counts the
-/// instructions run.
 #[allow(clippy::too_many_arguments)]
 fn slab(tape: &Arc<Tape>, ctx: &Ctx, c: Cell, a: usize, (lo, hi): (i64, i64), b: [I; 3], zero: Option<f64>, within: f64, even: &Even<'_>, ran: &Ran) -> Slab {
-    ran.boxes.fetch_add(4 * tape.work(Pass::Box), std::sync::atomic::Ordering::Relaxed);
+    ran.boxes.fetch_add(4 * tape.work(Pass::Box), Relaxed);
     let g = ink_core::eval::eval_interval_grad(tape, ctx, b).d;
     let rate = if g[a].lo > 0.0 {
         g[a].lo
@@ -178,7 +122,6 @@ fn slab(tape: &Arc<Tape>, ctx: &Ctx, c: Cell, a: usize, (lo, hi): (i64, i64), b:
     if !(rate > 0.0 && rate.is_finite()) {
         return Slab::Halve;
     }
-    // Its slopes range over its whole square: a thinner slab's do too.
     let slopes = [1, 2].map(|k| ink_core::interval::div_o(g[(a + k) % 3], g[a]));
     let side = b[(a + 1) % 3].hi - b[(a + 1) % 3].lo;
     if !(spread(slopes) * 2f64.sqrt() * side <= 0.5 * within) {
@@ -189,7 +132,7 @@ fn slab(tape: &Arc<Tape>, ctx: &Ctx, c: Cell, a: usize, (lo, hi): (i64, i64), b:
         f[a] = I::point(x);
         eval_interval(tape, ctx, f, None)
     };
-    ran.boxes.fetch_add(2 * tape.work(Pass::Box), std::sync::atomic::Ordering::Relaxed);
+    ran.boxes.fetch_add(2 * tape.work(Pass::Box), Relaxed);
     let (below, above) = (face(b[a].lo), face(b[a].hi));
     let side = |r: I, end: f64| {
         if r.all_inside() {
@@ -209,8 +152,6 @@ fn slab(tape: &Arc<Tape>, ctx: &Ctx, c: Cell, a: usize, (lo, hi): (i64, i64), b:
     }
 }
 
-/// What a slab is (`slab`): drawn whole; holding no surface; not shown
-/// either, but its halves may be; or not, nor its halves.
 enum Slab {
     Flat(Flat),
     Empty,
@@ -218,19 +159,11 @@ enum Slab {
     Stop,
 }
 
-/// How far a height field with slopes in `s` strays from a triangle with
-/// its corners on it, per unit of the triangle's longest side (seen along
-/// its axis): half the diagonal of the slopes' box. A point of the
-/// triangle is the corners' weighted mean; the field there differs from
-/// theirs by its slopes along the way to each, less one slope's (which
-/// the weights cancel), by at most this times the way's length.
+/// Half the diagonal of the slopes' box: a height field's stray from a triangle on it, per unit side.
 fn spread(s: [I; 2]) -> f64 {
     0.5 * (s[0].hi - s[0].lo).hypot(s[1].hi - s[1].lo)
 }
 
-/// The blocks drawn whole, each's slabs by its cell (`at`, indices in the
-/// slabs), the sizes they come in (`sizes`), with each slab's region
-/// (`region`, none for one sampled whole again).
 pub(super) struct Blocks {
     pub(super) at: HashMap<([i64; 3], i64), Vec<u32>>,
     sizes: Vec<i64>,
@@ -249,12 +182,10 @@ impl Blocks {
         Blocks { at, sizes, region: vec![None; flats.len()] }
     }
 
-    /// The slabs of the block drawn whole holding cell `c`.
     pub(super) fn block(&self, c: [i64; 3]) -> &[u32] {
         self.sizes.iter().find_map(|&s| self.at.get(&(c.map(|x| x.div_euclid(s) * s), s))).map_or(&[], Vec::as_slice)
     }
 
-    /// The slab holding cell `c`.
     pub(super) fn of(&self, flats: &[Flat], c: [i64; 3]) -> Option<u32> {
         self.block(c).iter().copied().find(|&k| {
             let f = &flats[k as usize];
@@ -267,12 +198,6 @@ impl Blocks {
     }
 }
 
-/// The slabs drawn whole joined into regions: each joined to those
-/// beside it on its sides (along the other axes than its own) with its
-/// axis and way, overlapping it along the axis, while the region's slopes (Flat::slopes, their hull)
-/// over the diagonal of its box seen along the axis (as long as a
-/// triangle across it may be) stray no more than half of `within`
-/// (`spread`). Each region's slopes.
 pub(super) fn regions(flats: &[Flat], blocks: &mut Blocks, h: f64, within: f64) -> Vec<[I; 2]> {
     let n = flats.len();
     let mut pairs: Vec<(u32, u32)> = Vec::new();
@@ -292,7 +217,6 @@ pub(super) fn regions(flats: &[Flat], blocks: &mut Blocks, h: f64, within: f64) 
     pairs.sort_unstable();
     pairs.dedup();
     let mut parent: Vec<u32> = (0..n as u32).collect();
-    // Each region's slopes and box across its axis (cells), by its root.
     let uv = |f: &Flat| ((f.axis + 1) % 3, (f.axis + 2) % 3);
     let mut slopes: Vec<[I; 2]> = flats.iter().map(|f| f.slopes).collect();
     let mut span: Vec<[i64; 4]> = flats
@@ -331,19 +255,12 @@ pub(super) fn regions(flats: &[Flat], blocks: &mut Blocks, h: f64, within: f64) 
     out
 }
 
-/// Whether cell `c` of block `q` (axis `a`) is meshed: in a slab's region,
-/// on the block's rim, beside a cell (along the other axes, sides or corners) not in
-/// the region. Of a quad round an edge of the grid, its cells lie at one
-/// height along the axis (no edge near the block's faces square to it
-/// changes sign), so a quad holding a cell outside the region holds only
-/// cells meshed, or outside.
 pub(super) fn rim_cell(flats: &[Flat], blocks: &Blocks, q: Cell, a: usize, c: [i64; 3]) -> bool {
     let (u, v) = ((a + 1) % 3, (a + 2) % 3);
     if !rim(Cell { i: c, size: 1 }, q, a) {
         return false;
     }
     let Some(r) = blocks.region(flats, c) else { return false };
-    // A cell beside it in the block lies at its height, in its slab.
     let held = |n: [i64; 3]| (0..3).all(|k| q.i[k] <= n[k] && n[k] < q.i[k] + q.size);
     (0..9).any(|k| {
         let mut n = c;
@@ -353,19 +270,6 @@ pub(super) fn rim_cell(flats: &[Flat], blocks: &Blocks, q: Cell, a: usize, c: [i
     })
 }
 
-/// The triangles drawing a region whole (`regions`), from its rim's edges
-/// (`kept`, each as the quads outside it run it): those the quads do not
-/// also run back make the loops its cells inside close, one round it and
-/// one round each hole, triangulated (`bridge`, `ear_clip`) as seen along
-/// its axis; and how far the triangles may stray from the surface: its
-/// slopes' `spread` times the longest side seen so, and the farthest the
-/// loops' vertices lie from the surface along the axis (each's value over
-/// its block's rate: the line along the axis through it crosses the
-/// surface in the block, its value changing at least that fast on the
-/// way). None where the loops are not simple and apart, or more than one
-/// turns the way the surface faces, or the triangles may stray more than
-/// half of `within`. `cell`: each vertex's cell; `ran` counts the
-/// instructions run.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn disc(
     flats: &[Flat],
@@ -387,7 +291,6 @@ pub(super) fn disc(
     }
     let first = &flats[blocks.of(flats, cell[*next.keys().next()? as usize])? as usize];
     let (axis, way) = (first.axis, first.way);
-    // The loops, each from its least vertex.
     let mut starts: Vec<u32> = next.keys().copied().collect();
     starts.sort_unstable();
     let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
@@ -419,12 +322,19 @@ pub(super) fn disc(
     if !simple(&p, &rings) {
         return None;
     }
-    let area = |r: &[usize]| (0..r.len()).map(|k| cross2(p[r[k]], p[r[(k + 1) % r.len()]])).sum::<f64>() * way;
+    let area = |r: &[usize]| {
+        (0..r.len())
+            .map(|k| {
+                let (a, b) = (p[r[k]], p[r[(k + 1) % r.len()]]);
+                a[0] * b[1] - a[1] * b[0]
+            })
+            .sum::<f64>()
+            * way
+    };
     let (outer, holes): (Vec<Vec<usize>>, Vec<Vec<usize>>) = rings.into_iter().partition(|r| area(r) > 0.0);
     let [outer] = <[Vec<usize>; 1]>::try_from(outer).ok()?;
     let joined = bridge(&p, outer, holes)?;
     let tris = ear_clip(&p, &joined, way)?;
-    // How far each vertex lies from the surface along the axis.
     let mut off = 0.0f64;
     let mut by: HashMap<u32, Vec<usize>> = HashMap::new();
     for (k, &i) in ids.iter().enumerate() {
@@ -433,14 +343,13 @@ pub(super) fn disc(
     for (b, ks) in by {
         let f = &flats[b as usize];
         let at: Vec<V3> = ks.iter().map(|&k| verts[ids[k] as usize]).collect();
-        // Each in its slab, between its faces.
         let (lo, hi) = f.span;
         if at.iter().any(|p| !(lo <= p[axis] && p[axis] <= hi)) {
             return None;
         }
         let mut vals = Vec::new();
         eval_points(&f.tape, ctx, &at, &mut vals);
-        ran.points.fetch_add(at.len() * f.tape.work(Pass::Point), std::sync::atomic::Ordering::Relaxed);
+        ran.points.fetch_add(at.len() * f.tape.work(Pass::Point), Relaxed);
         off = vals.iter().fold(off, |m, x| m.max(x.abs() / f.rate));
     }
     let side = |a: usize, b: usize| (p[a][0] - p[b][0]).hypot(p[a][1] - p[b][1]);
@@ -449,20 +358,12 @@ pub(super) fn disc(
     (stray <= 0.5 * within).then(|| (tris.iter().map(|t| t.map(|k| ids[k])).collect(), stray))
 }
 
-fn cross2(a: [f64; 2], b: [f64; 2]) -> f64 {
-    a[0] * b[1] - a[1] * b[0]
-}
-
 /// Twice the signed area of triangle a b c.
 fn orient(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
     (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 }
 
-/// Whether closed polygons `rings` (indices into `p`) are simple and apart:
-/// no two of their sides meet but neighbours at their shared corner (sides
-/// found near each other by squares of the longest side's length).
 fn simple(p: &[[f64; 2]], rings: &[Vec<usize>]) -> bool {
-    // Each side: its ring, its place in it, and its ends.
     let sides: Vec<(usize, usize, [f64; 2], [f64; 2])> =
         rings.iter().enumerate().flat_map(|(r, ring)| (0..ring.len()).map(move |k| (r, k, p[ring[k]], p[ring[(k + 1) % ring.len()]]))).collect();
     let s = sides.iter().map(|(_, _, a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs())).fold(0.0f64, f64::max);
@@ -484,7 +385,6 @@ fn simple(p: &[[f64; 2]], rings: &[Vec<usize>]) -> bool {
         if o1 * o2 < 0.0 && o3 * o4 < 0.0 {
             return true;
         }
-        // Touching or overlapping in a line: a corner on the other side.
         let on = |o: f64, a: [f64; 2], b: [f64; 2], q: [f64; 2]| o == 0.0 && q[0] >= a[0].min(b[0]) && q[0] <= a[0].max(b[0]) && q[1] >= a[1].min(b[1]) && q[1] <= a[1].max(b[1]);
         on(o1, a, b, c) || on(o2, a, b, d) || on(o3, c, d, a) || on(o4, c, d, b)
     };
@@ -494,8 +394,6 @@ fn simple(p: &[[f64; 2]], rings: &[Vec<usize>]) -> bool {
                 let ((ri, ki, a, b), (rj, kj, c, d)) = (sides[i], sides[j]);
                 let n = rings[ri].len();
                 if ri == rj && (ki + 1) % n == kj {
-                    // Neighbours meet at their shared corner only: not
-                    // folded back along one line.
                     orient(a, b, d) != 0.0 || (b[0] - a[0]) * (d[0] - b[0]) + (b[1] - a[1]) * (d[1] - b[1]) > 0.0
                 } else if ri == rj && (kj + 1) % n == ki {
                     orient(c, d, b) != 0.0 || (d[0] - c[0]) * (b[0] - d[0]) + (d[1] - c[1]) * (b[1] - d[1]) > 0.0
@@ -507,14 +405,7 @@ fn simple(p: &[[f64; 2]], rings: &[Vec<usize>]) -> bool {
     })
 }
 
-/// Polygon `outer` with its `holes` (indices into `p`; the holes turning
-/// the other way, inside it, all apart) made one polygon: each hole, the
-/// farthest along x first, joined by a bridge there and back from its
-/// corner farthest along x to a corner of the polygon it sees (Eberly,
-/// Triangulation by Ear Clipping, 2002): of the side the ray from it along
-/// x first meets, the end farther along x, or of the polygon's corners in
-/// the triangle that corner, the ray's point and the hole's make, the one
-/// at the least angle to the ray. None where the ray meets no side.
+/// Holes joined by bridges (Eberly, Triangulation by Ear Clipping, 2002).
 fn bridge(p: &[[f64; 2]], mut poly: Vec<usize>, mut holes: Vec<Vec<usize>>) -> Option<Vec<usize>> {
     let far = |r: &[usize]| (0..r.len()).max_by(|&a, &b| p[r[a]][0].total_cmp(&p[r[b]][0]).then(p[r[b]][1].total_cmp(&p[r[a]][1]))).unwrap();
     holes.sort_by(|a, b| p[b[far(b)]][0].total_cmp(&p[a[far(a)]][0]));
@@ -558,12 +449,6 @@ fn bridge(p: &[[f64; 2]], mut poly: Vec<usize>, mut holes: Vec<Vec<usize>>) -> O
     Some(poly)
 }
 
-/// Polygon `poly` (indices into `p`, turning the way of `way`'s sign;
-/// simple, but where a bridge to a hole runs there and back) cut into
-/// triangles by its ears: corners turning its way whose triangle holds no
-/// other corner (but one where its own corners are). Each triangle's
-/// corners, as indices in `p`, in its order. None where no ear is left
-/// before the end.
 fn ear_clip(p: &[[f64; 2]], poly: &[usize], way: f64) -> Option<Vec<[usize; 3]>> {
     let n = poly.len();
     let at = |k: usize| p[poly[k]];

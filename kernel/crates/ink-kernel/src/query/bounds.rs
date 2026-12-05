@@ -1,9 +1,8 @@
-//! Enclosures of material in a box, over all of space, and about the z axis.
-
 use super::proof::worked;
 use super::rotation;
 use crate::octree::{Cell, Grid, try_root_for};
 use crate::search;
+use crate::stop::{Limit, Stopped};
 use ink_core::V3;
 use ink_core::eval::{Ctx, eval_interval, eval_interval_in};
 use ink_core::interval::{I, add_o, mul_o};
@@ -17,11 +16,6 @@ pub fn max_extent(lo: V3, hi: V3) -> f64 {
     (0..3).map(|a| hi[a] - lo[a]).fold(0.0, f64::max)
 }
 
-/// The tape simplified for the region `lo..hi`, the field there and only
-/// there: one interval pass settles which min/max branches can matter in
-/// it, so a union of thousands of parts costs only the parts nearby in
-/// everything that follows. Searches with it examine boxes inside the
-/// region (their cells clipped to it: octree::try_root_for).
 pub fn focus(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3) -> Arc<Tape> {
     let b: [I; 3] = std::array::from_fn(|k| I::new(lo[k], hi[k]));
     let mut ch = vec![BOTH; tape.len()];
@@ -29,100 +23,72 @@ pub fn focus(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3) -> Arc<Tape> {
     tape.narrowed(&ch)
 }
 
-/// Proven outer bounding box of the region where the field is < 0, found in
-/// two passes (coarse, then refined). Returns `(lo, hi, cell_size)`; `None`
-/// means the field is proven empty.
+pub type Bounds = (V3, V3, f64);
+
 pub fn bounds(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3) -> Option<(V3, V3, f64)> {
-    crate::cache::memo_region("bounds", &[tape], ctx, (lo, hi), |_| {}, |c| bounds_passes(tape, c, lo, hi, &[64.0, 256.0]))
+    bounds_with_limit(tape, ctx, lo, hi, Limit::current()).unwrap_or_else(|_| Some((lo, hi, max_extent(lo, hi))))
 }
 
-/// Where a field can have material (be negative), over all of space. Its
-/// zero set without interior (a surface of a field never negative) is not
-/// material: a field 0 everywhere is empty.
+pub fn bounds_with_limit(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, limit: Limit) -> Result<Option<Bounds>, Stopped> {
+    enclosing_bounds(tape, ctx, lo, hi, "bounds", &[64.0, 256.0], limit)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Extent {
-    /// Interval bounds prove the field positive everywhere.
     Empty,
-    /// The field is proven positive outside this box.
     Bounded(V3, V3),
-    /// Not proven bounded: material may reach arbitrarily far (a half-space,
-    /// an unclipped lattice), or interval bounds cannot show that it does not.
     Unbounded,
+    Stopped,
 }
 
-/// Cells one search of `extent` may evaluate before it gives up and
-/// reports `Unbounded`.
 const EXTENT_BUDGET: usize = 1 << 13;
 
-/// 2^40: farther than any model reaches, in window sizes (`reaches_far`).
 const TB: f64 = 1_099_511_627_776.0;
 
-/// ink's range: the farthest coordinate (mm), 1,000 km. Material beyond it
-/// is outside what ink answers about.
 pub const REACH: f64 = 1e9;
 
-/// Where the field can be negative, over all of space, proven by covering all of space with pieces on which
-/// interval bounds (`eval_interval_linear`, sound with infinite ends, whose
-/// reals are finite) show the field positive, except pieces that join the
-/// box. Two covers, as each settles shapes the other cannot: far sectors
-/// (`extent_sectors`: narrow directions out to infinity, so a part rotated
-/// about a slanted axis is settled), then, if that fails, boxes in
-/// compactified coordinates (`extent_boxes`: slabs out to infinity, so a
-/// twist's angle narrows with its axis). So the answer cannot miss material
-/// however far it lies. Where both covers give up, a rotation's cylinder
-/// can still prove the whole shape fits the window (rotation::inside_window).
-/// A field no proof bounds, such as a half-space or an unclipped lattice,
-/// is reported as such.
-///
-/// The covers search the field's members, not just the whole
-/// (`extent_within`): a union's material is its members' material, and an
-/// intersection's lies in any member's, or in the union of a union
-/// member's members' boxes, each with the rest (an assembly's box: its
-/// parts', each part's clipped by what the rest leaves). So a
-/// union of parts that need different covers is bounded, and a search
-/// runs only on small tapes. Every search starts with a small budget,
-/// doubled up to `EXTENT_BUDGET` while undecided, so no member spends more
-/// than its cheapest proof needs (an intersection whose members are
-/// unbounded, as an extruded profile, is settled whole at once); the
-/// next budget resumes each unfinished cover at the cell that stopped it.
-/// A field with material where no model reaches (`reaches_far`: a half-space,
-/// a hole's outside) is unbounded at once. Members are searched cheapest first
-/// (`members`), so an intersection's box is its cheapest member's proven
-/// bounded at the least budget.
 pub fn extent(tape: &Arc<Tape>, ctx: &Ctx, window: (V3, V3)) -> Extent {
-    crate::cache::memo_region("extent", &[tape], ctx, window, |_| {}, |c| extent_now(tape, c, window))
+    extent_with_limit(tape, ctx, window, Limit::current())
 }
 
-pub(super) fn extent_now(tape: &Arc<Tape>, ctx: &Ctx, window: (V3, V3)) -> Extent {
-    let mut found = Found::default();
+pub fn extent_with_limit(tape: &Arc<Tape>, ctx: &Ctx, window: (V3, V3), limit: Limit) -> Extent {
+    let (key, ctx) = crate::cache::ask_region(crate::code(), "extent", &[tape], ctx, window, |_| {});
+    crate::cache::answer_if(key, || extent_now(tape, &ctx, window, limit), |e| *e != Extent::Stopped)
+}
+
+pub(super) fn extent_now(tape: &Arc<Tape>, ctx: &Ctx, window: (V3, V3), limit: Limit) -> Extent {
+    let mut found = Found { limit, ..Found::default() };
     let mut budget = EXTENT_BUDGET >> 10;
-    loop {
+    while !limit.reached() {
         if let Some(e) = extent_within(tape, tape.len() - 1, ctx, window, budget, &mut found) {
-            return e;
+            return if limit.reached() { Extent::Stopped } else { e };
         }
         if budget >= EXTENT_BUDGET {
-            return Extent::Unbounded;
+            break;
         }
         budget *= 2;
     }
+    if limit.reached() { Extent::Stopped } else { Extent::Unbounded }
 }
 
-/// What `extent` found of each instruction (by its index) and each set of
-/// instructions searched as their max (sorted, then usize::MAX): its
-/// extent, or the budget it was undecided at.
-#[derive(Default)]
 pub(super) struct Found {
+    limit: Limit,
     results: HashMap<Vec<usize>, Result<Extent, usize>>,
-    /// Unfinished covers, by the instructions combined in their evaluation order.
     searches: HashMap<Vec<usize>, Covers>,
 }
 
-/// The extent of instruction `i` of `tape` within `budget` evaluations per
-/// search (None: undecided at that budget; Unbounded: material shown where
-/// no model reaches).
+impl Default for Found {
+    fn default() -> Self {
+        Self { limit: Limit::current(), results: HashMap::new(), searches: HashMap::new() }
+    }
+}
+
 fn extent_within(tape: &Arc<Tape>, i: usize, ctx: &Ctx, window: (V3, V3), budget: usize, found: &mut Found) -> Option<Extent> {
     use ink_core::graph::BinOp;
     use ink_core::tape::Op;
+    if found.limit.reached() {
+        return None;
+    }
     let i = value_of(tape, i);
     match found.results.get([i].as_slice()) {
         Some(Ok(e)) => return Some(*e),
@@ -131,37 +97,31 @@ fn extent_within(tape: &Arc<Tape>, i: usize, ctx: &Ctx, window: (V3, V3), budget
     }
     let is = |i: usize, o: BinOp| matches!(tape.ssa[i].op, Op::Bin(x) if x == o);
     let e = match tape.ssa[i].op {
-        // Material in any member: the union of their boxes.
         Op::Bin(BinOp::Min) => union(members(tape, i, BinOp::Min).into_iter(), |m| extent_within(tape, m, ctx, window, budget, found)),
-        // Material in every member: inside any member's box. Else, with a
-        // union among them (the costliest) some of whose members are
-        // bounded alone (an assembly's parts), in the union of its
-        // members' boxes, each member not bounded alone found whole with
-        // the rest (a part far out, with the outside of a box asked),
-        // where those searches together read no more instructions than
-        // the whole: never the whole union at once. Else found whole. One
-        // member (others its tags or itself again) is the intersection.
         Op::Bin(BinOp::Max) => match members(tape, i, BinOp::Max)[..] {
             [m] => extent_within(tape, m, ctx, window, budget, found),
             ref ms => {
                 let mut e = None;
                 for &m in ms {
+                    if found.limit.reached() {
+                        return None;
+                    }
                     e = extent_within(tape, m, ctx, window, budget, found).filter(|e| *e != Extent::Unbounded);
                     if e.is_some() {
                         break;
                     }
                 }
                 let bounded = |e: &Option<Extent>| matches!(e, Some(Extent::Bounded(..) | Extent::Empty));
-                // The union's members, each bounded alone or with the rest; None
-                // as soon as those with the rest read more than the whole.
                 let split = |u: usize, found: &mut Found| {
                     let rest: Vec<usize> = ms.iter().copied().filter(|&m| m != u).collect();
                     let mut cones = Cones::new(tape);
                     let (all, with, mut read, mut each) = (cones.len(&[i]), cones.len(&rest) + 1, 0, Vec::new());
                     for m in members(tape, u, BinOp::Min) {
+                        if found.limit.reached() {
+                            return None;
+                        }
                         let (s, e): (Vec<usize>, _) = (rest.iter().copied().chain([m]).collect(), extent_within(tape, m, ctx, window, budget, found));
                         if !bounded(&e) {
-                            // At most the rest's and m's, apart.
                             read += with + cones.len(&[m]);
                             if read > all {
                                 return None;
@@ -189,15 +149,10 @@ fn extent_within(tape: &Arc<Tape>, i: usize, ctx: &Ctx, window: (V3, V3), budget
     e
 }
 
-/// The extent of the max of instructions `set` of `tape`, found whole
-/// (slabs and profiles are unbounded alone); or none anywhere, by the
-/// first-order bound of the max over all of space, which the covers' plain
-/// bounds cannot see: members that never meet, as two parallel slabs, whose
-/// exactly opposite slopes cancel however far they reach. That bound does
-/// not depend on the budget: it is tried once, where the covers fail at the
-/// first (smallest) budget, so an extrusion, which they settle there, never
-/// pays for it. Kept in `found` as `extent_within` keeps its sets'.
 fn found_whole(tape: &Arc<Tape>, set: &[usize], ctx: &Ctx, window: (V3, V3), budget: usize, found: &mut Found) -> Option<Extent> {
+    if found.limit.reached() {
+        return None;
+    }
     let mut key = set.to_vec();
     key.sort_unstable();
     key.push(usize::MAX);
@@ -208,13 +163,11 @@ fn found_whole(tape: &Arc<Tape>, set: &[usize], ctx: &Ctx, window: (V3, V3), bud
     }
     let first = !found.results.contains_key(&key);
     let never = || crate::centred::centred_at_least(&[(&whole(tape, set), 0.0)], ctx, [I::ENTIRE; 3], 0.0);
-    let e = found.search(tape, set, ctx, window, budget).or_else(|| (first && never()).then_some(Extent::Empty));
+    let e = found.search(tape, set, ctx, window, budget).or_else(|| (first && !found.limit.reached() && never()).then_some(Extent::Empty));
     found.results.insert(key, e.ok_or(budget));
     e
 }
 
-/// The union of the extents `extent` finds of each of `items`: None at the
-/// first undecided, unbounded at the first unbounded.
 fn union<T>(items: impl Iterator<Item = T>, mut extent: impl FnMut(T) -> Option<Extent>) -> Option<Extent> {
     let mut u = Extent::Empty;
     for s in items {
@@ -231,8 +184,6 @@ fn union<T>(items: impl Iterator<Item = T>, mut extent: impl FnMut(T) -> Option<
     Some(u)
 }
 
-/// The instructions cones of a tape read, each walk marking those it
-/// reaches with its own number (no clearing between walks).
 struct Cones<'a> {
     tape: &'a Tape,
     mark: Vec<u32>,
@@ -244,8 +195,6 @@ impl<'a> Cones<'a> {
         Cones { tape, mark: vec![0; tape.len()], walks: 0 }
     }
 
-    /// The instructions the max of `set` reads (its cones, and the maxes
-    /// joining them).
     fn len(&mut self, set: &[usize]) -> usize {
         self.walks += 1;
         let (mut stack, mut n) = (set.to_vec(), set.len() - 1);
@@ -260,14 +209,10 @@ impl<'a> Cones<'a> {
     }
 }
 
-/// The tape computing the max of instructions `set` of `tape`: the tape
-/// itself where that is its output.
 fn whole(tape: &Arc<Tape>, set: &[usize]) -> Arc<Tape> {
     if set == [tape.len() - 1] { tape.clone() } else { Arc::new(tape.cone_max(set)) }
 }
 
-/// The instruction whose value instruction `i` passes on (through tags,
-/// Lipschitz promises and derivatives' marks).
 fn value_of(tape: &Tape, mut i: usize) -> usize {
     use ink_core::tape::Op;
     while let Op::Tag(_) | Op::Lipschitz | Op::Deriv(..) | Op::Real = tape.ssa[i].op {
@@ -276,20 +221,12 @@ fn value_of(tape: &Tape, mut i: usize) -> usize {
     i
 }
 
-/// The members of the `op` (min or max) at instruction `i`: its arguments,
-/// with nested `op`s flattened, cheapest first: by the instructions each
-/// reads (its cone: what evaluating it costs), then in tape order, which
-/// is the hash order of commutative arguments (Graph::bin) and put a
-/// pair's long belt before its small part. Each instruction is taken once
-/// (min and max are idempotent), so a shared subgraph does not unfold.
 fn members(tape: &Tape, i: usize, op: ink_core::graph::BinOp) -> Vec<usize> {
     use ink_core::tape::Op;
-    // Each instruction marked with the last walk that reached it: the
-    // flattening's (i), then each member's own (m).
-    let (mut out, mut stack, mut mark) = (Vec::new(), vec![i], vec![usize::MAX; tape.ssa.len()]);
+    let (mut out, mut stack, mut seen) = (Vec::new(), vec![i], vec![false; tape.ssa.len()]);
     while let Some(j) = stack.pop() {
         let j = value_of(tape, j);
-        if std::mem::replace(&mut mark[j], i) == i {
+        if std::mem::replace(&mut seen[j], true) {
             continue;
         }
         match tape.ssa[j].op {
@@ -297,26 +234,11 @@ fn members(tape: &Tape, i: usize, op: ink_core::graph::BinOp) -> Vec<usize> {
             _ => out.push(j),
         }
     }
-    out.sort_by_cached_key(|&m| {
-        let (mut n, mut stack) = (0, vec![m]);
-        mark[m] = m;
-        while let Some(j) = stack.pop() {
-            n += 1;
-            let (args, k) = tape.ssa[j].args();
-            for &a in &args[..k] {
-                if std::mem::replace(&mut mark[a as usize], m) != m {
-                    stack.push(a as usize);
-                }
-            }
-        }
-        (n, m)
-    });
+    let mut cones = Cones::new(tape);
+    out.sort_by_cached_key(|&m| (cones.len(&[m]), m));
     out
 }
 
-/// Each cover walks its cells depth first. On a larger budget, resume at
-/// the cell that exhausted the last one, with the same count, traversal
-/// order and box of material found so far. The two budgets are independent.
 struct ExtentWalk<C> {
     stack: Vec<Spec<C>>,
     lo: V3,
@@ -324,31 +246,18 @@ struct ExtentWalk<C> {
     evals: usize,
 }
 
-/// A cell of a cover's walk, and what stepping it found where that was
-/// found ahead of the walk (`ahead`).
 struct Spec<C> {
     cell: C,
     step: Option<Box<Step<C>>>,
 }
 
-/// What a cover's cell comes to (a function of the cell alone, so it can be
-/// found ahead of the walk, on other threads): the length of each tape it
-/// evaluated, for `worked`.
 enum Step<C> {
-    /// Not evaluated: no real point is in it.
     Skip,
-    /// Evaluated, and settled: no material, or no real point.
     Settled(usize),
-    /// Evaluated, and joins the box found.
     Join(usize, [I; 3]),
-    /// Evaluated (and a second tape, once more, where a far sector checks
-    /// its far end), and split into `kids`, pushed in order.
     Split(usize, Option<usize>, Vec<Spec<C>>),
 }
 
-/// How deep a walk steps a cell's kids ahead (`ExtentWalk::walk`). Two,
-/// three and four took the same time on Limestone's flywheel belt claim at
-/// four threads (its covers' far sectors each wait on the one before).
 const AHEAD_DEPTH: u32 = 2;
 
 impl<C: Send> ExtentWalk<C> {
@@ -356,25 +265,23 @@ impl<C: Send> ExtentWalk<C> {
         Self { stack: stack.into_iter().map(|cell| Spec { cell, step: None }).collect(), lo: [f64::INFINITY; 3], hi: [f64::NEG_INFINITY; 3], evals: 0 }
     }
 
-    /// The walk within `budget` evaluations: each cell popped, its step
-    /// taken in this order, as one thread would take them. Steps are found
-    /// ahead (`ahead`) for the cell popped and the next cells on the
-    /// stack without one, each with its kids a few deep, on the pool: each
-    /// is a function of its cell, so the walk, its count and where a budget
-    /// stops it are the same on any number of threads. A cell found ahead
-    /// and not yet walked keeps its step for the next budget; what the
-    /// last budget leaves (a few cells per thread) is the only work more.
-    fn walk(&mut self, budget: usize, step: &(dyn Fn(&C) -> Step<C> + Sync)) -> Option<Extent> {
+    /// Each step is a function of its cell, so the walk and where a budget stops it match on any thread count.
+    fn walk(&mut self, budget: usize, limit: Limit, step: &(dyn Fn(&C) -> Step<C> + Sync)) -> Option<Extent> {
         let threads = rayon::current_num_threads();
-        while let Some(mut x) = self.stack.pop() {
+        while !limit.reached() {
+            let Some(mut x) = self.stack.pop() else { return Some(self.extent()) };
             if x.step.is_none() {
                 if threads > 1 {
                     let mut picks: Vec<&mut Spec<C>> =
                         std::iter::once(&mut x).chain(self.stack.iter_mut().rev().take(4 * threads).filter(|s| s.step.is_none()).take(threads - 1)).collect();
-                    picks.par_iter_mut().for_each(|s| ahead(s, AHEAD_DEPTH, step));
+                    picks.par_iter_mut().for_each(|s| ahead(s, AHEAD_DEPTH, limit, step));
                 } else {
                     x.step = Some(Box::new(step(&x.cell)));
                 }
+            }
+            if limit.reached() || x.step.is_none() {
+                self.stack.push(x);
+                return None;
             }
             match *x.step.take().expect("a step found") {
                 Step::Skip => {}
@@ -392,7 +299,8 @@ impl<C: Send> ExtentWalk<C> {
                     super::proof::worked_len(n);
                     if self.evals >= budget {
                         x.step = Some(Box::new(Step::Split(n, far, kids)));
-                        self.retry(x);
+                        self.stack.push(x);
+                        self.evals -= 1;
                         return None;
                     }
                     if let Some(m) = far {
@@ -403,7 +311,7 @@ impl<C: Send> ExtentWalk<C> {
                 }
             }
         }
-        Some(self.extent())
+        None
     }
 
     fn join(&mut self, b: [I; 3]) {
@@ -416,22 +324,19 @@ impl<C: Send> ExtentWalk<C> {
     fn extent(&self) -> Extent {
         if self.lo[0] > self.hi[0] { Extent::Empty } else { Extent::Bounded(self.lo, self.hi) }
     }
-
-    fn retry(&mut self, cell: Spec<C>) {
-        self.stack.push(cell);
-        self.evals -= 1;
-    }
 }
 
-/// `x`'s step, and its kids' to `depth` more, side by side on the pool.
-fn ahead<C: Send>(x: &mut Spec<C>, depth: u32, step: &(dyn Fn(&C) -> Step<C> + Sync)) {
+fn ahead<C: Send>(x: &mut Spec<C>, depth: u32, limit: Limit, step: &(dyn Fn(&C) -> Step<C> + Sync)) {
+    if limit.reached() {
+        return;
+    }
     if x.step.is_none() {
         x.step = Some(Box::new(step(&x.cell)));
     }
     if depth > 0
         && let Some(Step::Split(_, _, kids)) = x.step.as_deref_mut()
     {
-        kids.par_iter_mut().for_each(|k| ahead(k, depth - 1, step));
+        kids.par_iter_mut().for_each(|k| ahead(k, depth - 1, limit, step));
     }
 }
 
@@ -442,19 +347,26 @@ struct Covers {
 
 impl Found {
     pub(super) fn search(&mut self, tape: &Arc<Tape>, set: &[usize], ctx: &Ctx, window: (V3, V3), budget: usize) -> Option<Extent> {
+        let limit = self.limit;
+        if limit.reached() {
+            return None;
+        }
         let covers = match self.searches.get_mut(set) {
             Some(covers) => covers,
             None => {
                 let t = whole(tape, set);
-                if reaches_far(&t, ctx, window) {
+                if reaches_far(&t, ctx, window, limit) {
                     return Some(Extent::Unbounded);
+                }
+                if limit.reached() {
+                    return None;
                 }
                 self.searches.entry(set.to_vec()).or_insert_with(|| Covers::new(&t, ctx, window))
             }
         };
-        let e = extent_sectors(&mut covers.sectors, ctx, window, budget)
-            .or_else(|| extent_boxes(&mut covers.boxes, ctx, window, budget))
-            .or_else(|| (budget == EXTENT_BUDGET && rotation::inside_window(&whole(tape, set), ctx, window)).then_some(Extent::Bounded(window.0, window.1)));
+        let e = extent_sectors(&mut covers.sectors, ctx, window, budget, limit).or_else(|| extent_boxes(&mut covers.boxes, ctx, window, budget, limit)).or_else(|| {
+            (budget == EXTENT_BUDGET && !limit.reached() && rotation::inside_window(&whole(tape, set), ctx, window, limit)).then_some(Extent::Bounded(window.0, window.1))
+        });
         if e.is_some() {
             self.searches.remove(set);
         }
@@ -462,15 +374,10 @@ impl Found {
     }
 }
 
-/// Whether the field is shown to have material where no model reaches: at
-/// a point TB windows out from the window's centre, along one of the 26
-/// directions to a cube's faces, edges and corners (a half-space holds
-/// one, a hole's outside all of them), bounded below 0 there over the
-/// scope. No cover bounds such a field, so it is not searched.
-fn reaches_far(tape: &Tape, ctx: &Ctx, window: (V3, V3)) -> bool {
+fn reaches_far(tape: &Tape, ctx: &Ctx, window: (V3, V3), limit: Limit) -> bool {
     let (c, r) = centre_radius(window);
     let mut slots = Vec::new();
-    (0..27).filter(|&k| k != 13).any(|k| {
+    (0..27).filter(|&k| k != 13).take_while(|_| !limit.reached()).any(|k| {
         let d = [k % 3, k / 3 % 3, k / 9].map(|x| x as f64 - 1.0);
         let p: [I; 3] = std::array::from_fn(|a| I::point(c[a] + TB * r[a] * d[a]));
         worked(tape);
@@ -478,18 +385,11 @@ fn reaches_far(tape: &Tape, ctx: &Ctx, window: (V3, V3)) -> bool {
     })
 }
 
-/// A window's centre c and half-sides r, as the covers take them: their
-/// pieces are c + r (s q), whatever window they came from, the central box
-/// the one they start from (s = 1), so together they cover all of space.
-/// (r must not be 0, or the sectors would collapse onto c; both are halved
-/// before the sum, which overflows for a window's ends near 1e308.)
+/// r must not be 0 (the sectors would collapse onto c); both halved before the sum, which overflows near 1e308.
 fn centre_radius(window: (V3, V3)) -> (V3, V3) {
     (std::array::from_fn(|k| 0.5 * window.0[k] + 0.5 * window.1[k]), std::array::from_fn(|k| (0.5 * window.1[k] - 0.5 * window.0[k]).max(f64::MIN_POSITIVE)))
 }
 
-/// A sector: the face (axis, side), its direction ranges along the
-/// other two axes (in [-1, 1]), and its range of distance (scale of the
-/// window, from 1; hi infinite for the far end).
 #[derive(Clone)]
 struct Sector {
     axis: usize,
@@ -511,7 +411,6 @@ impl Covers {
         let mut sectors = ExtentWalk::new(
             (0..6).map(|f| Sector { axis: f / 2, side: if f % 2 == 0 { -1.0 } else { 1.0 }, v: [(-1.0, 1.0); 2], s: (1.0, f64::INFINITY), tape: tape.clone() }).collect(),
         );
-        // The window joins as it is, rounded outward to contain c +- r.
         let wbox = std::array::from_fn(|k| I::new((c[k] - r[k]).next_down(), (c[k] + r[k]).next_up()));
         if ink_core::eval::eval_interval_linear(tape, ctx, &ink_core::eval::Region::Box(wbox), None).may_be_inside() {
             sectors.join(wbox);
@@ -521,15 +420,7 @@ impl Covers {
     }
 }
 
-/// `extent` by far sectors: around the window, six cones (one per face,
-/// scaled out from its centre), each split into sectors: a range of
-/// directions and a range of distance, the farthest reaching infinity. Over
-/// a sector a linear term's distance factor is taken once, so a rotated
-/// coordinate stays one-signed on a narrow sector however far it reaches,
-/// and a radius and an angle (a polar fold's) stay narrow.
-/// Undecided sectors split by direction, then by distance (doubling); a
-/// finite one small for its distance joins the box, a far one never does.
-fn extent_sectors(cover: &mut ExtentWalk<Sector>, ctx: &Ctx, window: (V3, V3), budget: usize) -> Option<Extent> {
+fn extent_sectors(cover: &mut ExtentWalk<Sector>, ctx: &Ctx, window: (V3, V3), budget: usize, limit: Limit) -> Option<Extent> {
     use ink_core::eval::{Region, eval_interval_linear};
     let (c, r) = centre_radius(window);
     let others = |axis: usize| -> [usize; 2] { [(axis + 1) % 3, (axis + 2) % 3] };
@@ -555,10 +446,6 @@ fn extent_sectors(cover: &mut ExtentWalk<Sector>, ctx: &Ctx, window: (V3, V3), b
         }
         let far = x.s.1.is_infinite();
         let width = (x.v[0].1 - x.v[0].0).max(x.v[1].1 - x.v[1].0);
-        // A finite sector small for its distance (directions an eighth of a
-        // face, or half of one twice the window's size out: the box is
-        // tightened later, and a big shape far out stays cheap) is material,
-        // or too fine to settle: it joins the box.
         let fine = if x.s.0 >= 2.0 { 0.5 } else { 0.125 };
         if !far && width <= fine && x.s.1 <= 2.0 * x.s.0 {
             return Step::Join(n, reg.bounds());
@@ -569,13 +456,6 @@ fn extent_sectors(cover: &mut ExtentWalk<Sector>, ctx: &Ctx, window: (V3, V3), b
             f(&mut y);
             Spec { cell: y, step: None }
         };
-        // A finite sector splits its directions. A far one splits them only
-        // if they do not settle its far end beyond ink's range (REACH: there
-        // only narrower directions can help); else its distance: the far end
-        // doubles away (material in between stays in the finite pieces). So
-        // a distance walked out is settled within the range, and a sector
-        // settled only farther out (an angle about an axis off the origin,
-        // whose offset fades only there) is narrowed instead.
         let checked = far && width > 1.0 / 64.0;
         let narrower = !far
             || checked && {
@@ -595,12 +475,10 @@ fn extent_sectors(cover: &mut ExtentWalk<Sector>, ctx: &Ctx, window: (V3, V3), b
         };
         Step::Split(n, checked.then(|| sub.len()), kids)
     };
-    cover.walk(budget, &step)
+    cover.walk(budget, limit, &step)
 }
 
-/// The compactified coordinate of `extent_boxes` on one axis: u in (-1, 1)
-/// maps to x = c + r u / (1 - |u|), so u = +-1/2 is the window's faces c +- r,
-/// and u = +-1 is infinity.
+/// x = c + r u / (1 - |u|): u = +-1/2 is the window's faces, u = +-1 infinity.
 fn from_u(u: f64, c: f64, r: f64) -> f64 {
     if u >= 1.0 {
         f64::INFINITY
@@ -615,12 +493,7 @@ fn from_u(u: f64, c: f64, r: f64) -> f64 {
     }
 }
 
-/// `extent` by boxes: an octree over compactified coordinates centred on
-/// the window (its root is all of space, the cell at the middle the window,
-/// cells at the rim reach infinity). Only cells reaching infinity are
-/// refined, widest axis first (so a slab's finite axes narrow too); finite
-/// cells not proven empty join the box.
-fn extent_boxes(cover: &mut ExtentWalk<CompactBox>, ctx: &Ctx, window: (V3, V3), budget: usize) -> Option<Extent> {
+fn extent_boxes(cover: &mut ExtentWalk<CompactBox>, ctx: &Ctx, window: (V3, V3), budget: usize, limit: Limit) -> Option<Extent> {
     use ink_core::eval::{Region, eval_interval_linear};
     let (c, r) = centre_radius(window);
     let step = |cell: &CompactBox| -> Step<CompactBox> {
@@ -628,7 +501,6 @@ fn extent_boxes(cover: &mut ExtentWalk<CompactBox>, ctx: &Ctx, window: (V3, V3),
         let mut ch = vec![BOTH; cell.tape.len()];
         let v = eval_interval_linear(&cell.tape, ctx, &Region::Box(b), Some(&mut ch));
         let n = cell.tape.len();
-        // None inside; or a cell at u = +-1 alone, which holds no real point.
         if v.none_inside() || (0..3).any(|k| cell.lo[k] >= 1.0 || cell.hi[k] <= -1.0) {
             return Step::Settled(n);
         }
@@ -637,8 +509,6 @@ fn extent_boxes(cover: &mut ExtentWalk<CompactBox>, ctx: &Ctx, window: (V3, V3),
             return Step::Join(n, b);
         }
         let sub = cell.tape.narrowed(&ch);
-        // Halve the widest axis (one that reaches infinity on a tie): finite
-        // axes split too, so a twist's angle over a slab narrows.
         let width = |k: usize| (cell.hi[k] - cell.lo[k], infinite.contains(&k));
         let k = (0..3).max_by(|&i, &j| width(i).partial_cmp(&width(j)).unwrap()).unwrap();
         let m = 0.5 * (cell.lo[k] + cell.hi[k]);
@@ -650,53 +520,66 @@ fn extent_boxes(cover: &mut ExtentWalk<CompactBox>, ctx: &Ctx, window: (V3, V3),
             vec![Spec { cell: CompactBox { lo: cell.lo, hi: h1, tape: sub.clone() }, step: None }, Spec { cell: CompactBox { lo: l2, hi: cell.hi, tape: sub }, step: None }],
         )
     };
-    cover.walk(budget, &step)
+    cover.walk(budget, limit, &step)
 }
 
-/// Two quick passes (1/32, then 1/64 of the narrowed region): enough to focus a proof's search.
 pub fn bounds_quick(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3) -> Option<(V3, V3, f64)> {
-    crate::cache::memo_region("bounds-quick", &[tape], ctx, (lo, hi), |_| {}, |c| bounds_passes(tape, c, lo, hi, &[32.0, 64.0]))
+    bounds_quick_with_limit(tape, ctx, lo, hi, Limit::current()).unwrap_or_else(|_| Some((lo, hi, max_extent(lo, hi))))
 }
 
-/// How far the material of a shape (where the field is < 0) inside `lo..hi`
-/// lies from the z axis, at every value of ctx's scope (t a step, ranged
-/// params): a lower bound (a point some material reaches: the farthest
-/// corner of a box wholly material, or a box's middle proven material) and
-/// an upper, within `tol` of each other where `budget` boxes allow. The one
-/// search (crate::search), farthest first (a box's bound is its farthest
-/// corner from the axis, negated: none of its points is farther; the upper
-/// bound is the farthest of the boxes left and those kept), halving
-/// across x and y, and across z where `split_z` (a field that reads z) and
-/// z is the box's longest side; a box proven empty is settled, one wholly
-/// material, within `tol` across (from the axis or the lower bound) or no
-/// longer halved keeps its farthest corner in the upper bound. None:
-/// proven empty.
+pub fn bounds_quick_with_limit(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, limit: Limit) -> Result<Option<Bounds>, Stopped> {
+    enclosing_bounds(tape, ctx, lo, hi, "bounds-quick", &[32.0, 64.0], limit)
+}
+
+fn enclosing_bounds(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, query: &str, passes: &[f64], limit: Limit) -> Result<Option<Bounds>, Stopped> {
+    let (key, ctx) = crate::cache::ask_region(crate::code(), query, &[tape], ctx, (lo, hi), |_| {});
+    crate::cache::answer_if(
+        key,
+        || {
+            if limit.reached() {
+                return Err(Stopped);
+            }
+            let bounds = bounds_passes(tape, &ctx, lo, hi, passes, limit);
+            if limit.reached() { Err(Stopped) } else { Ok(bounds) }
+        },
+        Result::is_ok,
+    )
+}
+
 pub fn radial_extent(tape: &Tape, ctx: &Ctx, lo: V3, hi: V3, split_z: bool, tol: f64, budget: usize) -> Option<(f64, f64)> {
-    use std::cell::Cell;
+    radial_extent_with_limit(tape, ctx, (lo, hi), split_z, tol, budget, Limit::current())
+}
+
+pub fn radial_extent_with_limit(tape: &Tape, ctx: &Ctx, (lo, hi): (V3, V3), split_z: bool, tol: f64, budget: usize, limit: Limit) -> Option<(f64, f64)> {
+    radial_extent_by(ctx, (lo, hi), split_z, tol, budget, limit, |c, b| Some(eval_interval(tape, c, b, None)))
+}
+
+pub(super) fn radial_extent_by(
+    ctx: &Ctx,
+    (lo, hi): (V3, V3),
+    split_z: bool,
+    tol: f64,
+    budget: usize,
+    limit: Limit,
+    eval: impl FnMut(&Ctx, [I; 3]) -> Option<I>,
+) -> Option<(f64, f64)> {
+    use std::cell::{Cell, RefCell};
     let far = |b: &[I; 3]| radius(b[0].lo.abs().max(b[0].hi.abs()), b[1].lo.abs().max(b[1].hi.abs())).hi;
-    // The farthest corner itself, rounded down: a point of the box.
     let corner = |b: &[I; 3]| {
         let pick = |x: I| if x.lo.abs() > x.hi.abs() { x.lo } else { x.hi };
         radius(pick(b[0]), pick(b[1])).lo
     };
-    // `kept`: the farthest of the boxes that may hold material and are
-    // halved no further; `seen`: whether any may.
     let (lower, kept, seen) = (Cell::new(0.0f64), Cell::new(0.0f64), Cell::new(false));
+    let eval = RefCell::new(eval);
     let test = |n: &search::Node<f64>| -> search::Test<f64, ()> {
-        let v = eval_interval(tape, &n.ctx, n.b, None);
+        let Some(v) = (eval.borrow_mut())(&n.ctx, n.b) else {
+            return search::Test::Settled;
+        };
         if v.none_inside() {
             return search::Test::Settled;
         }
         seen.set(true);
-        let gap = |x: I| {
-            if x.lo > 0.0 {
-                x.lo
-            } else if x.hi < 0.0 {
-                -x.hi
-            } else {
-                0.0
-            }
-        };
+        let gap = |x: I| x.lo.max(-x.hi).max(0.0);
         if v.all_inside() || far(&n.b) - radius(gap(n.b[0]), gap(n.b[1])).lo.max(lower.get()) <= tol {
             if v.all_inside() {
                 lower.set(lower.get().max(corner(&n.b)));
@@ -705,7 +588,7 @@ pub fn radial_extent(tape: &Tape, ctx: &Ctx, lo: V3, hi: V3, split_z: bool, tol:
             return search::Test::Settled;
         }
         let mid = n.b.map(|x| x.mid());
-        if eval_interval(tape, &n.ctx, mid.map(I::point), None).all_inside() {
+        if (eval.borrow_mut())(&n.ctx, mid.map(I::point)).is_some_and(I::all_inside) {
             lower.set(lower.get().max(radius(mid[0], mid[1]).lo));
         }
         let w = n.b.map(|x| x.hi - x.lo);
@@ -715,16 +598,12 @@ pub fn radial_extent(tape: &Tape, ctx: &Ctx, lo: V3, hi: V3, split_z: bool, tol:
     let root = search::Node { b: std::array::from_fn(|k| I::new(lo[k], hi[k])), ctx: Arc::new(ctx.clone()), state: 0.0 };
     let first = test(&root);
     let mut s = search::Search::start(vec![(root, first)], search::Precision { finest: 0.0, splits: 0, maps: true, closing: false });
-    s.serially(budget, 8, test);
+    s.serially_with_limit(budget, 8, limit, test);
     let upper = s.left().map(|n| n.state).fold(kept.get(), f64::max);
     (seen.get() || s.left().next().is_some()).then(|| (lower.get(), upper.max(lower.get())))
 }
 
-/// sqrt(x^2 + y^2) bounded: lo <= the real radius <= hi. Scaled by a
-/// power of two near the larger term so the squares neither underflow nor
-/// overflow (a radius of 1e-200 is not 0), and each operation (scale,
-/// square, sum, sqrt, rescale) rounded outward: one ulp after a float norm
-/// bounds nothing.
+/// Scaled by a power of two so the squares neither underflow nor overflow; each step rounded outward.
 fn radius(x: f64, y: f64) -> I {
     use ink_core::graph::UnOp;
     use ink_core::interval::un;
@@ -737,11 +616,7 @@ fn radius(x: f64, y: f64) -> I {
     mul_o(un(UnOp::Sqrt, add_o(sq(x), sq(y))), I::point(2f64.powi(e)))
 }
 
-/// A box narrowed to under 3 cells of the last pass (a small part far
-/// inside a big region) gets more passes, while they narrow it: each such
-/// pass shrinks it at least 85 times, and a box of floats cannot shrink for
-/// ever (a point-like set reaches the precision of floats in a few).
-fn bounds_passes(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, passes: &[f64]) -> Option<(V3, V3, f64)> {
+fn bounds_passes(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, passes: &[f64], limit: Limit) -> Option<(V3, V3, f64)> {
     let (mut lo, mut hi) = (lo, hi);
     let mut h = 0.0;
     let last = passes[passes.len() - 1];
@@ -750,15 +625,17 @@ fn bounds_passes(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, passes: &[f64]) ->
     let mut before = None;
     let parts = material_parts(tape);
     for divisions in extra {
+        if limit.reached() {
+            break;
+        }
         n += 1;
         if n > passes.len() && (max_extent(lo, hi) >= 3.0 * h || before == Some((lo, hi))) {
             break;
         }
         before = Some((lo, hi));
         h = max_extent(lo, hi) / divisions;
-        // No root covers the region: no bounds tighter than it.
         let Some((grid, root)) = try_root_for(lo, hi, h, 1) else { return Some((lo, hi, h)) };
-        let ((nlo, nhi), ..) = bounds_cells(&parts, ctx, &grid, root);
+        let ((nlo, nhi), ..) = bounds_cells(&parts, ctx, &grid, root, limit);
         if nlo[0] > nhi[0] {
             return None;
         }
@@ -770,24 +647,14 @@ fn bounds_passes(tape: &Arc<Tape>, ctx: &Ctx, lo: V3, hi: V3, passes: &[f64]) ->
     Some((lo, hi, h))
 }
 
-/// Cells already enclosed by the box found so far cannot enlarge it.
-/// For a cell crossing that box, evaluate only its outside slabs first:
-/// its inside material must not force subdivision of an entire face just
-/// to exclude the empty strip beyond the current bound. The result is
-/// an enclosure of the material, as in a full descent. Each of the
-/// field's parts (`material_parts`: an assembly's) descends on its own
-/// tape, all into the one box, so a part inside the box found so far
-/// costs its own few slabs, and no cell reads the whole.
-/// With the cells it evaluated and the longest tape it read: work a test
-/// can bound, whatever the timing.
-pub(super) fn bounds_cells(parts: &[Arc<Tape>], ctx: &Ctx, grid: &Grid, root: Cell) -> ((V3, V3), usize, usize) {
+pub(super) fn bounds_cells(parts: &[Arc<Tape>], ctx: &Ctx, grid: &Grid, root: Cell, limit: Limit) -> ((V3, V3), usize, usize) {
     let longest = parts.iter().map(|t| t.len()).max().unwrap_or(0);
     let (visited, waiting) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let threads = if longest >= PARALLEL_BOUNDS { rayon::current_num_threads() } else { 1 };
     let found = if threads > 1 {
-        rayon::in_place_scope(|scope| bounds_below(parts, ctx, grid, root, &visited, Some((scope, &waiting, 8 * threads))))
+        rayon::in_place_scope(|scope| bounds_below(parts, ctx, grid, root, limit, &visited, Some((scope, &waiting, 8 * threads))))
     } else {
-        bounds_below(parts, ctx, grid, root, &visited, None)
+        bounds_below(parts, ctx, grid, root, limit, &visited, None)
     };
     (found, visited.into_inner(), longest)
 }
@@ -800,6 +667,7 @@ fn bounds_below<'scope>(
     ctx: &'scope Ctx,
     grid: &Grid,
     root: Cell,
+    limit: Limit,
     visited: &'scope AtomicUsize,
     scope: Option<(&rayon::Scope<'scope>, &'scope AtomicUsize, usize)>,
 ) -> (V3, V3) {
@@ -813,6 +681,9 @@ fn bounds_below<'scope>(
     };
     let outside = |bx: [I; 3], lo: V3, hi: V3| (0..3).any(|k| bx[k].lo < lo[k] || bx[k].hi > hi[k]);
     while let Some((t, c, prefetched)) = pending.pop() {
+        if limit.reached() {
+            return grid.cell_bounds(root);
+        }
         let local = OnceLock::new();
         let range = prefetched.as_deref().unwrap_or(&local);
         if !grid.meets(c) {
@@ -835,9 +706,6 @@ fn bounds_below<'scope>(
                     n += 1;
                 }
             }
-            // A slab equal to the cell answers both questions: if it may
-            // hold material we must inspect the cell, and if empty there
-            // is no material in the whole cell.
             let read = |&b: &[I; 3]| {
                 visited.fetch_add(1, Relaxed);
                 eval_interval(&t, ctx, b, None).may_be_inside()
@@ -862,19 +730,16 @@ fn bounds_below<'scope>(
         } else {
             let sub = t.narrowed(ch);
             pending.extend(c.children().into_iter().map(|child| {
-                // Only the full range is independent of the current box.
-                // Start those evaluations while descending the next child
-                // in order, then settle its slabs against the box found so far.
                 let b = grid.cell_box(child);
                 let prepared =
                     scope.filter(|(_, waiting, limit)| parallel(&sub) && waiting.load(Relaxed) < *limit && grid.meets(child) && outside(b, lo, hi)).map(|(scope, waiting, _)| {
                         waiting.fetch_add(1, Relaxed);
                         let slot = Arc::new(OnceLock::new());
                         let (out, t) = (slot.clone(), sub.clone());
-                        // The initializer only runs the interval evaluator, so
-                        // the descent can also take an unstarted evaluation.
                         scope.spawn(move |_| {
-                            crate::once::get_or_compute(&out, || full(&t, b));
+                            if !limit.reached() {
+                                crate::once::get_or_compute(&out, || full(&t, b));
+                            }
                             waiting.fetch_sub(1, Relaxed);
                         });
                         slot
@@ -886,12 +751,6 @@ fn bounds_below<'scope>(
     (lo, hi)
 }
 
-/// A field as pieces whose materials' union is its material, each its own
-/// tape: a union's members; an intersection's, where a union is among its
-/// members, that union's members each with the rest (an assembly clipped
-/// to a box: each part clipped to it); else the field whole. Split only
-/// where the pieces together are no longer than twice the whole (what
-/// they share is read once a piece).
 pub(super) fn material_parts(tape: &Arc<Tape>) -> Vec<Arc<Tape>> {
     use ink_core::graph::BinOp;
     use ink_core::tape::Op;

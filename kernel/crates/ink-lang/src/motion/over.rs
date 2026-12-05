@@ -1,8 +1,6 @@
 use super::*;
 
-/// Whether `roots` read t other than as a provider's own moment: t less a param a solve on t sets is
-/// time since the moment it was provided at (a simulated value's local model about it), which that
-/// provider's steps follow.
+// Ignore `t - provider_param`, which is local time since that provider's step moment.
 pub(super) fn reads_t_itself(v: &ModelView, roots: &[u32]) -> bool {
     let g = &v.doc.g;
     let moment = |n: u32| matches!(g.nodes[n as usize], Node::Var(Var::Param(k)) if v.doc.solves.iter().any(|s| s.on_t && s.owns.contains(&(k as usize))));
@@ -23,19 +21,12 @@ pub(super) fn reads_t_itself(v: &ModelView, roots: &[u32]) -> bool {
     false
 }
 
-/// What `shown_over` finds of a step.
 pub(super) enum Over {
     Shown,
     Not,
     Fails(Box<Check>),
 }
 
-/// Whether a claim that holds at the middle of `s`, a step a provider chose (the view at that
-/// moment), holds at every moment of it with what the provider set held as it is there. A value
-/// claim: its value, less its bound, keeps its side over the step by interval bounds on t. A claim
-/// about shapes: asked with t ranged over the step (a search of BETWEEN_BOXES boxes), where what a
-/// provider sets about its moment (a simulated coordinate's local motion) moves with t as it says; a
-/// witness there is a failure, to what the provider's own account of the step is good for.
 pub(super) fn shown_over(v: &mut ModelView, claim: &Claim, bound: Option<u32>, s: (f64, f64), opts: ClaimOptions) -> Over {
     let Claim::Value(f, cmp, limit) = *claim else {
         let k = v.t_param();
@@ -66,16 +57,7 @@ pub(super) fn shown_over(v: &mut ModelView, claim: &Claim, bound: Option<u32>, s
     }
 }
 
-/// A failure found at a sampled moment (the view at it), a guarantee only
-/// where the same claim, built from its own nodes with t the param `ranged`
-/// asks over the span, registered at the moment's one value (every other
-/// ranged input as it is), fails too: then with that answer's witness. A
-/// sample reads t as a number, and a check's fast path may read what its
-/// nodes give there in floats ((1e16 + t) - 1e16 is t, 0 in floats; a
-/// probe moved by it frozen where it rounds): asked so, its points and
-/// values are the original expressions' in real numbers, bounded outward
-/// (Frame::ctx's range before its point). Otherwise an estimate. A claim
-/// whose nodes read no t froze nothing: its sample is the question.
+// Re-check a sampled failure with `t` as a point-span param so outward real bounds catch float cancellation.
 pub(super) fn certified(v: &mut ModelView, claim: &Claim, bound: Option<u32>, c: Check, opts: ClaimOptions) -> Check {
     let roots = v.doc.claim_motion_inputs(claim, bound);
     if c.accuracy.is_none() || !roots.iter().any(|&f| v.doc.g.depends_on(f, |x| x == Var::T)) {
@@ -104,20 +86,13 @@ pub(super) fn certified(v: &mut ModelView, claim: &Claim, bound: Option<u32>, c:
     }
 }
 
-/// A claim at moment t reading params whose provider reads them over the
-/// step holding t within a band (ParamProvider::band): a round reading as
-/// the band's centre, the real values what it set. A value claim holds
-/// where it holds for every value in the band (interval bounds; its value
-/// then the band's worst), fails where it fails at the real values, and is
-/// undecided between, saying so; another claim fails where it fails at the
-/// real values, else is undecided. A band of no finite width decides
-/// nothing by holding. None: no band.
-pub(super) fn banded(v: &mut ModelView, claim: &Claim, roots: &[u32], t: f64, opts: ClaimOptions) -> Option<Check> {
+pub(super) fn banded(v: &mut ModelView, claim: &Claim, roots: &[u32], t: f64, span: (f64, f64), opts: ClaimOptions) -> Option<Check> {
     let mut band: Vec<(usize, f64, f64)> = Vec::new();
-    for i in v.doc.solves_read(roots) {
+    let solves = v.doc.solves_read(roots);
+    for &i in &solves {
         let s = &v.doc.solves[i];
         let Some(p) = v.doc.ext[s.ext].form.provider(&v.doc) else { continue };
-        if let Some((w, centre)) = p.band(&v.ctx.params, t) {
+        if let Some((w, centre)) = p.band(&v.ctx.params, t, Some(span)) {
             band.extend(s.owns.iter().zip(w.into_iter().zip(centre)).map(|(&k, (w, c))| (k, w, c)));
         }
     }
@@ -126,13 +101,26 @@ pub(super) fn banded(v: &mut ModelView, claim: &Claim, roots: &[u32], t: f64, op
     if band.is_empty() {
         return None;
     }
+    for b in band.iter_mut().filter(|b| solves.iter().any(|&i| v.doc.solves[i].reads.contains(&b.0))) {
+        b.1 = f64::INFINITY;
+    }
     let tol = claims::claim_accuracy(v, claim, opts.accuracy);
+    let mut errors = Vec::new();
     let x = match claim {
         Claim::Value(f, cmp, bound) => {
+            errors = claims::error_bands(v, roots).0;
+            errors.extend(v.doc.allowances.iter().copied().filter(|a| a.1 != 0.0 && read.contains(&a.0)));
+            let error = |k: usize| errors.iter().find(|e| e.0 == k).map_or(0.0, |e| e.1);
             let comparison = ink_kernel::ranged::Comparison { cmp: *cmp, bound: *bound, tol };
             let tape = Tape::new(&v.doc.g, *f);
-            if band.iter().all(|b| b.1.is_finite()) {
-                let spans: Vec<(u32, (f64, f64))> = band.iter().map(|&(k, w, c)| (k as u32, (c - w, c + w))).collect();
+            let within = |c: f64, w: f64| interval::add_o(interval::I::point(c), interval::I::new(-w, w));
+            if band.iter().all(|b| b.1.is_finite()) && errors.iter().all(|e| e.1.is_finite()) {
+                let spans: Vec<(u32, (f64, f64))> = band
+                    .iter()
+                    .map(|&(k, w, c)| (k, interval::add_o(within(c, w), interval::I::new(-error(k), error(k)))))
+                    .chain(errors.iter().filter(|e| !band.iter().any(|b| b.0 == e.0)).map(|&(k, e)| (k, within(v.ctx.params[k], e))))
+                    .map(|(k, b)| (k as u32, (b.lo, b.hi)))
+                    .collect();
                 let mut centre = v.ctx.clone();
                 for &(k, _, c) in &band {
                     centre.params[k] = c;
@@ -145,7 +133,15 @@ pub(super) fn banded(v: &mut ModelView, claim: &Claim, roots: &[u32], t: f64, op
                 }
             }
             let x = ink_core::eval::eval_point(&tape, &v.ctx, [0.0; 3]);
-            if comparison.fails_on(interval::I::point(x)) || x.is_nan() {
+            let real = match errors.is_empty() {
+                true => Some(interval::I::point(x)),
+                false => errors.iter().all(|e| e.1.is_finite()).then(|| {
+                    let spans: Vec<(u32, (f64, f64))> = errors.iter().map(|&(k, e)| (k as u32, within(v.ctx.params[k], e))).map(|(k, b)| (k, (b.lo, b.hi))).collect();
+                    let over = Ctx { p_spans: v.ctx.p_spans.clone().with_derived(&spans), ..v.ctx.clone() };
+                    ink_core::eval::eval_interval(&tape, &over, [interval::I::point(0.0); 3], None)
+                }),
+            };
+            if real.is_some_and(|iv| comparison.fails_on(iv)) || real.is_some() && x.is_nan() {
                 return Some(Check { accuracy: None, ..checked(Status::Fails, Evidence::Value(x)) });
             }
             Some(x)
@@ -159,19 +155,22 @@ pub(super) fn banded(v: &mut ModelView, claim: &Claim, roots: &[u32], t: f64, op
         }
     };
     let widths: Vec<String> = band.iter().map(|&(k, w, _)| format!("{} within {w:.6}", v.doc.params[k].name)).collect();
+    let estimates = match errors.is_empty() {
+        true => String::new(),
+        false => format!(
+            ", the real value itself an estimate within a band of its own ({})",
+            errors.iter().map(|&(k, e)| format!("{} within {e:.6}", v.doc.params[k].name)).collect::<Vec<_>>().join(", ")
+        ),
+    };
     let why = format!(
         "what it reads is set at the moment's real value, and over its step read with parts that spin at rest, round, the real value within a band of \
-         that ({}, in their units: motion.basis): neither holding over that band nor failing at this moment's real value{}",
+         that ({}, in their units: motion.basis){estimates}: neither holding over that band nor failing at this moment's real value{}",
         widths.join(", "),
         x.map_or(String::new(), |x| format!(" ({x:.6})"))
     );
     Some(checked(Status::Unknown, Evidence::Unsolved(InkError::msg(why))))
 }
 
-/// The stepped answer: its status from the steps, with the evidence of the
-/// step that decided it (a disproof, the first undecided, else the
-/// tightest proven). Measured between steps (not `bound`), it is an
-/// estimate, except a failure: the failing step's own answer, a witness.
 pub(super) fn finish(deciding: Option<Check>, m: Motion, bound: bool, step: Option<f64>) -> Check {
     let status = Status::of(m.status);
     let c = deciding.unwrap_or_else(|| checked(status, Evidence::Stepped));
@@ -179,20 +178,6 @@ pub(super) fn finish(deciding: Option<Check>, m: Motion, bound: bool, step: Opti
     Check { status, accuracy, in_window: c.in_window.filter(|_| status == Status::Unknown), motion: Some(Stepped::of(m, bound, step)), ..c }
 }
 
-/// The rigid group item `it` rides over the motion `span`: how many of its
-/// links, from the top, reach the last whose placement moves (0: none
-/// does, the world's). Items of one group (the same instance at that link)
-/// keep their placements relative to each other at every moment: nothing
-/// below it moves, and every placement down to it is proven an isometry
-/// over the span (rigid::Isometry: a rotation exactly, its translation
-/// finite), so what they share moves them both rigidly. Sharing a moving link is not
-/// enough: a link whose matrix scales with t (a turn about an axis given
-/// too small to normalize exactly) stretches the distance between its
-/// parts as it turns, and one placement above it that is no rotation
-/// stretches the turning distances by direction, and one whose
-/// translation is infinite at a moment (a move by ln((t - 0.5)^2)) places
-/// nothing there. None: its own field moves (it deforms), or a placement
-/// down to its group is not so proven.
 pub fn rigid_group(v: &ModelView, it: &crate::Item, span: (f64, f64)) -> Option<usize> {
     if claims::moves(v, &[it.shape], span) {
         return None;

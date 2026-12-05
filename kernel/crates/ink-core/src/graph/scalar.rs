@@ -1,20 +1,11 @@
-//! Scalar semantics shared by constant folding and every evaluator.
-
 use super::{BinOp, UnOp};
 
-// The core's value rules (docs/CORE.md): the IEEE-754 result, with one zero
-// (-0 reads as 0), x / 0 = 0, and anything else undefined (NaN) = 0. So
-// sqrt and ln of a negative are 0, pow of a negative base with an exponent
-// that is not a whole number is 0; ln 0 is -inf. conformance/ tests every
-// evaluator against an independent reference.
+// The core's value rules: the IEEE-754 result, with one zero (-0 reads as 0),
+// x / 0 = 0, and anything else undefined (NaN) = 0. So sqrt and ln of a
+// negative are 0, as is pow of a negative base to a non-integer; ln 0 is -inf.
 
-/// Where each operation is undefined (docs/IR.md, Fields, Value rules: its
-/// value is 0, and it is reported): the one table of operator domains, read
-/// over operands' ranges [lo, hi] (a point for a value). The case an op
-/// may meet there, if any. Every check reads it: the evaluators' report and
-/// constant folding (at points: `undefined_un`, `undefined_bin`), and
-/// whether a promise's constants are real numbers (eval::promise_valid).
-/// sqrt of a negative is no such case: it is sqrt(max(a, 0)), continuous.
+/// The one table of operator domains. sqrt of a negative is no such case: it is
+/// sqrt(max(a, 0)), continuous.
 pub fn undefined_un_over(op: UnOp, [lo, hi]: [f64; 2]) -> Option<&'static str> {
     match op {
         UnOp::Ln if lo < 0.0 => Some("ln of a negative"),
@@ -23,7 +14,7 @@ pub fn undefined_un_over(op: UnOp, [lo, hi]: [f64; 2]) -> Option<&'static str> {
     }
 }
 
-/// See `undefined_un_over`. A NaN bound may be anything.
+/// A NaN bound may be anything.
 pub fn undefined_bin_over(op: BinOp, a: [f64; 2], b: [f64; 2]) -> Option<&'static str> {
     let nan = a.iter().chain(&b).any(|x| x.is_nan());
     let (zero, infinite) = (|r: [f64; 2]| r[0] <= 0.0 && r[1] >= 0.0, |r: [f64; 2]| r[0] == f64::NEG_INFINITY || r[1] == f64::INFINITY);
@@ -38,28 +29,21 @@ pub fn undefined_bin_over(op: BinOp, a: [f64; 2], b: [f64; 2]) -> Option<&'stati
     }
 }
 
-/// The undefined case an op meets at these arguments (`undefined_un_over`
-/// at a point).
 pub fn undefined_un(op: UnOp, a: f64) -> Option<&'static str> {
     undefined_un_over(op, [a, a])
 }
 
-/// See `undefined_un`.
 pub fn undefined_bin(op: BinOp, a: f64, b: f64) -> Option<&'static str> {
     undefined_bin_over(op, [a, a], [b, b])
 }
 
-/// The core's value for an IEEE result: NaN (undefined) is 0. Library
-/// functions (exp, ln, sin, cos, tan, atan, atan2, pow, hypot) are the
-/// `libm` crate's, plain f64 code with no CPU dispatch, not the system's:
-/// a model means the same, bit for bit, on every machine, so its answers
-/// do too (and the result cache needs no maths library in its keys).
+/// Library functions are `libm`'s, plain f64 code with no CPU dispatch: a model
+/// means the same, bit for bit, on every machine.
 #[inline]
 pub fn defined(v: f64) -> f64 {
     if v.is_nan() { 0.0 } else { v }
 }
 
-/// `a / b` with `x / 0 = 0`.
 #[inline]
 pub fn div_f64(a: f64, b: f64) -> f64 {
     if b == 0.0 { 0.0 } else { defined(a / b) }
@@ -126,14 +110,9 @@ pub fn emax_f64(a: f64, b: f64) -> f64 {
     if a > 0.0 && b > 0.0 { libm::hypot(a, b) } else { a.max(b) }
 }
 
-/// Below this, a product's or quotient's rounding error may itself round
-/// away, so its float is not shown exact.
+/// Below this, a product's or quotient's rounding error may itself round away.
 const EXACT_TINY: f64 = 1e-270;
 
-/// `op` of `a` where its float is its real value, shown so (an exact
-/// square root, a square without rounding, sin 0), else None: what a
-/// rewrite may fold an operation that read a spatial value into
-/// (`Graph::un_real`).
 pub fn exact_un(op: UnOp, a: f64) -> Option<f64> {
     if !a.is_finite() || undefined_un(op, a).is_some() {
         return None;
@@ -151,8 +130,6 @@ pub fn exact_un(op: UnOp, a: f64) -> Option<f64> {
     exact.then_some(v)
 }
 
-/// `exact_un` for two operands: a sum or difference with no rounding
-/// error, a product or quotient that is exact, min and max.
 pub fn exact_bin(op: BinOp, a: f64, b: f64) -> Option<f64> {
     if !a.is_finite() || !b.is_finite() || undefined_bin(op, a, b).is_some() {
         return None;
@@ -179,11 +156,9 @@ pub fn exact_bin(op: BinOp, a: f64, b: f64) -> Option<f64> {
     exact.then_some(v)
 }
 
-// Derivatives: each formula evaluated under the value rules, on the branch
-// the value took; at an exact tie between branches (min, max, abs at 0) the
-// average of both sides, so the result does not depend on argument order.
+// Derivatives: each formula under the value rules, on the branch the value took;
+// at an exact tie the average of both sides, so argument order does not matter.
 
-/// Value and derivative d/da.
 #[inline]
 pub fn dun(op: UnOp, a: f64) -> (f64, f64) {
     match op {
@@ -226,7 +201,6 @@ pub fn dun(op: UnOp, a: f64) -> (f64, f64) {
     }
 }
 
-/// Value and partials d/da, d/db.
 #[inline]
 pub fn dbin(op: BinOp, a: f64, b: f64) -> (f64, f64, f64) {
     match op {
@@ -241,9 +215,8 @@ pub fn dbin(op: BinOp, a: f64, b: f64) -> (f64, f64, f64) {
                 (defined(a / b), 1.0 / b, defined(-(a / b) / b))
             }
         }
-        // At exact ties the average of the two branch derivatives: surface
-        // points often land exactly on ties (e.g. min(d, 0) on a box face),
-        // and a sharp edge gets the direction between its two faces.
+        // Surface points often land exactly on ties (min(d, 0) on a box face), and a
+        // sharp edge gets the direction between its two faces.
         BinOp::Min => {
             if a == b {
                 (a, 0.5, 0.5)
@@ -268,9 +241,7 @@ pub fn dbin(op: BinOp, a: f64, b: f64) -> (f64, f64, f64) {
         }
         BinOp::Pow => {
             let v = pow_f64(a, b);
-            // 0 where the value is the constant 0 (a negative base, an
-            // exponent that is not a whole number); b - 1 can round to a
-            // whole number, so test b itself.
+            // b - 1 can round to a whole number, so test b itself.
             let fa = if b == 0.0 || (a < 0.0 && b.fract() != 0.0) { 0.0 } else { defined(b * pow_f64(a, b - 1.0)) };
             let fb = if a > 0.0 { defined(v * libm::log(a)) } else { 0.0 };
             (v, fa, fb)
@@ -287,16 +258,10 @@ pub fn dbin(op: BinOp, a: f64, b: f64) -> (f64, f64, f64) {
     }
 }
 
-/// Whether `v` is outside ink's range: finite, not 0, and smaller than
-/// 1e-100 or larger than 1e100 in size.
 pub fn wild(v: f64) -> bool {
     v != 0.0 && v.is_finite() && !(1e-100..=1e100).contains(&v.abs())
 }
 
-/// Whether floats lost `r`, computed from `args` (by an operation that
-/// `scales`: a product, a quotient, a power, exp): a subnormal, 0 from
-/// finite numbers that are not, or an infinity from them (an overflow; ln 0
-/// is exactly -inf).
 pub fn lost(r: f64, args: &[f64], scales: bool) -> bool {
     let real = args.iter().all(|&a| a != 0.0 && a.is_finite());
     (r != 0.0 && r.abs() < f64::MIN_POSITIVE) || (real && (r.is_infinite() || (scales && r == 0.0)))

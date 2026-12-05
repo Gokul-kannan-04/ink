@@ -1,44 +1,15 @@
-//! The docs (README.md, docs/GUIDE.md, docs/guide/walkthrough.md, docs/IR.md) can't go stale: every
-//! model and answer they show is run. A block is marked by an HTML comment
-//! on the line before it (GitHub doesn't render one):
-//!
+//! Runs every model and answer the docs show. A block is marked by an HTML comment on the line before it:
 //!   <!-- file NAME -->    ```lisp: a whole model, written to NAME
 //!   <!-- add NAME -->     ```lisp: more of NAME, added to its end
-//!   <!-- run -->          ```sh: each `ink ...` line is run; a ```json block
-//!                         right after it is what the last one answers
-//!   <!-- mcp -->          ```json: an `ink` tool call's arguments over
-//!                         `ink mcp`; the ```json block after it, its answer
+//!   <!-- run -->          ```sh: each `ink ...` line runs; a ```json block right after is its answer
+//!   <!-- mcp -->          ```json: an `ink` tool call over `ink mcp`; the ```json after, its answer
 //!   <!-- not run: WHY --> a block not ```lisp, shown and not run
-//!
-//! A ```lisp block with no marker loads (`ink check --load`), std imported
-//! for it where it doesn't import std itself (IR.md: an excerpt is read with
-//! std). One that needs names the text around it gives is fenced
-//! ```lisp fragment, and not run. A block with no language and no marker is
-//! text (a table of forms), not run: one that begins `(import "std")` is a
-//! model missing its ```lisp.
-//!
-//! A picture shown (`![...](guide/NAME.png)`) is what a command before it
-//! rendered (`--out NAME.png`), to within `PICTURE_NOISE` (unlike_pixels);
-//! INK_BLESS=1 rewrites them.
-//!
-//! Every model, once written or added to, loads with no warning and every
-//! claim it states holds, or answers as the first run block after it shows
-//! it answering (a claim the guide shows unknown, say). A shown answer is a
-//! part of the real one: each key shown is there with the value shown, a
-//! number to the digits shown (a whole number exactly), a list of numbers
-//! whole, a list of objects in order with others between. Commands
-//! run in a scratch directory where `examples` is the repository's. Links
-//! into the reference (IR.md#SLUG) must name one of its headings.
-//!
-//! examples/README.md lists every example in examples/, and nothing else, each
-//! with a link to the guide's section it goes with.
+//! Unmarked ```lisp loads with std; ```lisp fragment is not run. Pictures shown are re-rendered; INK_BLESS=1 rewrites them.
 
 use crate::common::*;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// A command line's words, as a shell splits them (quotes, no expansions),
-/// up to a `#` comment.
 fn words(line: &str) -> Vec<String> {
     let (mut out, mut w, mut quote, mut any) = (vec![], String::new(), None, false);
     for c in line.chars() {
@@ -65,7 +36,6 @@ fn words(line: &str) -> Vec<String> {
     out
 }
 
-/// One `ink mcp` session in `dir` making the tool call `args`: its answer.
 fn mcp_call(dir: &Scratch, args: &Value) -> Value {
     let init = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "docs", "version": "0"}}});
     let done = serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
@@ -81,33 +51,21 @@ fn mcp_call(dir: &Scratch, args: &Value) -> Value {
     serde_json::from_str(text).unwrap()
 }
 
-/// What a snippet asks: a model, as written so far, that must load clean
-/// and hold its claims; an example that must load; command lines to run;
-/// or an `ink mcp` tool call.
 enum Job {
-    /// A model, and the claims the next run shows not holding: name, status.
     Model(String, BTreeMap<String, String>),
-    /// An example's text, std imported where it doesn't import it.
     Load(String),
     Run(Vec<String>),
     Mcp(Value),
 }
 
-/// A snippet to check, with the files written before it.
 struct Step {
     at: String,
     job: Job,
-    /// The answer shown after it: its line, and its text.
     answer: Option<(usize, String)>,
     files: BTreeMap<String, String>,
-    /// The steps it waits for: a command, every model before it; a model,
-    /// its own last version. What ink caches for them (a study's solve, a
-    /// claim) is then reused, not computed twice at once.
     after: Vec<usize>,
 }
 
-/// The snippets of a Markdown text to check, and the problems with its
-/// markers.
 fn steps(rel: &str, text: &str) -> (Vec<Step>, Vec<String>) {
     let mut files = BTreeMap::<String, String>::new();
     let (mut out, mut problems) = (Vec::<Step>::new(), vec![]);
@@ -119,7 +77,6 @@ fn steps(rel: &str, text: &str) -> (Vec<Step>, Vec<String>) {
         let at = format!("{rel}:{}", b.line);
         let marker = b.marker.clone().unwrap_or_default();
         let (kind, arg) = marker.split_once(' ').map_or((marker.as_str(), ""), |(k, a)| (k, a.trim()));
-        // The ```json block after a run or mcp block is its answer.
         let answer = bs.get(i + 1).filter(|n| n.lang == "json" && n.marker.is_none() && matches!(kind, "run" | "mcp"));
         let shown = answer.map(|a| (a.line, a.body.clone()));
         let job = match (kind, b.lang.as_str()) {
@@ -139,8 +96,6 @@ fn steps(rel: &str, text: &str) -> (Vec<Step>, Vec<String>) {
                     files.get(arg).cloned().map(|m| m + &b.body).unwrap_or_else(|| panic!("{at}: add to {arg}, which no block before writes"))
                 };
                 files.insert(arg.to_string(), model);
-                // The first run after it, where it shows claims answering
-                // otherwise than holds.
                 let next = bs[i + 1..].iter().position(|n| n.marker.as_deref().is_some_and(|m| m.starts_with("run"))).map(|k| i + 1 + k);
                 let mut shown_not = BTreeMap::new();
                 if let Some(ans) = next.and_then(|k| bs.get(k + 1)).filter(|a| a.lang == "json" && a.marker.is_none()) {
@@ -190,8 +145,6 @@ fn steps(rel: &str, text: &str) -> (Vec<Step>, Vec<String>) {
     (out, problems)
 }
 
-/// What is wrong with one step: run in its own scratch directory, holding
-/// the files written before it, where `examples` is the repository's.
 fn check_step(rel: &str, s: &Step, dir: &Scratch) -> Vec<String> {
     #[cfg(unix)]
     std::os::unix::fs::symlink(root("examples"), dir.join("examples")).unwrap();
@@ -252,16 +205,11 @@ fn check_step(rel: &str, s: &Step, dir: &Scratch) -> Vec<String> {
     problems
 }
 
-/// What is wrong with the snippets of the Markdown file at `rel`. Each runs
-/// as soon as the steps it waits for are done, in parallel: the guide's are
-/// a chain of solves, minutes run one by one.
 fn check_doc(rel: &str) -> Vec<String> {
     use std::sync::{Condvar, Mutex};
     let text = std::fs::read_to_string(root(rel)).unwrap();
     let (steps, mut problems) = steps(rel, &text);
     let done = (Mutex::new(vec![false; steps.len()]), Condvar::new());
-    /// Marks its step done however it ends, a panic included, so no step
-    /// waits for it forever.
     struct Done<'a>(&'a (Mutex<Vec<bool>>, Condvar), usize);
     impl Drop for Done<'_> {
         fn drop(&mut self) {
@@ -297,20 +245,10 @@ fn check_doc(rel: &str) -> Vec<String> {
     problems
 }
 
-/// Of two renders' pixels, how many may differ by more than `PIXEL_LEVELS`
-/// on a channel: 0.04% of them. Measured on the guide's bracket at 640 px:
-/// the same build's render on Linux x86 (two machines, one Zen 5),
-/// Linux arm64 and macOS arm64 differed in 0 pixels (shaded facet by
-/// facet; smooth shading, which adds no arithmetic that differs by
-/// platform, measured on Linux x86 only); an honest change differs in many
-/// more (smooth shading): its fillet 5 -> 4 mm in 815 (0.20%), a hole 5.5
-/// -> 5.3 mm in 691 (0.17%), the lug 1 mm narrower in 5089 (1.2%).
+/// Builds on Linux x86, arm64 and macOS arm64 differ in 0 pixels; real changes differ in 0.17%+.
 const PICTURE_NOISE: f64 = 0.0004;
-/// A channel difference under this is shading, not a change of shape.
 const PIXEL_LEVELS: u8 = 24;
 
-/// How many pixels of two PNGs ink wrote differ by more than PIXEL_LEVELS
-/// on a channel, and how many there are; None where their sizes differ.
 fn unlike_pixels(a: &str, b: &str) -> Option<(usize, usize)> {
     let ((wa, ha, ra), (wb, hb, rb)) = (crate::imports::png_rows(a), crate::imports::png_rows(b));
     if (wa, ha) != (wb, hb) {
@@ -320,7 +258,6 @@ fn unlike_pixels(a: &str, b: &str) -> Option<(usize, usize)> {
     Some((n, wa * ha))
 }
 
-/// Whether two renders show the same thing, to within PICTURE_NOISE.
 fn alike(a: &str, b: &str) -> Result<(), String> {
     match unlike_pixels(a, b) {
         None => Err("its size differs".into()),
@@ -329,15 +266,11 @@ fn alike(a: &str, b: &str) -> Result<(), String> {
     }
 }
 
-/// The pictures a document shows (`![...](guide/NAME.png)`, beside it):
-/// each must be what one of its commands rendered (`--out NAME.png`), to
-/// within PICTURE_NOISE. INK_BLESS=1 writes them instead.
 fn images(rel: &str, text: &str, dirs: &[&std::path::Path]) -> Vec<String> {
     let base = std::path::Path::new(&root(rel)).parent().unwrap().to_path_buf();
     let mut out = vec![];
     for shown in text.split("](").skip(1).filter_map(|s| s.split(')').next()).filter(|s| s.ends_with(".png")) {
         let name = std::path::Path::new(shown).file_name().unwrap();
-        // The last step to write it rendered it.
         let Some(made_at) = dirs.iter().rev().map(|d| d.join(name)).find(|p| p.exists()) else {
             out.push(format!("{rel}: shows {shown}, which none of its commands renders (--out {})", name.to_string_lossy()));
             continue;
@@ -355,7 +288,6 @@ fn images(rel: &str, text: &str, dirs: &[&std::path::Path]) -> Vec<String> {
     out
 }
 
-/// GitHub's anchor for a heading.
 fn slug(heading: &str) -> String {
     heading.trim().to_lowercase().chars().filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '-' || *c == '_').map(|c| if c == ' ' { '-' } else { c }).collect()
 }
@@ -364,7 +296,6 @@ fn anchors(rel: &str) -> Vec<String> {
     std::fs::read_to_string(root(rel)).unwrap().lines().filter_map(|l| l.strip_prefix('#')).map(|h| slug(h.trim_start_matches('#'))).collect()
 }
 
-/// Links into the reference that name no heading of it.
 fn reference_links(rel: &str, text: &str) -> Vec<String> {
     let ir = anchors("docs/IR.md");
     text.split("IR.md#")
@@ -383,21 +314,17 @@ fn docs_show_what_ink_answers(docs: &[&str]) {
     assert!(p.is_empty(), "the docs are stale:\n{}", p.join("\n"));
 }
 
-/// The reference and the README: models that load, quickly.
 #[test]
 fn the_reference_shows_what_ink_answers() {
     docs_show_what_ink_answers(&["README.md", "docs/IR.md"]);
 }
 
-/// The guide: a chain of solves and renders, tens of seconds.
 #[test]
 #[ignore = "slow: owed when a change moves an answer or picture the guide shows"]
 fn the_guide_shows_what_ink_answers() {
     docs_show_what_ink_answers(&["docs/GUIDE.md", "docs/guide/walkthrough.md"]);
 }
 
-/// The index of examples/: one line per file, linking it and the guide's
-/// section it goes with.
 #[test]
 fn the_examples_index_lists_every_example() {
     let index = std::fs::read_to_string(root("examples/README.md")).unwrap();
@@ -420,9 +347,6 @@ fn the_examples_index_lists_every_example() {
     assert!(problems.is_empty(), "examples/README.md:\n{}", problems.join("\n"));
 }
 
-/// The picture check catches the guide's bracket with its fillet made 4 mm
-/// instead of 5: the tolerance is below an honest change. (That it passes
-/// the bracket rendered again is the guide's own check of bracket.png.)
 #[test]
 #[ignore = "slow: owed for a change to the docs' picture check"]
 fn a_picture_is_matched_to_its_shape() {

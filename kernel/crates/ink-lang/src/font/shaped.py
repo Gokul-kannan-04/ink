@@ -13,6 +13,11 @@ CASES = [
     ("sans", {}, ["naïve", "café", "Zoë", "office", "fi fl", "AVATAR", "e\u0301te\u0301", "ni\u0308"]),
     ("sans", {"wght": 900}, ["office", "Wave", "naïve", "x\u0301q\u0308"]),
     ("rounded", {"wght": 700, "wdth": 75}, ["naïve", "nai\u0308ve", "café", "Zoë", "office", "x\u0301q\u0308"]),
+    # Hebrew, one direction (right to left) throughout: its letters, its
+    # pointing (marks on their letters), a final punctuation mark, and
+    # brackets the shaper mirrors.
+    ("rounded", {}, ["שלום", "שָׁלוֹם", "אבג!", "(שלום)"]),
+    ("rounded", {"wght": 700, "wdth": 75}, ["עברית", "שָׁלוֹם"]),
     ("serif", {"wght": 300}, ["office", "affluent", "Zoë", "cafe\u0301"]),
     ("script", {}, ["Grace", "Ada Lovelace", "office", "naïve", "Zoë"]),
 ]

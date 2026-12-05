@@ -1,11 +1,12 @@
-//! Tests for dynamics answers, with shared model fixtures and claim readers.
-
 mod bounded;
+mod bounded_couplings;
+mod bounded_drives;
 mod couplings;
 mod drive_balance;
 mod effort;
 mod reactions;
 mod simulation;
+mod spin_band;
 mod springs;
 mod supports;
 
@@ -23,7 +24,14 @@ fn doc(src: &str) -> Doc {
     Doc::load_str_in(&REGISTRY, src, "answers.ink", Path::new("."), &[]).unwrap_or_else(|e| panic!("{} at {}", e.message, e.line))
 }
 
-/// The error loading `src`.
+fn view(src: &str, overrides: &[(String, ink_lang::Given)], t: f64) -> ModelView {
+    let d = Doc::load_str_in(&REGISTRY, src, "answers.ink", Path::new("."), overrides).unwrap_or_else(|e| panic!("{} at {}", e.message, e.line));
+    let (ctx, unsolved) = d.ctx_at(overrides, t).unwrap();
+    let mut v = ModelView::new(d, ctx);
+    v.unsolved = unsolved;
+    v
+}
+
 fn load_error(src: &str) -> String {
     match Doc::load_str_in(&REGISTRY, src, "answers.ink", Path::new("."), &[]) {
         Ok(_) => panic!("loaded"),
@@ -35,11 +43,9 @@ fn model(src: &str) -> Model {
     reacting(src, &[], false).unwrap_or_else(|e| panic!("{}", e.message))
 }
 
-/// The model of `src` with the reactions of `paths` (`claimed`: as claims
-/// ask for them; else as ink effort does).
 fn reacting(src: &str, paths: &[&str], claimed: bool) -> Result<Model, ink_lang::InkError> {
     let d = doc(src);
-    let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+    let paths: Vec<String> = paths.iter().map(ToString::to_string).collect();
     build(&d.reloader().unwrap(), "root", gravity(&d).unwrap(), 0.0, &paths, claimed)
 }
 
@@ -54,19 +60,14 @@ fn rotor(limit: &str, claim: &str) -> String {
     )
 }
 
-/// Each effort claim's status, why where it is unavailable, and how its
-/// steps were chosen, as `ink require` checks it: over the file's span, its
-/// declared tolerances ranged.
 fn claims(src: &str) -> Vec<(String, Status, String, String)> {
     claims_at(src, &[])
 }
 
-/// `claims` with params pinned at values (`--param NAME=V:V`).
 fn claims_at(src: &str, pinned: &[(&str, f64)]) -> Vec<(String, Status, String, String)> {
     every_claim_at(src, pinned).into_iter().filter(|c| c.0.starts_with("effort-limits:")).collect()
 }
 
-/// Every claim's, so.
 fn every_claim_at(src: &str, pinned: &[(&str, f64)]) -> Vec<(String, Status, String, String)> {
     asserts_at(src, pinned)
         .into_iter()
@@ -81,33 +82,28 @@ fn every_claim_at(src: &str, pinned: &[(&str, f64)]) -> Vec<(String, Status, Str
         .collect()
 }
 
-/// Every claim's answer, so.
 fn asserts_at(src: &str, pinned: &[(&str, f64)]) -> Vec<ink_lang::claims::AssertResult> {
+    asserts_in(src, pinned, None)
+}
+
+fn asserts_in(src: &str, pinned: &[(&str, f64)], span: Option<(f64, f64)>) -> Vec<ink_lang::claims::AssertResult> {
     let overrides: Vec<(String, ink_lang::Given)> = pinned.iter().map(|&(k, v)| (k.to_string(), v.into())).collect();
-    let d = Doc::load_str_in(&REGISTRY, src, "answers.ink", Path::new("."), &overrides).unwrap_or_else(|e| panic!("{} at {}", e.message, e.line));
-    let span = d.t_span;
-    let (ctx, unsolved) = d.ctx_at(&overrides, 0.0).unwrap();
-    let mut v = ModelView::new(d, ctx);
-    v.unsolved = unsolved;
-    v.set_motion(span).unwrap();
+    let mut v = view(src, &overrides, 0.0);
+    v.set_motion(span.or(v.doc.t_span)).unwrap();
     let spans: Vec<_> = v.declared_spans().unwrap().into_iter().filter(|&(k, _)| !pinned.iter().any(|p| p.0 == v.doc.params[k].name)).collect();
     v.set_param_spans(&spans).unwrap();
     run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap().asserts
 }
 
-/// Each claim's status and why where it is unavailable, checked at moment t
-/// alone, as `ink require --t` does.
 fn claims_at_moment(src: &str, t: f64) -> Vec<(String, Status, String, f64)> {
-    let d = doc(src);
-    let (ctx, unsolved) = d.ctx_at(&[], t).unwrap();
-    let mut v = ModelView::new(d, ctx);
-    v.unsolved = unsolved;
+    let mut v = view(src, &[], t);
     let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
     r.asserts
         .into_iter()
         .map(|a| {
             let why = match &a.check.evidence {
                 Evidence::Unsolved(e) => e.message.clone(),
+                Evidence::Outside(why) => why.clone(),
                 _ => String::new(),
             };
             let x = match a.check.evidence {
@@ -119,14 +115,9 @@ fn claims_at_moment(src: &str, t: f64) -> Vec<(String, Status, String, f64)> {
         .collect()
 }
 
-/// The value a claim's answer gives, checked over the file's span.
 fn every_value(src: &str, name: &str) -> f64 {
-    let d = doc(src);
-    let span = d.t_span;
-    let (ctx, unsolved) = d.ctx_at(&[], 0.0).unwrap();
-    let mut v = ModelView::new(d, ctx);
-    v.unsolved = unsolved;
-    v.set_motion(span).unwrap();
+    let mut v = view(src, &[], 0.0);
+    v.set_motion(v.doc.t_span).unwrap();
     let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
     match r.asserts.into_iter().find(|a| a.name == name).unwrap().check.evidence {
         Evidence::Value(x) => x,
@@ -134,9 +125,6 @@ fn every_value(src: &str, name: &str) -> f64 {
     }
 }
 
-/// Each claim's value at moment t, as `claims_at_moment` gives them, by name.
-/// `src` with each value claim's comparison turned the other way: one that holds over the band of
-/// what it reads (its masses') then fails at every value in it, and so answers the reading itself.
 fn turned(src: &str) -> String {
     let turn = |line: &str| -> String {
         let Some(end) = line.rfind("))").filter(|_| line.contains("(require ") && line.contains("(value ")) else { return line.to_string() };
@@ -149,7 +137,6 @@ fn turned(src: &str) -> String {
         };
         format!("{}{other}{}", &line[..at], &line[at + cmp.len()..])
     };
-    // Each claim of a line on its own: a line may hold several.
     let each = |line: &str| -> String {
         let starts: Vec<usize> = line.match_indices("(require ").map(|m| m.0).collect();
         let Some(&first) = starts.first() else { return line.to_string() };
@@ -159,8 +146,6 @@ fn turned(src: &str) -> String {
     src.lines().map(each).collect::<Vec<_>>().join("\n")
 }
 
-/// Each value claim's reading at t, as the model computes it (the claim `turned`): a claim that holds
-/// over its band answers that band's worst edge instead.
 fn values_at(src: &str, t: f64) -> impl Fn(&str) -> f64 + use<> {
     let c = claims_at_moment(&turned(src), t);
     move |n: &str| c.iter().find(|x| x.0 == n).unwrap_or_else(|| panic!("no claim {n}: {c:?}")).3
@@ -174,7 +159,6 @@ fn witness(e: &Evidence) -> f64 {
     }
 }
 
-/// Check both the verdict and the scalar or margin actually reported.
 fn claim_value(src: &str, name: &str, status: Status, expected: f64, tolerance: f64) {
     let a = asserts_at(src, &[]).into_iter().find(|a| a.name == name).unwrap().check;
     assert_eq!(a.status, status, "{:?}", a.evidence);
@@ -182,12 +166,21 @@ fn claim_value(src: &str, name: &str, status: Status, expected: f64, tolerance: 
     assert!((x - expected).abs() <= tolerance, "{name}: {x} against {expected}");
 }
 
-fn near(got: f64, want: f64, tol: f64, what: &str) {
+const READ: f64 = 1e-8;
+
+pub(crate) fn near(got: f64, want: f64, tol: f64, what: &str) {
     assert!((got - want).abs() <= tol, "{what}: {got} against {want} (within {tol})");
 }
 
-/// A message's words: a name the test wrote may be looked for there
-/// without the kernel's words around it.
 fn words(s: &str) -> Vec<&str> {
     s.split(|c: char| !(c.is_alphanumeric() || "-_./:".contains(c))).filter(|w| !w.is_empty()).collect()
+}
+
+pub(crate) fn draws(mut seed: u64) -> impl FnMut(f64, f64) -> f64 {
+    move |lo, hi| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        lo + (hi - lo) * (seed >> 11) as f64 / (1u64 << 53) as f64
+    }
 }

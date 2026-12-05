@@ -1,11 +1,7 @@
-//! Physical ranges on values consumed by a form. Keep the field so a new
-//! parameter scope or moment checks the same quantity the form will use.
 use super::*;
 use ink_core::interval::I;
 use ink_kernel::ranged::{Cmp, Comparison, ProofOptions, Status, value_span};
 
-/// A physical quantity's allowed interval, optionally with an isolated
-/// massless zero. `why` explains an out-of-range value in the model's units.
 #[derive(Clone, Copy, Debug)]
 pub struct Magnitude {
     pub name: &'static str,
@@ -36,8 +32,6 @@ impl Magnitude {
         (!self.covers(I::point(v))).then(|| format!("{} ({} = {v}, expected {})", (self.why)(v), self.name, self.expected()))
     }
 
-    // For fading density, the lower material bound applies to the peak.
-    // Nonnegativity and the upper bound still apply everywhere.
     fn margin(self, g: &mut Graph, f: NodeId) -> NodeId {
         let (lo, hi) = (g.constant(if self.zero { 0.0 } else { self.range.0 }), g.constant(self.range.1));
         let (above, below) = (g.sub(f, lo), g.sub(hi, f));
@@ -49,9 +43,7 @@ pub(super) struct Guard {
     rule: Magnitude,
     field: NodeId,
     margin: NodeId,
-    /// The part and the subset of its material where a spatial property fails.
     material: Option<(NodeId, NodeId)>,
-    // Material where density reaches the floor, and where it is positive.
     density_regions: Option<(NodeId, NodeId)>,
     at: InkError,
 }
@@ -64,8 +56,6 @@ impl Doc {
         Ok(())
     }
 
-    /// Check the attribute selected by `ink mass --density NAME` in this
-    /// command's context, without registering a rule on other uses of it.
     pub fn check_density_attribute(&mut self, key: &str, who: &str, attrs: &[(String, Value)], shape: NodeId, field: NodeId, ctx: &Ctx) -> R<()> {
         let site = format!("--density {key} on {who}");
         if let Some((_, Value::Field(_, Some(s)))) = attrs.iter().find(|(name, _)| name == key)
@@ -89,8 +79,7 @@ impl Doc {
         let margin = rule.margin(&mut self.g, field);
         let material = if spatial {
             let shape = shape.ok_or_else(|| InkError { message: format!("{} must be a scalar", rule.name), ..at.clone() })?;
-            // Material is the open set shape < 0. For an open property
-            // interval a margin of exactly zero also violates the bound.
+            // Material is the open set shape < 0: for an open interval a zero margin also violates.
             let violation = if rule.strict {
                 let inside = self.g.neg(margin);
                 let (valid, invalid) = (self.g.constant(1.0), self.g.constant(-1.0));
@@ -118,18 +107,13 @@ impl Doc {
             return Ok(());
         }
         let read = roots.map(|roots| {
-            // A solve hides its inputs behind the parameter it sets. Include the
-            // forms read by each solve, all the way back to the original inputs.
             let mut fields = roots.to_vec();
             for i in self.solves_read(roots) {
                 fields.extend(self.form_inputs(&self.ext[self.solves[i].ext]));
             }
             let mut read: HashSet<_> = self.g.reachable(&fields).into_iter().collect();
-            // A placed attribute is expressed in new coordinates. Check its
-            // original field on its original material, also for nested placements.
             loop {
                 let placed = self.placed_fields.iter().map(|(&(f, _), &w)| (f, w));
-                // And one a claim moves itself, (move (attr-of b density) ...): a warp's copy.
                 let originals: Vec<_> = placed.chain(self.warped.iter().copied()).filter_map(|(f, w)| (read.contains(&w) && !read.contains(&f)).then_some(f)).collect();
                 if originals.is_empty() {
                     break;
@@ -154,7 +138,6 @@ impl Doc {
             let over = motion.filter(|_| on_t).map(|span| Ctx { t_span: Some(span), t: eval::span_mid(span), ..ctx.clone() });
             let ctx = over.as_ref().unwrap_or(ctx);
             if motion.is_some() && solves.iter().any(|&i| self.solves[i].on_t && self.solves[i].owns.iter().any(|&k| !ctx.p_spans.is_derived(k as u32))) {
-                // These solves are checked at the moments they are run.
                 continue;
             }
             if let Some(message) = guard.refusal(self, ctx) {
@@ -203,12 +186,11 @@ impl Guard {
             }
             let reach = doc.reach(shape, ctx);
             let tape = |f| std::sync::Arc::new(Tape::new(&doc.g, f));
-            // With the outer bounds proved everywhere, any material point
-            // in the search window can witness the positive density floor.
             if !reach.whole
                 && envelope
+                && range.hi >= self.rule.range.0
                 && let Some((reaches, _)) = self.density_regions
-                && query::prove_empty(&tape(reaches), ctx, reach.lo, reach.hi, None, doc.finest(), 0.0).disproven()
+                && has_unbounded_density_witness(&tape(reaches), ctx, doc, &reach)
             {
                 return None;
             }
@@ -246,5 +228,79 @@ impl Guard {
             range.hi,
             self.rule.expected()
         ))
+    }
+}
+
+const UNBOUNDED_WITNESS_BOXES: usize = 4096;
+
+fn has_unbounded_density_witness(reaches: &std::sync::Arc<Tape>, ctx: &Ctx, doc: &Doc, reach: &Reach) -> bool {
+    let finest = doc.finest();
+    let probe = |lo: V3, hi: V3, boxes: usize| {
+        let floor = finest.max(query::max_extent(lo, hi) * 1e-6);
+        query::prove_empty_within(reaches, None, ctx, lo, hi, None, floor, 0.0, boxes)
+    };
+    let max_half = match query::extent(reaches, ctx, doc.domain()) {
+        query::Extent::Empty | query::Extent::Stopped => return false,
+        query::Extent::Bounded(lo, hi) => {
+            let proof = probe(lo, hi, query::BOXES);
+            if proof.disproven() {
+                return true;
+            }
+            if proof.exact() {
+                return false;
+            }
+            (0..3).map(|k| lo[k].abs().max(hi[k].abs())).fold(0.0f64, f64::max).min(query::REACH)
+        }
+        query::Extent::Unbounded => query::REACH,
+    };
+    if query::prove_empty(reaches, ctx, reach.lo, reach.hi, None, finest, 0.0).disproven() {
+        return true;
+    }
+    let limit = ink_kernel::stop::Limit::current();
+    let mut half = (0..3).map(|k| reach.lo[k].abs().max(reach.hi[k].abs())).fold(0.0f64, f64::max).max(500.0);
+    while half < max_half && !limit.reached() {
+        half = (half * 8.0).min(max_half);
+        if probe([-half; 3], [half; 3], UNBOUNDED_WITNESS_BOXES).disproven() {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static CORE: Registry = Registry::new(&[]);
+
+    fn load_ok(src: &str) -> R<Doc> {
+        Doc::load_str_in(&CORE, src, "density.ink", std::path::Path::new("."), &[])
+    }
+
+    #[test]
+    fn unbounded_body_density_witness_settles_near_and_distant_peaks_and_refuses_invalid() {
+        load_ok("(body sheet (shape (- x 1)) (attr density (select (- 200 y) 0.001g/mm3 0)))").unwrap_or_else(|e| panic!("near peak: {e:?}"));
+        load_ok("(body sheet (shape (- x 1)) (attr density (select (- 2000 y) 0.001g/mm3 0)))").unwrap_or_else(|e| panic!("2m peak: {e:?}"));
+        load_ok("(body sheet (shape (- x 1)) (attr density (select (- 50000 y) 0.001g/mm3 0)))").unwrap_or_else(|e| panic!("50m peak: {e:?}"));
+        load_ok("(body sheet (shape (- x 1)) (attr density (select (- (+ (* x x) (* (- y 50000) (- y 50000)) (* z z)) 1) 0.001g/mm3 0)))")
+            .unwrap_or_else(|e| panic!("localized 50m peak: {e:?}"));
+        load_ok(
+            "(body sheet (shape (- x 1)) (attr density (select (min \
+                (- (+ (* (+ x 0.37) (+ x 0.37)) (* (- y 1.23) (- y 1.23)) (* (- z 0.66) (- z 0.66))) 0.0025) \
+                (- (+ (* (+ x 0.17) (+ x 0.17)) (* (- y 8000000.38) (- y 8000000.38)) (* (- z 0.85) (- z 0.85))) 0.0025)) \
+            0.001g/mm3 0)))",
+        )
+        .unwrap_or_else(|e| panic!("two distant tiny spheres: {e:?}"));
+
+        let refuses_range = |src: &str, why: &str| {
+            let err = load_ok(src).err().unwrap_or_else(|| panic!("{why}: unexpectedly accepted"));
+            assert!(err.message.contains("density (g/mm^3)") && err.message.contains("0.00000005..0.023"), "{why}: unexpected error: {}", err.message);
+        };
+        refuses_range("(body sheet (shape (- x 1)) (attr density (select (- 2000 y) 0.001g/mm3 -0.001g/mm3)))", "negative density");
+        refuses_range("(body sheet (shape (- x 1)) (attr density (select (- 2000 y) 0.05g/mm3 0)))", "over-range density");
+        refuses_range("(body sheet (shape (- x 1)) (attr density (select (- 2000 y) 1e-12g/mm3 0)))", "sub-floor density");
+        refuses_range("(body sheet (shape (- x 1)) (attr density (select (- 1 x) 0.001g/mm3 0)))", "peak only outside material");
+        load_ok("(body sheet (shape (- x 1)) (attr density 0))").unwrap_or_else(|e| panic!("zero const: {e:?}"));
+        load_ok("(body sheet (shape (- x 1)) (attr density (select (- 2000 y) 0g/mm3 0)))").unwrap_or_else(|e| panic!("zero select: {e:?}"));
     }
 }

@@ -1,15 +1,6 @@
-//! Claims as written: `(assert ...)` read into a Claim, its options and
-//! accuracy, and its integrands.
-
 use super::*;
 
 impl Doc {
-    /// An assert's options, the clauses after its claim: `(res r)`, the
-    /// cell size the claim needs (a constant above 0 and finite, as for
-    /// `--res`), and `(accuracy x)`, the accuracy it is checked to, in its
-    /// units (`accuracy_clause`), for the claims that have one. Returns them.
-    /// The claim `claim` named `name`, with its clauses, as `form` states
-    /// it: `(require NAME CLAIM ...)`.
     pub(super) fn state_claim(&mut self, form: &Sexp, name: &Sexp, claim: &Sexp, options: &[Sexp]) -> R<()> {
         let n = self.public(&self.name_of(name)?);
         if self.asserts.iter().any(|a| a.name == n) {
@@ -66,7 +57,6 @@ impl Doc {
                             Some("a package form's metric is solved at its form's own (res ...)".into()),
                         ));
                     }
-                    // A constant: a claim's res is not a design parameter.
                     let f = self.field_of(r, Quantity::Length, "res", &mut Vec::new())?;
                     let h = self.g.as_const(f).ok_or_else(|| self.err(r, "expected a constant number"))?;
                     res = Some(self.check_cell(r, h)?);
@@ -80,17 +70,10 @@ impl Doc {
         Ok((res, accuracy))
     }
 
-    /// Whether claim `c` is a shape's metric answered to a length accuracy
-    /// on the shape (Package::shape_accuracy: a void count), not on its
-    /// value.
     pub fn shape_accuracy(&self, c: &Claim) -> bool {
         matches!(c, Claim::Metric { metric, .. } if metric.shape.is_some() && self.registry.shape_accuracy(metric.metric))
     }
 
-    /// What a claim's accuracy (and a comparison's value) is in, where
-    /// known: a length for a claim about shapes or a thickness, a volume's
-    /// volume, a metric's quantity. None: the model's own units (a value,
-    /// an integral, a mean), or none at all (points and ranges).
     pub fn accuracy_quantity(&self, c: &Claim) -> Option<Quantity> {
         match c {
             _ if c.accuracy_is_length() || self.shape_accuracy(c) => Some(Quantity::Length),
@@ -99,10 +82,6 @@ impl Doc {
         }
     }
 
-    /// An `(accuracy x)` clause (an assert's, a joint's limits', a
-    /// relation's claim's): how far the claim's answer may be off, a
-    /// constant above 0 and finite, in quantity `q` where the claim's units
-    /// are known. `(tol ...)` is a part's tolerance, a param's band.
     pub(super) fn accuracy_clause(&mut self, o: &Sexp, q: Option<Quantity>, env: &mut Env) -> R<f64> {
         const HINT: &str = "(accuracy x): how far the claim's answer may be off, in its units";
         let x = match o.list() {
@@ -125,7 +104,6 @@ impl Doc {
         Ok(t)
     }
 
-    /// A claim, and its bound as a field of params (see `claim_at`).
     pub(super) fn claim(&mut self, c: &Sexp) -> R<(Claim, Option<NodeId>)> {
         let claim = self.claim_parse(c);
         let bound = self.bound.take();
@@ -137,27 +115,18 @@ impl Doc {
             "claims: (empty f) (disjoint a b) (subset a b) (within f (x0 y0 z0) (x1 y1 z1)) \
              (clearance a b d) (touches a b) (range f lo hi region) (volume f <|<=|>|>= v) \
              (value expr < v) (overlaps a b) (integral target g <|<=|>|>= v) \
-             (mean target h [(weight w)] <|<=|>|>= v), and a package's metric of a form or a shape, (metric form <|<=|>|>= v): {}",
+             (mean target h [(weight w)] <|<=|>|>= v), and a package's metric of a form or a shape, (metric form <|<=|>|>= v [(of NAME)] [(excluding KEY ...)]): {}",
             self.registry.metrics()
         );
         let (head, a) = c.head_args().ok_or_else(|| self.err_hint(c, "a claim must be a list", Some(usage.clone())))?;
         let env = &mut Vec::new();
         let bad = |d: &Doc| d.err_hint(c, format!("malformed claim '{head}'"), Some(usage.clone()));
-        // Bounds are numbers: constants and params (at their current values),
-        // like load magnitudes and clearance distances.
         const BOUND: &str = "a claim's bound must be a number (constants and params), not a field of x y z or t";
         Ok(match (head, a) {
             ("empty", [f]) => match self.eval(f, env)? {
-                Value::Region { certain, possible } => Claim::EmptyBounds { certain, possible },
-                value => {
-                    let mask = self.as_field(value, f)?;
-                    match self.print_bounds.get(&mask) {
-                        Some(region) => Claim::EmptyBounds { certain: region.certain, possible: region.possible },
-                        None => Claim::Empty(mask),
-                    }
-                }
+                Value::Print(p) => Claim::Print(p),
+                value => Claim::Empty(self.as_field(value, f)?),
             },
-            // A point overlaps a shape where it is inside it.
             ("overlaps", [p, q]) => match (self.shape_or_point(p, env)?, self.shape_or_point(q, env)?) {
                 (Ok(p), Ok(q)) => Claim::Overlaps(p, q),
                 (Err(at), Ok(f)) | (Ok(f), Err(at)) => Claim::Point { f, at, inside: true },
@@ -168,8 +137,6 @@ impl Doc {
                 Claim::Touches(p, q)
             }
             ("value", [f, op, v]) => {
-                // The two sides are one quantity, as a sum's terms are: a torque is not under a force, nor a
-                // pressure under a bare number that says no unit.
                 let (value, bound) = (self.eval(f, env)?, self.eval(v, env)?);
                 if matches!((&value, &bound), (Value::Field(..), Value::Field(..))) {
                     self.one_said("value", &[value.clone(), bound.clone()], c)?;
@@ -185,21 +152,19 @@ impl Doc {
                 self.value_bounds.insert((f, b.to_bits()), bound_node);
                 Claim::Value(f, cmp, b)
             }
-            // A point (std's probe) and a shape: the point outside it, or
-            // inside it.
-            ("disjoint", [p, q]) => match (self.shape_or_point(p, env)?, self.shape_or_point(q, env)?) {
-                (Ok(p), Ok(q)) => Claim::Disjoint(p, q),
-                (Err(at), Ok(f)) | (Ok(f), Err(at)) => Claim::Point { f, at, inside: false },
-                (Err(_), Err(_)) => return Err(self.err(c, "disjoint takes a shape and a shape or a point, not two points")),
+            ("disjoint", [p, q]) => match (self.eval(p, env)?, self.eval(q, env)?) {
+                (Value::Print(pr), Value::Field(r, _)) | (Value::Field(r, _), Value::Print(pr)) if pr.bridge.is_none() => Claim::Print(pr.clipped(&mut self.g, r)),
+                (Value::Point(at), Value::Field(f, _)) | (Value::Field(f, _), Value::Point(at)) => Claim::Point { f, at, inside: false },
+                (Value::Point(_), Value::Point(_)) => return Err(self.err(c, "disjoint takes a shape and a shape or a point, not two points")),
+                (vp, vq) => Claim::Disjoint(self.as_field(vp, p)?, self.as_field(vq, q)?),
             },
-            ("subset", [p, q]) => match (self.shape_or_point(p, env)?, self.field(q, env)?) {
-                (Ok(p), q) => Claim::Subset(p, q),
-                (Err(at), f) => Claim::Point { f, at, inside: true },
+            ("subset", [p, q]) => match (self.eval(p, env)?, self.field(q, env)?) {
+                (Value::Print(pr), r) if pr.bridge.is_none() => Claim::Print(pr.excluded(&mut self.g, r)),
+                (Value::Point(at), f) => Claim::Point { f, at, inside: true },
+                (vp, r) => Claim::Subset(self.as_field(vp, p)?, r),
             },
             ("within", [f, lo, hi]) => {
                 let f = self.field(f, env)?;
-                // Corners of constants and params: the box stays a field of
-                // its params, so a ranged one is proven over its band.
                 let (lo, hi) = (self.corner(lo)?, self.corner(hi)?);
                 let b = self.box_nodes(lo, hi);
                 Claim::Subset(f, b)
@@ -222,7 +187,6 @@ impl Doc {
                 let cmp = self.cmp_of(op)?;
                 let v = self.field_of(v, Quantity::Volume, "volume", env)?;
                 let bound = self.claim_bound(v).ok_or_else(|| self.err(c, BOUND))?;
-                // The integral of 1 over the shape.
                 let one = self.g.constant(1.0);
                 Claim::Integral { parts: vec![(f, vec![one])], frames: vec![None], cmp, bound }
             }
@@ -258,29 +222,36 @@ impl Doc {
                 let bound = self.claim_bound(v).ok_or_else(|| self.err(c, BOUND))?;
                 Claim::Mean { parts: parts.into_iter().map(|(s, mut f)| (s, f[0][0], f.remove(1))).collect(), frames, cmp, bound }
             }
-            // After the kernel's kinds, so a package cannot shadow one.
             (m, [of, op, v, rest @ ..]) if self.registry.metric(m).is_some() => {
-                // (excluding KEY ...): what the metric leaves out that the
-                // claim leaves out on purpose.
                 let mut excluding = Vec::new();
+                let mut part: Option<&Sexp> = None;
                 let known = self.registry.exclusions(m);
                 let usage = || {
                     let list: Vec<String> = known.iter().map(|(k, about)| format!("{k}: {about}")).collect();
-                    if list.is_empty() { format!("'{m}' leaves nothing out") } else { format!("'{m}' may leave out {}", list.join("; ")) }
+                    let leaves = if list.is_empty() { format!("'{m}' leaves nothing out") } else { format!("'{m}' may leave out {}", list.join("; ")) };
+                    format!("after its bound, a claim on '{m}' takes (of NAME), the part of its form it is of, and (excluding KEY ...): {leaves}")
                 };
                 for x in rest {
-                    let Some([head, keys @ ..]) = x.list() else { return Err(self.err_hint(x, "expected (excluding KEY ...)", Some(usage()))) };
-                    if head.sym() != Some("excluding") || keys.is_empty() {
-                        return Err(self.err_hint(x, "expected (excluding KEY ...)", Some(usage())));
-                    }
-                    for k in keys {
-                        match known.iter().find(|e| Some(e.0) == k.sym()) {
-                            Some(e) => excluding.push(e.0),
-                            None => return Err(self.err_hint(k, format!("'{m}' leaves out nothing called {}", k.sym().unwrap_or("that")), Some(usage()))),
+                    match x.list() {
+                        Some([head, name]) if head.sym() == Some("of") => {
+                            if part.is_some() {
+                                return Err(self.err(x, "a claim has more than one (of ...)"));
+                            }
+                            part = Some(name);
                         }
+                        Some([head, ..]) if head.sym() == Some("of") => return Err(self.err_hint(x, "expected (of NAME), one name", Some(usage()))),
+                        Some([head, keys @ ..]) if head.sym() == Some("excluding") && !keys.is_empty() => {
+                            for k in keys {
+                                match known.iter().find(|e| Some(e.0) == k.sym()) {
+                                    Some(e) => excluding.push(e.0),
+                                    None => return Err(self.err_hint(k, format!("'{m}' leaves out nothing called {}", k.sym().unwrap_or("that")), Some(usage()))),
+                                }
+                            }
+                        }
+                        _ => return Err(self.err_hint(x, format!("expected (of NAME) or (excluding KEY ...), not {x}"), Some(usage()))),
                     }
                 }
-                let metric = self.form_metric(m, of, env, "require")?;
+                let metric = self.form_metric(m, of, part, env, "require")?;
                 let cmp = self.cmp_of(op)?;
                 let v = match self.registry.metric_quantity(m) {
                     Some(q) => self.field_of(v, q, m, env)?,
@@ -293,10 +264,6 @@ impl Doc {
         })
     }
 
-    /// A claim's bound: its value at load time; its field is returned with
-    /// the claim (see `claim`), and is what claims are checked against
-    /// (`claim_at`), so its params are not materialized, nor baked: an
-    /// optimizer differentiates the bound's field with the claim.
     fn claim_bound(&mut self, f: NodeId) -> Option<f64> {
         self.bound = Some(f);
         if let Some(v) = self.g.as_const(f) {
@@ -308,17 +275,6 @@ impl Doc {
         Some(self.load_eval(f))
     }
 
-    /// An integral's parts: for each body of `target` (a body, an assembly,
-    /// or an instance path: its placed bodies, in world space), its shape
-    /// and the fields of each of `exprs` (a field, or a vec of them), read
-    /// with `(attr NAME)` meaning that body's attribute, placed with it. A
-    /// target that names none of those is a field, one part with no
-    /// attributes; one with no bodies (an empty assembly) is one part of
-    /// an empty shape, its fields read once with no attributes: each
-    /// integral is 0, and how many there are is the fields'. Every body
-    /// gives each expression the same number of fields (one integral per
-    /// field): an error names two that differ. With each part, its body's
-    /// own frame, where it is a placed body.
     fn integrands(&mut self, target: &Sexp, exprs: &[&Sexp], env: &mut Env) -> R<(Vec<(NodeId, Vec<Vec<NodeId>>)>, Vec<Option<Placed>>)> {
         let path = target
             .sym()
@@ -372,7 +328,6 @@ impl Doc {
         Ok((out, frames))
     }
 
-    /// A field, or each of a vec of them (at least one).
     pub(super) fn fields(&mut self, e: &Sexp, env: &mut Env) -> R<Vec<NodeId>> {
         match self.eval(e, env)? {
             Value::Field(f, _) => Ok(vec![f]),
@@ -387,33 +342,21 @@ impl Doc {
         }
     }
 
-    /// The claim with its bound evaluated at `ctx` (solved params at their
-    /// solved values, wherever the solve is in the file): the one path for
-    /// asserts and optimization requirements.
     pub fn claim_at(&self, c: &Claim, bound: Option<NodeId>, ctx: &Ctx) -> Claim {
-        let at = |v: f64| bound.map_or(v, |b| self.scalar(b, ctx));
-        match c {
-            Claim::Empty(f) => Claim::Empty(*f),
-            Claim::EmptyBounds { certain, possible } => Claim::EmptyBounds { certain: *certain, possible: *possible },
-            Claim::Range(f) => Claim::Range(*f),
-            Claim::Disjoint(p, q) => Claim::Disjoint(*p, *q),
-            Claim::Subset(p, q) => Claim::Subset(*p, *q),
-            Claim::Touches(p, q) => Claim::Touches(*p, *q),
-            Claim::Point { f, at, inside } => Claim::Point { f: *f, at: *at, inside: *inside },
-            Claim::Clearance(p, q, d) => Claim::Clearance(*p, *q, at(*d)),
-            Claim::Metric { metric, cmp, value, excluding } => Claim::Metric { metric: metric.clone(), cmp: *cmp, value: at(*value), excluding: excluding.clone() },
-            Claim::Value(f, cmp, v) => Claim::Value(*f, *cmp, at(*v)),
-            Claim::Overlaps(p, q) => Claim::Overlaps(*p, *q),
-            Claim::Integral { parts, frames, cmp, bound: v } => Claim::Integral { parts: parts.clone(), frames: frames.clone(), cmp: *cmp, bound: at(*v) },
-            Claim::Mean { parts, frames, cmp, bound: v } => Claim::Mean { parts: parts.clone(), frames: frames.clone(), cmp: *cmp, bound: at(*v) },
+        let mut claim = c.clone();
+        if let Some(node) = bound {
+            match &mut claim {
+                Claim::Clearance(_, _, value)
+                | Claim::Metric { value, .. }
+                | Claim::Value(_, _, value)
+                | Claim::Integral { bound: value, .. }
+                | Claim::Mean { bound: value, .. } => *value = self.scalar(node, ctx),
+                _ => {}
+            }
         }
+        claim
     }
 
-    /// A construction name as written, matched to the names in the graph.
-    /// Inside a namespaced file a name may be renamed `ns.name` (it is also
-    /// a def there) while the tag that made it, in a family file, kept the
-    /// plain name, or the other way round: the exact name wins, then the
-    /// name without, then with, the current namespace.
     pub(super) fn construction_names(&self, name: &str) -> Vec<String> {
         let mut v = vec![name.to_string()];
         if let Some(ns) = &self.files[self.scope.file as usize].ns {
@@ -423,10 +366,6 @@ impl Doc {
             }
         }
         v
-    }
-
-    pub(super) fn resolve_tag(&self, name: &str) -> Option<(u32, String)> {
-        self.construction_names(name).into_iter().find_map(|n| self.g.tag_names.iter().position(|t| *t == n).map(|k| (k as u32, n)))
     }
 
     pub(super) fn cmp_of(&self, op: &Sexp) -> R<Cmp> {

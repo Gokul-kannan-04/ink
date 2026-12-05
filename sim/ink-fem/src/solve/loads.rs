@@ -1,15 +1,14 @@
-//! Step 7: the load vector (`loads`): body force, pressures and region loads,
-//! sampled per cell, less what material a fix holds still carries.
+//! Load vector: body force, pressures and region loads, less what material a fix holds still carries.
 
-use crate::cells::{K, MIN_FRACTION, SimCell, masked, place};
+use crate::cells::{K, SimCell, cell_box, masked, place, touching};
 use crate::element::shape_n;
 use crate::eval::{eval_interval, eval_points};
-use crate::occupancy::{at_xi, occupied, surface_cell};
-use crate::report::{Footprint, Gather, Incomplete, PRESSURE_COVERAGE_LIMIT, SurfaceMeasure};
+use crate::occupancy::{at_xi, occupied, occupied_spread};
+use crate::report::{Actor, Footprint, Gather, HeldIssue, Incomplete, NamedMessage, PRESSURE_COVERAGE_LIMIT, Subject};
 use crate::surface::{
-    CUT_DEPTH, Facet, ON_SURFACE, RIM, clip_facets, face_strips, facet_cut, facet_in_cells, half_spaces, integrate_pressure, onto_surface, rim_pieces, six_points, surface_measure,
+    CUT_DEPTH, Facet, ON_SURFACE, RIM, SHARE_READ, Strip, carrier, clip_facets, face_strips, facet_cut_tape, half_spaces, integrate_pressure, rim_pieces, six_points, split_by_hold,
 };
-use crate::system::System;
+use crate::system::{System, cells_at};
 use crate::tape::Tape;
 use crate::{Boundary, Fix, Load, RegionSel};
 use ink_core::{V3, eval, interval, v3};
@@ -17,152 +16,150 @@ use rayon::prelude::*;
 use std::sync::Arc;
 
 use super::assemble::{Mesh, Model};
-use super::holds::Surfaces;
+use super::holds::{FixMask, Landing, Surfaces};
 use super::study::Study;
-use super::{SolveError, torque_forces};
+use super::{SolveError, torque_turn};
 
-/// The loads: each one's total and moment as applied, what fixes holding
-/// material still carry of them, and what they leave for the study to say.
+#[derive(Clone)]
 pub(super) struct Loads {
     pub(super) applied: Vec<(String, [f64; 3])>,
     pub(super) applied_moments: Vec<[f64; 3]>,
-    /// Each fix's share of the loads on material it holds still (`held_still`).
     pub(super) held_load: Vec<[f64; 3]>,
     pub(super) held_moment: Vec<[f64; 3]>,
-    /// Loads varying in time: their spread over the nodes (per unit total),
-    /// scaled at each step.
-    pub(super) timed: Vec<(usize, Vec<f64>)>,
-    /// Where each load lands: per load, its cells and the share of it each
-    /// takes (any measure: volume, a pressure's force), for what the
-    /// study must say of a load in a fix or by it (`load_warnings`).
+    /// Time-varying loads: (load index, node spread per unit total, each fix's share).
+    pub(super) timed: Vec<(usize, Vec<f64>, Vec<f64>)>,
+    /// Per load, (cell, share of it) wherever it lands.
     pub(super) landed: Vec<Vec<(usize, f64)>>,
-    /// A pressure's force its facets found no cell to land in: (load, lost, all).
-    pub(super) pressure_lost: Vec<(String, f64, f64)>,
-    /// Each load's pressure's error bound, where read.
+    /// Pressure force no cell took: (load index, lost, all).
+    pub(super) pressure_lost: Vec<(usize, f64, f64)>,
     pub(super) pressure_error: Vec<Option<f64>>,
-    /// Where each load landed, as `applied` (`Report::load_footprints`).
     pub(super) footprints: Vec<Option<Footprint>>,
 }
 
 impl Model<'_> {
-    /// A grid cell's cells (its pieces, or its children's).
     pub(super) fn cells_at(&self, cells: &[SimCell], idx: [i64; 3]) -> std::ops::Range<usize> {
-        let (st, cell_at) = (self.st, &self.mesh.cell_at);
-        match st.in_grid(idx).then(|| cell_at[st.lin(idx)]) {
-            Some(k) if k != u32::MAX => k as usize..k as usize + cells[k as usize..].iter().take_while(|c| c.idx == idx).count(),
-            _ => 0..0,
-        }
+        cells_at(cells, &self.mesh.cell_at, self.st.dims, idx)
     }
 
-    /// A load over material a fix holds still loads nothing: it is the fix's
-    /// to carry (`held_load`, each fix's, in its reaction). Put on the cell's
-    /// nodes with the rest, it pushed the free material's field where that
-    /// runs on into the held: a block on a floor held over a band t thick
-    /// sank rho g t^2 / 2E less than its free height says, and a bar heated
-    /// all through rose (t / its free length)^2 less beyond a band held at a
-    /// temperature, on every grid alike. So a body's weight and a force or a
-    /// source over a region leave out the held material: the part of cell
-    /// `i` (final) a fix with no free motions holds on axis `d`, in `region`
-    /// (all of it with none) and weighed by `weight`: each piece's fix, place
-    /// and measure. (A pivot's or a slide's material moves with it and keeps
-    /// its load on the nodes; so do a torque's and a load varying in time,
-    /// and a pressure on the held material's face.)
-    pub(super) fn held_still(&self, i: usize, d: usize, region: Option<&RegionSel>, weight: Option<&Tape>) -> Vec<(usize, V3, f64)> {
-        let Study { s, ctx, h, .. } = *self.st;
+    /// Load on material a fully fixed fix holds is that fix's reaction, not the nodes' (left on them it pushed the free
+    /// field into the held, on every grid alike). Returns (fix, xi, weight) of each held piece of cell `c` on axis `d`.
+    pub(super) fn held_still(&self, c: &SimCell, i: usize, d: usize, region: Option<&RegionSel>, weight: Option<&Tape>) -> Vec<(usize, V3, f64)> {
+        let Study { s, ctx, ref grid, .. } = *self.st;
         let (tables, classified_of) = (&self.holds.tables, &self.mesh.classified_of);
         let Some(t) = tables.get(&classified_of[i]) else { return Vec::new() };
-        let still = |mask: u32| (0..t.fixes.len()).find(|&b| mask >> b & 1 == 1 && s.fixes[t.fixes[b]].dofs[d] && s.fixes[t.fixes[b]].free.is_empty()).map(|b| t.fixes[b]);
-        let on: Vec<(usize, &(u32, V3, f64, V3))> = t.held.iter().filter_map(|x| still(x.0).map(|fi| (fi, x))).collect();
+        let still = |mask: FixMask| (0..t.fixes.len()).find(|&b| mask >> b & 1 == 1 && s.fixes[t.fixes[b]].dofs[d] && s.fixes[t.fixes[b]].free.is_empty()).map(|b| t.fixes[b]);
+        let on: Vec<(usize, &(FixMask, V3, f64, V3))> = t.held.iter().filter_map(|x| still(x.0).map(|fi| (fi, x))).collect();
         if on.is_empty() {
             return Vec::new();
         }
-        let pts: Vec<V3> = on.iter().map(|x| x.1.3).collect();
+        // Region and weight are read per sample as `sample_cell` reads them, so the held share cancels exactly.
+        let (ctr, size) = place(grid, c);
+        let sample_of = |v: f64| ((v + 1.0) * 0.5 * K as f64).floor().clamp(0.0, K as f64 - 1.0);
+        let sample = |xi: V3| -> V3 { xi.map(|v| -1.0 + (2.0 * sample_of(v) + 1.0) / K as f64) };
+        let mut xi: Vec<V3> = on.iter().map(|x| x.1.1).collect();
+        let centres: Vec<V3> = xi.iter().map(|&x| sample(x)).collect();
+        let pts: Vec<V3> = centres.iter().map(|&x| at_xi(ctr, size, x)).collect();
         let mut w: Vec<f64> = on.iter().map(|x| x.1.2).collect();
         if let Some(r) = region {
-            // (at the piece's own place: a point of it)
-            w.iter_mut().zip(r.occupied(ctx, &pts, 1e-6 * h)).for_each(|(w, o)| *w *= o.0);
+            let material: Vec<(f64, V3)> =
+                if c.frac < 1.0 { occupied(c.tape.as_deref().unwrap_or(&s.shape), ctx, &pts, &centres, size) } else { centres.iter().map(|&x| (1.0, x)).collect() };
+            let whole = (size / K as f64).powi(3);
+            for (k, (o, off)) in r.occupied(ctx, &pts, size).into_iter().enumerate() {
+                let ((m, base), held) = (material[k], w[k] / (material[k].0 * whole));
+                if o <= 0.0 || o >= 1.0 || held >= 1.0 - 1e-9 || m <= 0.0 {
+                    w[k] *= o;
+                    xi[k] = std::array::from_fn(|a| xi[k][a] + off[a]);
+                    continue;
+                }
+                // Region and fix as slabs of the sample: same side, the lesser; facing, their overlap past the whole;
+                // crossing, the product (the product everywhere gave a held band heat it never reached).
+                let mine: V3 = std::array::from_fn(|a| xi[k][a] - base[a]);
+                let (lo, s_held) = (v3::dot(off, off).sqrt(), (1.0 - held) / K as f64);
+                let align = if lo > 0.0 && s_held > 0.0 { v3::dot(mine, off) / (lo * s_held) } else { 0.0 };
+                let (share, to) = if align > 0.5 {
+                    if held <= o { (held, mine) } else { (o, off) }
+                } else if align < -0.5 {
+                    ((held + o - 1.0).max(0.0), v3::add(mine, off))
+                } else {
+                    (held * o, v3::add(mine, off))
+                };
+                w[k] *= share / held;
+                xi[k] = v3::add(base, to);
+            }
         }
         if let Some(g) = weight {
+            // Borrow across the whole piece as `sample_cell` does, so add and subtract read the same density.
+            let at = if c.frac < 1.0 {
+                let t = c.tape.as_deref().unwrap_or(&s.shape);
+                let xis = &self.st.xis;
+                let all_pts: Vec<V3> = xis.iter().map(|&x| at_xi(ctr, size, x)).collect();
+                let all = self.st.material_pts(t, size, &all_pts, xis, &occupied_spread(t, ctx, &all_pts, xis, size), Some(c.mask));
+                let index = |x: V3| {
+                    let j = x.map(|v| sample_of(v) as usize);
+                    j[0] + K * (j[1] + K * j[2])
+                };
+                centres.iter().zip(&pts).map(|(&x, &p)| all[index(x)].unwrap_or(p)).collect()
+            } else {
+                pts.clone()
+            };
             let mut v = Vec::new();
-            eval_points(g, ctx, &pts, &mut v);
+            eval_points(g, ctx, &at, &mut v);
             w.iter_mut().zip(v).for_each(|(w, g)| *w *= g);
         }
-        on.iter().zip(w).filter(|x| x.1 != 0.0).map(|((fi, x), w)| (*fi, x.1, w)).collect()
+        on.iter().zip(xi).zip(w).filter(|x| x.1 != 0.0).map(|(((fi, _), xi), w)| (*fi, xi, w)).collect()
     }
 
-    /// A cell's material's share of each of its nodes (int N_i over it, in
-    /// `region` and weighed by `weight`, with the slivers it took), and its
-    /// measure.
+    /// int N_i over the cell's material (and slivers it took) in `region`, weighed by `weight`, and its measure.
     pub(super) fn sample_cell(&self, c: &SimCell, region: Option<&RegionSel>, weight: Option<&Tape>) -> ([f64; 8], f64) {
         let Study { s, ctx, ref grid, ref xis, ref full_xi, .. } = *self.st;
         let taken_by = &self.cells.slivers.taken_by;
-        // Cells cut by the shape or by the region boundary need fine samples.
-        let fine = c.frac < 1.0 || region.is_some();
-        let xs = if fine { xis } else { full_xi };
-        let (ctr, size) = place(grid, c);
-        let pts: Vec<V3> = xs.iter().map(|&xi| at_xi(ctr, size, xi)).collect();
-        let (wt, at): (Vec<f64>, Vec<V3>) =
-            if c.frac < 1.0 { occupied(c.tape.as_deref().unwrap_or(&s.shape), ctx, &pts, xs, size).into_iter().unzip() } else { (vec![1.0; pts.len()], xs.clone()) };
-        let mut wt = masked(wt, c.mask);
-        let mut at = at;
-        if let Some(r) = region {
-            // The region's part of each sub-cell, offset as a fix's.
-            for ((w, a), (o, off)) in wt.iter_mut().zip(at.iter_mut()).zip(r.occupied(ctx, &pts, size)) {
-                *w *= o;
-                *a = std::array::from_fn(|k| a[k] + off[k]);
-            }
-        }
-        if let Some(g) = weight {
-            let mut v = Vec::new();
-            eval_points(g, ctx, &pts, &mut v);
-            for (w, g) in wt.iter_mut().zip(v) {
-                *w *= g;
-            }
-        }
-        let dv = size * size * size / pts.len() as f64;
-        let mut nodal = [0.0; 8];
-        let mut total = 0.0;
-        for (xi, w) in at.iter().zip(&wt) {
-            if *w == 0.0 {
-                continue;
-            }
-            total += w * dv;
-            for (k, n) in nodal.iter_mut().enumerate() {
-                *n += w * dv * shape_n(k, *xi);
-            }
-        }
-        // The slivers it took (`taken_by`): their material's share too, on
-        // its nodes, its shape functions carried on to where they lie.
-        for (sl, from) in taken_by.get(&(c.idx, c.level, c.sub)).into_iter().flatten() {
-            let (ctr, size) = place(grid, sl);
-            let pts: Vec<V3> = xis.iter().map(|&xi| at_xi(ctr, size, xi)).collect();
-            let (wt, at): (Vec<f64>, Vec<V3>) = occupied(sl.tape.as_deref().unwrap_or(&s.shape), ctx, &pts, xis, size).into_iter().unzip();
-            let (mut wt, mut at) = (masked(wt, sl.mask), at);
+        let (mut nodal, mut total) = ([0.0; 8], 0.0);
+        let mut sample = |ctr, size, xs: &[V3], tape: Option<&Tape>, mask, from: Option<[i64; 3]>| {
+            let pts: Vec<V3> = xs.iter().map(|&xi| at_xi(ctr, size, xi)).collect();
+            let (wt, mut at, wpts): (Vec<f64>, Vec<V3>, Vec<V3>) = match tape {
+                Some(t) => {
+                    let occ = occupied_spread(t, ctx, &pts, xs, size);
+                    let wpts = if weight.is_some() {
+                        self.st.material_pts(t, size, &pts, xs, &occ, Some(mask)).into_iter().zip(&pts).map(|(q, &p)| q.unwrap_or(p)).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    (occ.iter().map(|o| o.0).collect(), occ.iter().map(|o| o.1).collect(), wpts)
+                }
+                None => (vec![1.0; pts.len()], xs.to_vec(), pts.clone()),
+            };
+            let mut wt = masked(wt, mask);
             if let Some(r) = region {
-                for ((w, a), (o, off)) in wt.iter_mut().zip(at.iter_mut()).zip(r.occupied(ctx, &pts, size)) {
+                for ((w, a), (o, off)) in wt.iter_mut().zip(&mut at).zip(r.occupied(ctx, &pts, size)) {
                     *w *= o;
                     *a = std::array::from_fn(|k| a[k] + off[k]);
                 }
             }
             if let Some(g) = weight {
                 let mut v = Vec::new();
-                eval_points(g, ctx, &pts, &mut v);
+                eval_points(g, ctx, &wpts, &mut v);
                 wt.iter_mut().zip(v).for_each(|(w, g)| *w *= g);
             }
             let dv = size * size * size / pts.len() as f64;
-            for (xi, w) in at.iter().zip(&wt).filter(|x| *x.1 != 0.0) {
+            for (xi, w) in at.into_iter().zip(wt).filter(|(_, w)| *w != 0.0) {
                 total += w * dv;
-                let xi: V3 = std::array::from_fn(|a| xi[a] + 2.0 * from[a] as f64);
+                let xi = from.map_or(xi, |from| std::array::from_fn(|a| xi[a] + 2.0 * from[a] as f64));
                 for (k, n) in nodal.iter_mut().enumerate() {
                     *n += w * dv * shape_n(k, xi);
                 }
             }
+        };
+        let xs = if c.frac < 1.0 || region.is_some() { xis } else { full_xi };
+        let (ctr, size) = place(grid, c);
+        sample(ctr, size, xs, (c.frac < 1.0).then(|| c.tape.as_deref().unwrap_or(&s.shape)), c.mask, None);
+        for (sl, from) in taken_by.get(&(c.idx, c.level, c.sub)).into_iter().flatten() {
+            let (ctr, size) = place(grid, sl);
+            sample(ctr, size, xis, Some(sl.tape.as_deref().unwrap_or(&s.shape)), sl.mask, Some(*from));
         }
         (nodal, total)
     }
 }
 
-/// A moment's component of a force `val` on axis `d` at `p`, added to `m` (elastic alone).
 pub(super) fn add_axis_moment(ndof: usize, m: &mut [f64; 3], p: V3, d: usize, val: f64) {
     if ndof == 3 {
         let mut fv = [0.0; 3];
@@ -174,14 +171,10 @@ pub(super) fn add_axis_moment(ndof: usize, m: &mut [f64; 3], p: V3, d: usize, va
     }
 }
 
-// A fix whose region is material it holds still: not a mirror's (the
-// half of space its part is in: it holds its plane), a film's, a
-// surface's normal alone, or one with motions left free.
 pub(super) fn holds_still(fx: &Fix) -> bool {
     fx.free.is_empty() && fx.film.is_none() && !fx.normal && !matches!(fx.boundary, Boundary::Mirror { .. })
 }
 
-// 7. Load vector: body force and region loads, sampled per cell.
 pub(super) fn loads(model: &Model, sys: &mut System, f: &mut [f64], surf: &mut Surfaces, incomplete: &mut Vec<Incomplete>, dropped: (usize, f64)) -> Result<Loads, SolveError> {
     let s = model.st.s;
     let mut out = Loads {
@@ -200,11 +193,10 @@ pub(super) fn loads(model: &Model, sys: &mut System, f: &mut [f64], surf: &mut S
     }
     out.pressure_error = vec![None; out.applied.len() + s.loads.len()];
     for (li, l) in s.loads.iter().enumerate() {
-        if let Some(pt) = &l.pressure {
-            pressure_load(model, sys, f, surf, incomplete, &mut out, li, l, pt)?;
-            continue;
+        match &l.pressure {
+            Some(pt) => pressure_load(model, sys, f, surf, incomplete, &mut out, li, l, pt)?,
+            None => region_load(model, sys, f, &mut out, li, l, dropped)?,
         }
-        region_load(model, sys, f, &mut out, li, l, dropped)?;
     }
     if !out.timed.is_empty() && s.transient.is_none() {
         return Err("loads that depend on t need a (transient ...) study".into());
@@ -212,7 +204,6 @@ pub(super) fn loads(model: &Model, sys: &mut System, f: &mut [f64], surf: &mut S
     Ok(out)
 }
 
-/// The body's weight (`Setup::body`: density `rho`, gravity `g`).
 fn body_load(model: &Model, sys: &System, f: &mut [f64], out: &mut Loads, rho: &Arc<Tape>, g: &[f64; 3]) {
     let Model { st, cells, mesh, .. } = *model;
     let final_pos = &mesh.final_pos;
@@ -222,7 +213,6 @@ fn body_load(model: &Model, sys: &System, f: &mut [f64], out: &mut Loads, rho: &
     let parts: Vec<([f64; 8], f64)> = sys.cells.par_iter().map(|c| model.sample_cell(c, None, Some(rho))).collect();
     let mut total = [0.0; 3];
     let mut total_m = [0.0; 3];
-    // (the part, its weight at its centre of mass)
     let mut footprint = Gather::new();
     footprint.volume = mesh.volume;
     for (c, (nodal, _)) in sys.cells.iter().zip(&parts) {
@@ -245,7 +235,7 @@ fn body_load(model: &Model, sys: &System, f: &mut [f64], out: &mut Loads, rho: &
     for (i, c) in sys.cells.iter().enumerate() {
         let (ctr, size) = place(grid, c);
         for d in (0..ndof).filter(|&d| g[d] != 0.0) {
-            for (fi, xi, w) in model.held_still(i, d, None, Some(rho)) {
+            for (fi, xi, w) in model.held_still(c, i, d, None, Some(rho)) {
                 for k in 0..8 {
                     f[c.nodes[k] as usize * ndof + d] -= g[d] * w * shape_n(k, xi);
                 }
@@ -254,36 +244,77 @@ fn body_load(model: &Model, sys: &System, f: &mut [f64], out: &mut Loads, rho: &
             }
         }
     }
-    // A sliver still dropped (`slivers_left`) has no cell to weigh on:
-    // what of it a fix holds still is that fix's to carry, as a held
-    // cell's is, and counts in the body's weight. (A bar held over its
-    // first three cells, its sides' cells slivers, read its fix's
-    // reaction 0.11% short of its weight.)
+    // A still-dropped sliver has no cell: what a fix holds of it is that fix's reaction and counts in the body's weight.
     let mut dropped_weight = [0.0; 3];
     let mut dropped_moment = [0.0; 3];
     for sl in slivers_left {
         let (ctr, size) = place(grid, sl);
         let pts: Vec<V3> = xis.iter().map(|&xi| at_xi(ctr, size, xi)).collect();
-        let mut left = masked(occupied(sl.tape.as_deref().unwrap_or(&s.shape), ctx, &pts, xis, size).into_iter().map(|o| o.0).collect(), sl.mask);
+        let tape = sl.tape.as_deref().unwrap_or(&s.shape);
+        let occ = occupied_spread(tape, ctx, &pts, xis, size);
+        // Weight at each sample's material centroid, not its centre (a thin lip's moment read 1.5e-5 over).
+        let at: Vec<V3> = occ.iter().map(|o| at_xi(ctr, size, o.1)).collect();
+        let mut left: Vec<[f64; 3]> = masked(occ.iter().map(|o| o.0).collect(), sl.mask).into_iter().map(|o| [o; 3]).collect();
         let mut density = Vec::new();
-        eval_points(rho, ctx, &pts, &mut density);
+        let solid: Vec<V3> = st.material_pts(tape, size, &pts, xis, &occ, Some(sl.mask)).into_iter().zip(&pts).map(|(q, &p)| q.unwrap_or(p)).collect();
+        eval_points(rho, ctx, &solid, &mut density);
         let dv = size * size * size / pts.len() as f64;
-        for (fi, fx) in s.fixes.iter().enumerate().filter(|(_, fx)| holds_still(fx)) {
-            for (k, (share, _)) in fx.region.occupied(ctx, &pts, size).into_iter().enumerate() {
-                if !(share > 0.0 && left[k] > 0.0) {
+        let mut hang = |fi: usize, k: usize, d: usize, share: f64, held_load: &mut Vec<[f64; 3]>, held_moment: &mut Vec<[f64; 3]>| {
+            let w = g[d] * share * density[k] * dv;
+            held_load[fi][d] += w;
+            dropped_weight[d] += w;
+            add_axis_moment(ndof, &mut held_moment[fi], at[k], d, w);
+            add_axis_moment(ndof, &mut dropped_moment, at[k], d, w);
+        };
+        let of: Vec<usize> = (0..pts.len()).filter(|&k| left[k][0] > 0.0).collect();
+        let (solid_probes, spans) = lip_solid_probes(st, tape, size, &pts, &occ, &at, &of);
+        for (fi, fx) in s.fixes.iter().enumerate().filter(|(_, fx)| !solid_probes.is_empty() && holds_still(fx)) {
+            let hit = fx.region.contains_points(ctx, &solid_probes);
+            for &(k, start, count) in &spans {
+                if count == 0 {
                     continue;
                 }
-                let w = left[k] * share.min(1.0) * density[k] * dv;
-                for d in (0..ndof).filter(|&d| g[d] != 0.0 && fx.dofs[d]) {
-                    held_load[fi][d] += g[d] * w;
-                    dropped_weight[d] += g[d] * w;
-                    add_axis_moment(ndof, &mut held_moment[fi], pts[k], d, g[d] * w);
-                    add_axis_moment(ndof, &mut dropped_moment, pts[k], d, g[d] * w);
+                let share = hit[start..start + count].iter().filter(|&&b| b).count() as f64 / count as f64;
+                if share <= 0.0 {
+                    continue;
                 }
-                // (held on every axis: no other fix's)
-                if (0..ndof).all(|d| fx.dofs[d]) {
-                    left[k] -= left[k] * share.min(1.0);
+                for d in (0..ndof).filter(|&d| fx.dofs[d]) {
+                    let held = left[k][d] * share.min(1.0);
+                    if held <= 0.0 {
+                        continue;
+                    }
+                    left[k][d] -= held;
+                    if g[d] != 0.0 {
+                        hang(fi, k, d, held, held_load, held_moment);
+                    }
                 }
+            }
+        }
+        // The free rest of a lip past holds that wholly hold every cell it touches (`absorb_slivers`) hangs on the nearest.
+        if !(0..pts.len()).any(|k| (0..ndof).any(|d| g[d] != 0.0 && left[k][d] > 0.0)) {
+            continue;
+        }
+        let holder = |i: usize| {
+            let (ctr, size) = place(grid, &cells.classified[i]);
+            let b = cell_box(ctr, size * (1.0 - 1e-9));
+            s.fixes
+                .iter()
+                .position(|fx| holds_still(fx) && (0..ndof).all(|d| fx.dofs[d]) && matches!(&fx.region, RegionSel::Field(rt) if eval_interval(rt, ctx, b, None).hi <= 0.0))
+        };
+        let held_by: Option<Vec<(V3, usize)>> = (-1..=1i64)
+            .flat_map(|z| (-1..=1i64).flat_map(move |y| (-1..=1i64).map(move |x| [x, y, z])))
+            .flat_map(|o| cells.classified_at(st, std::array::from_fn(|a| sl.idx[a] + o[a])))
+            .filter(|&i| touching(sl, &cells.classified[i]))
+            .map(|i| holder(i).map(|fi| (place(grid, &cells.classified[i]).0, fi)))
+            .collect();
+        let Some(held_by) = held_by.filter(|h| !h.is_empty()) else {
+            continue;
+        };
+        for k in 0..pts.len() {
+            let near = |c: &&(V3, usize)| v3::norm(v3::sub(c.0, at[k]));
+            let fi = held_by.iter().min_by(|a, b| near(a).total_cmp(&near(b))).expect("a hold").1;
+            for d in (0..ndof).filter(|&d| g[d] != 0.0 && left[k][d] > 0.0) {
+                hang(fi, k, d, left[k][d], held_load, held_moment);
             }
         }
     }
@@ -295,7 +326,6 @@ fn body_load(model: &Model, sys: &System, f: &mut [f64], out: &mut Loads, rho: &
     }
 }
 
-/// A pressure load `l` (its field `pt`), over the facets of the part's surface.
 #[allow(clippy::too_many_arguments)]
 fn pressure_load(
     model: &Model,
@@ -309,9 +339,9 @@ fn pressure_load(
     pt: &Arc<Tape>,
 ) -> Result<(), SolveError> {
     let Model { st, cells, holds, mesh, .. } = *model;
-    let Study { s, ctx, ndof, h, dims, ref grid, .. } = *st;
+    let Study { s, ctx, ndof, h, ref grid, .. } = *st;
     let Mesh { ref final_pos, ref held_geometry, ref classified_of, .. } = *mesh;
-    let taken = &cells.slivers.taken;
+    let slivers = &cells.slivers;
     let Loads {
         ref mut applied,
         ref mut applied_moments,
@@ -323,21 +353,9 @@ fn pressure_load(
         ref mut footprints,
         ..
     } = *out;
-    // One sample per facet, distributed to its cell's nodes: every
-    // sample's load lands (else load goes missing unevenly and bends
-    // thin shells).
-    // Each facet's share of the region, at the share's centroid.
-    let (pts, samples) = if let Some((facets, points)) = &surf.pressure {
-        (facets, points)
-    } else {
-        let facets = surf.facets.get_or_insert_with(|| st.whole_surface(&surf.split));
-        let points = surf.samples.get_or_insert_with(|| st.sample_faces(facets));
-        (&*facets, &*points)
-    };
+    // Every sample's load must land: load missing unevenly bends thin shells.
     let exact_surface = surf.pressure.is_some();
-    // Clip a planar load region before splitting the facet into
-    // cells and holds. Its partial facets then carry pressure
-    // by the same quadrature as complete facets.
+    let (pts, samples) = surf.sampled(st, exact_surface);
     let domain = std::array::from_fn(|a| interval::I::new(s.lo[a], s.hi[a]));
     let clipped = match &l.region {
         RegionSel::Field(t) if exact_surface => {
@@ -347,15 +365,12 @@ fn pressure_load(
         }
         _ => None,
     };
-    let (pts, mut inside) = match &clipped {
+    let (pts, mut inside) = match clipped.as_deref() {
         Some(facets) => (facets, facets.iter().map(|f| (1.0, f.at)).collect()),
         None => (pts, l.region.on_surface(ctx, pts, samples, h)),
     };
-    // A facet across a rim (its four samples on faces turned more than RIM apart: an end face and
-    // the wall it meets) is no plane of the surface: its pieces, each projected along its normal
-    // onto the surface, pressed where the region holds that point (`rim_pieces`). The facet's own
-    // share and normal put a rim's pressure half across it and short (a tube's end 0.14% short at
-    // 1 mm cells; a region a micron under it, on its own, 35%).
+    // A facet across a rim (samples' normals turned past RIM) is no surface plane: press its pieces projected onto
+    // the surface (`rim_pieces`); its own share and normal put the pressure half across the rim and short.
     let (rims, strips) = if exact_surface {
         (vec![None; pts.len()], vec![Vec::new(); pts.len()])
     } else {
@@ -374,47 +389,70 @@ fn pressure_load(
                 inside[k] = if held > 0.0 { (held / pts[k].area, std::array::from_fn(|a| pieces.iter().map(|p| p.0[a] * p.1).sum::<f64>() / held)) } else { (0.0, pts[k].at) };
             }
         }
-        // A facet the region holds in part has its share already: its edge is no end of the face.
         let whole: Vec<bool> = inside.iter().zip(&rims).map(|(x, r)| x.0 >= 1.0 && r.is_none()).collect();
-        let strips = face_strips(pts, &whole, &s.shape, ctx, &l.region, h);
+        let mut strips = face_strips(pts, &whole, &s.shape, ctx, Some(&l.region), h);
+        let part: Vec<bool> = inside.iter().zip(&rims).map(|(x, r)| x.0 > 0.0 && x.0 < 1.0 && r.is_none()).collect();
+        if matches!(l.region, RegionSel::Field(_)) && part.contains(&true) {
+            for (k, more) in face_strips(pts, &part, &s.shape, ctx, None, h).into_iter().enumerate().filter(|(k, _)| part[*k]) {
+                strips[k] = more;
+            }
+        }
         (rims, strips)
     };
     if inside.iter().all(|x| x.0 <= 0.0) {
-        return Err(format!(
-            "load '{}' (a pressure) touches none of the part's surface (its region and the shape's surface do not meet): give it a region \
-                     that holds the faces it presses",
-            l.name
-        )
-        .into());
+        return Err(SolveError::named(
+            s,
+            NamedMessage::with_subject(
+                "load '",
+                Subject::Load(li),
+                "' (a pressure) touches none of the part's surface (its region and the shape's surface do not meet): give it a region \
+                 that holds the faces it presses",
+            ),
+        ));
     }
     let pos: Vec<V3> = inside.iter().map(|x| x.1).collect();
     let pv = crate::eval::eval_points_par(pt, ctx, &pos);
     let mut total = [0.0; 3];
     let mut total_m = [0.0; 3];
     let finest = sys.cells.iter().map(|c| c.level).max().unwrap_or(0);
+    let cells_at = |i: [i64; 3]| model.cells_at(&sys.cells, i);
+    let land = Landing { slivers, cells: &sys.cells, at: &cells_at, grid, finest };
     let range = eval_interval(pt, ctx, domain, None);
     let mut worst = 0.0;
     let mut unresolved = None;
     let mut dropped_lip_load: Option<(usize, V3, f64)> = None;
-    // A line crossing can fall just off an exactly selected plane.
-    // Where every loaded planar facet is proved inside the region,
-    // its area cannot be an overestimate from sampling the mask.
+    // Area excess is only possible from sampling the mask where some loaded facet isn't proved inside the region.
     let exact_mask = match &l.region {
         RegionSel::Field(t) if exact_surface => Some(t),
         _ => None,
     };
     let mut sampled_mask = exact_mask.is_none();
+    let holder = |p: V3| -> [Option<usize>; 3] {
+        let mut by = [None; 3];
+        for (fi, fx) in s.fixes.iter().enumerate().filter(|(_, fx)| holds_still(fx)) {
+            if (0..ndof.min(3)).all(|d| by[d].is_some() || !fx.dofs[d]) {
+                continue;
+            }
+            let RegionSel::Field(rt) = &fx.region else { continue };
+            if eval::eval_point(rt, ctx, p) <= 0.0 {
+                for d in 0..ndof.min(3) {
+                    if by[d].is_none() && fx.dofs[d] {
+                        by[d] = Some(fi);
+                    }
+                }
+            }
+        }
+        by
+    };
     let mut force_samples = Vec::new();
     let (mut meant, mut lost, mut covered) = (0.0, 0.0, Vec::new());
-    // (each sample it put on the part: where, its pressure, and its force)
     let mut footprint = Gather::new();
     for (i, (fc, (&(reg, q), pr))) in pts.iter().zip(inside.iter().zip(&pv)).enumerate() {
-        let (nrm, w) = (&fc.normal, &fc.area);
+        let (nrm, w) = (fc.normal, fc.area);
         if reg <= 0.0 {
             continue;
         }
-        // Cover the pressure between the quadrature points, even
-        // when all samples of a narrow ridge land on its background.
+        // Bound the pressure over the facet's box, so a narrow ridge between samples still counts.
         let bounds = || {
             std::array::from_fn(|a| {
                 let xs = fc.corners.map(|p| p[a]);
@@ -431,93 +469,81 @@ fn pressure_load(
             0.0
         };
         if *pr != 0.0 && st.cut_face(fc).is_some() {
-            return Err(SolveError::InvalidMirror(format!(
-                "pressure '{}' loads a symmetry cut that is internal to the reflected part. Select only the exposed faces or model the whole part",
-                l.name
-            )));
+            return Err(SolveError::invalid_mirror_named(
+                s,
+                NamedMessage::with_subject(
+                    "pressure '",
+                    Subject::Load(li),
+                    "' loads a symmetry cut that is internal to the reflected part. Select only the exposed faces or model the whole part",
+                ),
+            ));
         }
         if *pr == 0.0 && variation > 0.0 && st.cut_face(fc).is_some() {
-            return Err(format!("cannot establish zero pressure '{}' on an internal mirror face. Select only the exposed faces or refine (res r)", l.name).into());
+            return Err(SolveError::named(
+                s,
+                NamedMessage::with_subject("cannot establish zero pressure '", Subject::Load(li), "' on an internal mirror face. Select only the exposed faces or refine (res r)"),
+            ));
         }
-        // A facet within its cells (`facet_in_cells`): a cell's shape
-        // functions bend at its planes, and a facet's force put whole
-        // at its centre gave the nodes beside the plane it crossed the
-        // wrong shares. They even out along a face and not at its
-        // edges: a 20 x 4 x 4 bar pulled 10 MPa on its end, its sides
-        // 0.2 mm past the planes of 0.3 mm cells, moved the end's
-        // corner 0.067% further than its middle, and three grids
-        // agreed on it to 0.047%. (A facet the load's region ends
-        // within is put on by its share, at the share's centre, as
-        // it was.)
-        let leaf = |p: V3| surface_cell(&sys.cells, &|i| model.cells_at(&sys.cells, i), grid, finest, p, fc.normal, &|_| true).map(|(ci, _)| place(grid, &sys.cells[ci]).1);
-        // (A fix's region is asked on the surface, where a facet's
-        // point lies once carried there: the facet's corners carried
-        // onto it along its normal, and each point by its place among
-        // them. A facet beside an edge lies a little inside the part,
-        // out of a region drawn within a hair of the face.)
-        let on = std::cell::OnceCell::new();
-        let carried = |x: V3| -> V3 {
-            if exact_surface {
-                return x;
+        // Facets are split at cell planes, where shape functions kink. Regions are asked at points carried onto
+        // the surface: a facet beside an edge lies a little inside, out of a region drawn a hair from the face.
+        let carry = carrier(fc, &s.shape, ctx, h);
+        let carried = |x: V3| if exact_surface { x } else { carry(x) };
+        // A facet the region ends within is cut along the region's zero; where cut and share disagree past
+        // SHARE_READ (a region narrower than the cut resolves), the share is kept.
+        let (pieces, edge): (Option<Vec<Facet>>, Vec<Strip>) = match &l.region {
+            _ if rims[i].is_some() => (None, Vec::new()),
+            _ if reg >= 1.0 => (Some(land.in_cells(fc, fc.normal)), strips[i].clone()),
+            RegionSel::Field(rt) => {
+                let on = |x: V3| eval::eval_point(rt, ctx, carried(x));
+                let (mut within, mut without) = (Vec::new(), Vec::new());
+                facet_cut_tape(fc, rt, ctx, &carried, CUT_DEPTH, &mut within, &mut without);
+                let cut: f64 = within.iter().map(|p| p.area).sum();
+                if (cut - w * reg).abs() <= SHARE_READ * w {
+                    let (mut edge, mut off) = (Vec::new(), Vec::new());
+                    strips[i].iter().for_each(|st| st.cut(&on, &mut edge, &mut off));
+                    (Some(within.iter().flat_map(|p| land.in_cells(p, fc.normal)).collect()), edge)
+                } else {
+                    (None, Vec::new())
+                }
             }
-            let on: &Vec<V3> = on.get_or_init(|| onto_surface(&s.shape, ctx, &fc.corners, fc.normal, fc.step.max(1e-9 * h)));
-            let [a, b, c] = fc.corners;
-            let (u, v, w) = (v3::sub(b, a), v3::sub(c, a), v3::sub(x, a));
-            let (uu, uv, vv, wu, wv) = (v3::dot(u, u), v3::dot(u, v), v3::dot(v, v), v3::dot(w, u), v3::dot(w, v));
-            let den = uu * vv - uv * uv;
-            let (p, q) = ((vv * wu - uv * wv) / den, (uu * wv - uv * wu) / den);
-            std::array::from_fn(|k| (1.0 - p - q) * on[0][k] + p * on[1][k] + q * on[2][k])
+            RegionSel::Face { .. } => (None, Vec::new()),
         };
-        let pieces: Option<Vec<Facet>> = (rims[i].is_none() && reg == 1.0).then(|| facet_in_cells(fc, grid.origin, grid.h, &leaf));
-        // A piece on the face of material a fix holds still is that
-        // fix's to carry, as a weight over it is (`held_load`): each
-        // piece cut by each such fix's region. On its cell's nodes
-        // it moved the free material beside it: a 3 x 3 x 3 block
-        // clamped over z < 0.1 and pressed on its side moved 3.2e-4
-        // less than pressed over z > 0.1 alone.
-        let pieces: Option<Vec<(Facet, Option<usize>)>> = pieces.map(|pieces| {
-            let mut free: Vec<Facet> = pieces;
-            let mut out: Vec<(Facet, Option<usize>)> = Vec::new();
+        // Pressure on material a fix holds still is that fix's reaction, tracked per axis so a clamp split over
+        // several fixes holds every axis it names.
+        let mut edge_by: Vec<(Strip, [Option<usize>; 3])> = edge.into_iter().map(|p| (p, [None; 3])).collect();
+        let pieces: Option<Vec<(Facet, [Option<usize>; 3])>> = pieces.map(|pieces| {
+            let mut cur: Vec<(Facet, [Option<usize>; 3])> = pieces.into_iter().map(|p| (p, [None; 3])).collect();
             for (fi, fx) in s.fixes.iter().enumerate().filter(|(_, fx)| holds_still(fx)) {
                 let RegionSel::Field(rt) = &fx.region else { continue };
-                // (its region near the facet at all: by the field's bounds over the facet's box, a step wider)
-                let reach: [interval::I; 3] = std::array::from_fn(|a| {
-                    let xs = fc.corners.map(|p| p[a]);
-                    interval::I::new(xs.into_iter().fold(f64::INFINITY, f64::min) - fc.step, xs.into_iter().fold(f64::NEG_INFINITY, f64::max) + fc.step)
-                });
-                if eval_interval(rt, ctx, reach, None).lo > 0.0 {
+                let needs = |h: &[Option<usize>; 3]| (0..ndof.min(3)).any(|d| h[d].is_none() && fx.dofs[d]);
+                if !cur.iter().any(|(_, h)| needs(h)) && !edge_by.iter().any(|(_, h)| needs(h)) {
                     continue;
                 }
-                let (mut within, mut without) = (Vec::new(), Vec::new());
-                for piece in &free {
-                    facet_cut(piece, &|x| eval::eval_point(rt, ctx, carried(x)), CUT_DEPTH, &mut within, &mut without);
+                if eval_interval(rt, ctx, fc.reach(), None).lo > 0.0 {
+                    continue;
                 }
-                out.extend(within.into_iter().map(|p| (p, Some(fi))));
-                free = without;
+                let on = |x: V3| eval::eval_point(rt, ctx, carried(x));
+                let add = |h: [Option<usize>; 3]| std::array::from_fn(|d| h[d].or_else(|| (d < ndof && fx.dofs[d]).then_some(fi)));
+                cur = split_by_hold(cur, needs, |_, h| add(h), |piece, within, without| facet_cut_tape(piece, rt, ctx, &carried, CUT_DEPTH, within, without));
+                edge_by = split_by_hold(std::mem::take(&mut edge_by), needs, |_, h| add(h), |strip, within, without| strip.cut(&on, within, without));
             }
-            out.extend(free.into_iter().map(|p| (p, None)));
-            out
+            cur
         });
         let area = w * reg;
         let sampled = pr.abs() * area;
         let tol = s.tol.min(1e-8);
         let mut error = variation;
         force_samples.clear();
-        // (each sample's fix, where one holds the material it is on still)
-        let mut held_by: Vec<Option<usize>> = Vec::new();
-        // A coverage cutoff is not a response-error bound. Even
-        // a small invisible ripple can reverse a close claim. For
-        // a full facet within the cutoff, integrate the pressure
-        // to the solve tolerance or leave its response unknown.
+        let mut held_by: Vec<[Option<usize>; 3]> = Vec::new();
+        // A coverage cutoff is no response bound (a tiny ripple can flip a close claim): integrate a covered facet's
+        // pressure to the solve tolerance, or leave its response unknown.
         if let Some(pieces) = &rims[i] {
-            // A rim's pieces, each at its own point on the surface with the pressure there.
             let at: Vec<V3> = pieces.iter().map(|p| p.0).collect();
             let pv = crate::eval::eval_points_par(pt, ctx, &at);
             force_samples.extend(pieces.iter().zip(pv).map(|(p, v)| (p.0, v, p.1)));
         } else if let Some(pieces) = &pieces {
-            // Each piece by the six-point rule, exact for a cell's
-            // shape function on a planar piece within it.
-            let from = |piece: &(Facet, Option<usize>), samples: &mut Vec<(V3, f64, f64)>, held_by: &mut Vec<Option<usize>>, varying: bool| -> bool {
+            // The six-point rule is exact for a cell's shape function on a planar piece within it.
+            let from = |piece: &(Facet, [Option<usize>; 3]), samples: &mut Vec<(V3, f64, f64)>, held_by: &mut Vec<[Option<usize>; 3]>, varying: bool| -> bool {
                 let ok = if varying {
                     integrate_pressure(pt, ctx, &piece.0, tol * pr.abs(), error <= PRESSURE_COVERAGE_LIMIT * sampled, samples)
                 } else {
@@ -528,9 +554,9 @@ fn pressure_load(
                 ok
             };
             if error <= tol * sampled {
-                pieces.iter().for_each(|piece| {
+                for piece in pieces {
                     from(piece, &mut force_samples, &mut held_by, false);
-                });
+                }
             } else if pieces.iter().all(|piece| from(piece, &mut force_samples, &mut held_by, true)) {
                 error = tol * sampled;
             } else {
@@ -541,34 +567,20 @@ fn pressure_load(
         } else {
             force_samples.push((q, *pr, area));
         }
-        // (The facet's own samples: a point of them over a cell
-        // dropped as a sliver goes to the cell the facet's centre
-        // has, as the whole facet did; a rim's or a strip's that no
-        // cell takes is missed, and said.)
+        let placed = held_by.len();
+        held_by.extend(force_samples[placed..].iter().map(|x| holder(x.0)));
+        // The facet's own samples fall back to the facet centre's cell; a rim's or strip's no cell takes is missed.
         let own = if rims[i].is_none() { force_samples.len() } else { 0 };
-        // The face past the mesh's end at its edges (`face_strips`).
-        if !strips[i].is_empty() {
-            let at: Vec<V3> = strips[i].iter().map(|p| p.0).collect();
-            force_samples.extend(strips[i].iter().zip(crate::eval::eval_points_par(pt, ctx, &at)).map(|(p, v)| (p.0, v, p.1)));
+        if !edge_by.is_empty() {
+            let at: Vec<V3> = edge_by.iter().map(|p| p.0.at()).collect();
+            force_samples.extend(edge_by.iter().zip(&at).zip(crate::eval::eval_points_par(pt, ctx, &at)).map(|((p, at), v)| (*at, v, p.0.area())));
+            held_by.extend(edge_by.iter().map(|p| p.1));
         }
         let mut missed = 0.0;
-        let mut landed_area = 0.0;
-        // Each sample presses along the surface's own normal there, on the surface's own area:
-        // a facet's patch dA projects to n_s dA / (n_s . n_f) of the surface. A facet that chamfers
-        // a rim (a curved face meeting a flat one) took its region's share along its own normal,
-        // half across the rim, and on its chord's area, short of the face's: LE1's ellipse took
-        // its 10 MPa 1.8% short in x and 2% in y, and put 0.16 MN along z, where the faces are
-        // not pressed. Where the surface turns too far from the facet the facet's own is kept.
+        // Press along the surface's normal on its own area, dA / (n_s . n_f); a facet chamfering a rim otherwise
+        // loaded short and sideways (LE1 ~2%). Where the surface turns too far, the facet's normal is kept.
         let mut grads = if exact_surface { Vec::new() } else { crate::eval::eval_grads(&s.shape, ctx, &force_samples.iter().map(|x| x.0).collect::<Vec<_>>()) };
-        // (A facet beside a sharp edge lies a little inside the part,
-        // its corners drawn in, and a point of it there is nearer the
-        // other face: the field's normal is that face's, turned too
-        // far, and the facet's own, tilted a hundredth of a radian,
-        // was taken, a hundredth of its force sideways. The surface's
-        // normal is read a little way out along the facet's own
-        // instead, where the facet's face is the nearer. A bar's
-        // pulled end took 7e-4 N sideways of 40, enough to bend 18.6
-        // mm of it: its end's edge read 0.035% too far.)
+        // Beside a sharp edge the field's normal is the other face's: re-read it a little out along the facet's.
         let turned = |g: &[f64; 4]| !v3::direction([g[1], g[2], g[3]]).is_some_and(|n| v3::dot(n, fc.normal) > ON_SURFACE);
         for out in [0.005, 0.02, 0.08] {
             let again: Vec<usize> = (0..grads.len()).filter(|&k| turned(&grads[k])).collect();
@@ -582,69 +594,39 @@ fn pressure_load(
                 }
             }
         }
-        let mut centre: Option<Option<(usize, V3, f64)>> = None;
+        let mut on_cells = land.facet(fc, q);
         for (k, &(p, pressure, patch)) in force_samples.iter().enumerate() {
             let (nrm, patch) = match grads.get(k).and_then(|g| v3::direction([g[1], g[2], g[3]])) {
-                Some(n) if v3::dot(n, *nrm) > ON_SURFACE => (n, patch / v3::dot(n, *nrm)),
-                _ => (*nrm, patch),
+                Some(n) if v3::dot(n, nrm) > ON_SURFACE => (n, patch / v3::dot(n, nrm)),
+                _ => (nrm, patch),
             };
-            let nrm = &nrm;
             let force = pressure.abs() * patch;
             meant += force;
             if force == 0.0 {
-                landed_area += patch;
+                on_cells.area += patch;
                 footprint.press(p, pressure, patch, force);
                 continue;
             }
-            // (on material a fix holds still: that fix's, on the axes it holds)
-            let still = held_by.get(k).copied().flatten();
-            if let Some(fi) = still {
-                for d in (0..ndof.min(3)).filter(|&d| s.fixes[fi].dofs[d]) {
+            let still = held_by.get(k).copied().unwrap_or([None; 3]);
+            for d in 0..ndof.min(3) {
+                if let Some(fi) = still[d] {
                     let component = -pressure * nrm[d] * patch;
                     held_load[fi][d] += component;
                     total[d] += component;
                     add_axis_moment(ndof, &mut held_moment[fi], p, d, component);
                     add_axis_moment(ndof, &mut total_m, p, d, component);
                 }
-                if (0..ndof.min(3)).all(|d| s.fixes[fi].dofs[d]) {
-                    landed_area += patch;
-                    footprint.press(p, pressure, patch, force);
-                    continue;
-                }
             }
-            // (A point on the surface at a corner the cells round may lie in none along the surface's
-            // normal: then along the facet's, as the facet's own sample was found.)
-            let found = surface_cell(&sys.cells, &|i| model.cells_at(&sys.cells, i), grid, finest, p, *nrm, &|_| true)
-                .or_else(|| surface_cell(&sys.cells, &|i| model.cells_at(&sys.cells, i), grid, finest, p, fc.normal, &|_| true))
-                // (over a sliver a cell beside it took: that cell's, at the place carried on)
-                .or_else(|| {
-                    (0..=finest).rev().find_map(|level| {
-                        let n = 1i64 << level;
-                        let size = grid.h / n as f64;
-                        // (the cell just inside the face there, at this size)
-                        let g: [i64; 3] = std::array::from_fn(|a| ((p[a] - 1e-6 * size * fc.normal[a] - grid.origin[a]) / size).floor() as i64);
-                        let (to, _) = taken.get(&(g.map(|v| v.div_euclid(n)), level, g.map(|v| v.rem_euclid(n) as u16)))?;
-                        let ci = model.cells_at(&sys.cells, to.0).find(|&i| sys.cells[i].level == to.1 && sys.cells[i].sub == to.2)?;
-                        let (ctr, size) = place(grid, &sys.cells[ci]);
-                        Some((ci, std::array::from_fn(|a| (p[a] - ctr[a]) * 2.0 / size)))
-                    })
-                })
-                .or_else(|| {
-                    let (ci, xi, size) = (k < own)
-                        .then(|| {
-                            *centre.get_or_insert_with(|| {
-                                surface_cell(&sys.cells, &|i| model.cells_at(&sys.cells, i), grid, finest, q, fc.normal, &|_| true)
-                                    .map(|(ci, xi)| (ci, xi, place(grid, &sys.cells[ci]).1))
-                            })
-                        })
-                        .flatten()?;
-                    Some((ci, std::array::from_fn(|a| xi[a] + (p[a] - q[a]) * 2.0 / size)))
-                });
-            let Some((ci, xi)) = found else {
+            if (0..ndof.min(3)).all(|d| still[d].is_some()) {
+                on_cells.area += patch;
+                footprint.press(p, pressure, patch, force);
+                continue;
+            }
+            // At a corner the cells round, a point may land in none along the surface normal: `land` retries along the facet's.
+            let Some((ci, xi)) = on_cells.land(p, nrm, patch, k < own) else {
                 missed += force;
                 continue;
             };
-            landed_area += patch;
             footprint.press(p, pressure, patch, force);
             landed[li].push((ci, force));
             if dropped_lip_load.is_none()
@@ -652,7 +634,7 @@ fn pressure_load(
                 && let Some(g) = held_geometry[ci].as_deref()
             {
                 let at = if k < own && pieces.is_some() { carried(p) } else { p };
-                for d in (0..ndof.min(3)).filter(|&d| !still.is_some_and(|fi| s.fixes[fi].dofs[d]) && nrm[d].abs() > 1e-6 && g.2[d] && g.1[d][0] == 0.0) {
+                for d in (0..ndof.min(3)).filter(|&d| still[d].is_none() && nrm[d].abs() > 1e-6 && g.2[d] && g.1[d][0] == 0.0) {
                     if let Some(fi) = holds.held_free_at(st, classified_of[ci], d, at) {
                         dropped_lip_load = Some((fi, at, place(grid, &sys.cells[ci]).1));
                         break;
@@ -660,7 +642,7 @@ fn pressure_load(
                 }
             }
             let c = &sys.cells[ci];
-            for d in (0..ndof.min(3)).filter(|&d| !still.is_some_and(|fi| s.fixes[fi].dofs[d])) {
+            for d in (0..ndof.min(3)).filter(|&d| still[d].is_none()) {
                 let component = -pressure * nrm[d] * patch;
                 for k in 0..8 {
                     let v = shape_n(k, xi) * component;
@@ -671,9 +653,7 @@ fn pressure_load(
             }
         }
         lost += missed;
-        if landed_area > 0.0 {
-            covered.push((*fc, landed_area / w));
-        }
+        covered.extend(on_cells.covered());
         let fraction = if error + missed == 0.0 {
             0.0
         } else if sampled > 0.0 {
@@ -681,9 +661,7 @@ fn pressure_load(
         } else {
             f64::INFINITY
         };
-        if fraction > worst {
-            worst = fraction;
-        }
+        worst = f64::max(worst, fraction);
         if (missed > 0.0 || error > tol * sampled) && s.modes == 0 && unresolved.as_ref().is_none_or(|(old, _)| fraction > *old) {
             unresolved = Some((fraction, Incomplete::Pressure { applied: applied.len(), at: q, lost: missed, variation: error, meant: sampled }));
         }
@@ -693,31 +671,27 @@ fn pressure_load(
     if let Some((fi, at, size)) = dropped_lip_load
         && !incomplete.iter().any(|e| matches!(e, Incomplete::Held(_)))
     {
-        incomplete.push(Incomplete::Held(format!(
-                    "fix '{}' drops or absorbs free material under {}% of a cell near {:?} mm, and load '{}' acts on it: the cells cannot carry what it puts there, so the study is not settled. To settle it, write the hold's region out to the part's face, or refine (res r) to at least {:.4} mm",
-                    s.fixes[fi].name,
-                    100.0 * MIN_FRACTION,
-                    at.map(|v| (v * 1000.0).round() / 1000.0),
-                    l.name,
-                    0.5 * size
-                )));
+        incomplete.push(Incomplete::Held(HeldIssue::AbsorbedActed {
+            fix: fi,
+            at: at.map(|v| (v * 1000.0).round() / 1000.0),
+            by: Actor::Load { index: li, heat: false },
+            refine: 0.5 * size,
+        }));
     }
     if lost > 1e-3 * meant {
-        pressure_lost.push((l.name.clone(), lost, meant));
+        pressure_lost.push((li, lost, meant));
     }
-    let mut measure = SurfaceMeasure::of(&l.name, "load", &covered, surface_measure(&s.shape, ctx, grid, dims, &sys.cells, &surf.split, &l.region, s.lo), grid);
+    let measure = surf.measure(st, &sys.cells, &l.name, "load", Subject::Load(li), &covered, &l.region);
     if !sampled_mask {
         measure.excess = 0.0;
     }
     measure.unused_pressure = s.modes > 0 || (range.lo == 0.0 && range.hi == 0.0);
-    surf.measures.push(measure);
     applied.push((l.name.clone(), total));
     applied_moments.push(total_m);
     footprints.push(footprint.footprint((s.lo, s.hi)));
     Ok(())
 }
 
-/// A load `l` over a region: a force, a torque, a source, or one varying in time.
 fn region_load(model: &Model, sys: &System, f: &mut [f64], out: &mut Loads, li: usize, l: &Load, (dropped_cells, dropped_volume): (usize, f64)) -> Result<(), SolveError> {
     let Model { st, cells, mesh, .. } = *model;
     let Mesh { ref final_pos, nn, .. } = *mesh;
@@ -728,7 +702,6 @@ fn region_load(model: &Model, sys: &System, f: &mut [f64], out: &mut Loads, li: 
         .cells
         .par_iter()
         .map(|c| {
-            // (its own cell, or a sliver's it took)
             let reached =
                 st.region_overlaps(&l.region, c.idx) || taken_by.get(&(c.idx, c.level, c.sub)).is_some_and(|v| v.iter().any(|(sl, _)| st.region_overlaps(&l.region, sl.idx)));
             reached.then(|| model.sample_cell(c, Some(&l.region), None))
@@ -737,31 +710,37 @@ fn region_load(model: &Model, sys: &System, f: &mut [f64], out: &mut Loads, li: 
     let vol: f64 = parts.iter().flatten().map(|p| p.1).sum();
     if vol <= 0.0 {
         if dropped_cells > 0 {
-            return Err(format!(
-                "load '{}' region holds no material joined to a support: {dropped_cells} cells ({:.4} mm3) joined to no fix were dropped as \
-                     floating, and the load lies on none of the rest (a part parted from the one held: a pin in a clearance hole, a gap the \
-                     cells part). Join it to the held part with material, or hold it",
-                l.name, dropped_volume
-            )
-            .into());
+            return Err(SolveError::named(
+                s,
+                NamedMessage::with_subject(
+                    "load '",
+                    Subject::Load(li),
+                    format!(
+                        "' region holds no material joined to a support: {dropped_cells} cells ({dropped_volume:.4} mm3) joined to no fix were dropped as \
+                         floating, and the load lies on none of the rest (a part parted from the one held: a pin in a clearance hole, a gap the \
+                         cells part). Join it to the held part with material, or hold it"
+                    ),
+                ),
+            ));
         }
-        // Cells its bounds cannot rule out, none of whose samples lies in it: a region smaller than
-        // the samples, not one without material (a 0.1 mm cube read on 2 mm cells, as the cells fell).
         let near = parts.iter().flatten().count();
         if near > 0 {
-            return Err(format!(
-                "load '{}' region lies in {near} cells but on none of their samples ({K} a side, {} mm apart on cells of {} mm): it is smaller \
-                     than the cells can see where they fall. Refine (res r) until a sample lies in it, or give the region the size of what presses there",
-                l.name,
-                h / K as f64,
-                h
-            )
-            .into());
+            return Err(SolveError::named(
+                s,
+                NamedMessage::with_subject(
+                    "load '",
+                    Subject::Load(li),
+                    format!(
+                        "' region lies in {near} cells but on none of their samples ({K} a side, {} mm apart on cells of {h} mm): it is smaller \
+                         than the cells can see where they fall. Refine (res r) until a sample lies in it, or give the region the size of what presses there",
+                        h / K as f64
+                    ),
+                ),
+            ));
         }
-        return Err(format!("load '{}' region contains no material", l.name).into());
+        return Err(SolveError::named(s, NamedMessage::with_subject("load '", Subject::Load(li), "' region contains no material")));
     }
     landed[li] = parts.iter().enumerate().filter_map(|(ci, p)| p.as_ref().map(|p| (ci, p.1))).filter(|p| p.1 > 0.0).collect();
-    // Its material: the cells it lands in, and its centroid, where its force acts (its moment's arm).
     let mut footprint = Gather::new();
     for (c, p) in sys.cells.iter().zip(&parts) {
         let Some((nodal, v)) = p.as_ref().filter(|p| p.1 > 0.0) else { continue };
@@ -774,8 +753,6 @@ fn region_load(model: &Model, sys: &System, f: &mut [f64], out: &mut Loads, li: 
     }
     footprints.push(footprint.footprint((s.lo, s.hi)));
     if let Some(tq) = l.torque {
-        // The region's material as weighted nodes, and the forces of a
-        // turn of it that make the torque (`torque_forces`).
         let mut wn = vec![0.0; nn];
         for (c, p) in sys.cells.iter().zip(&parts) {
             let Some((nodal, _)) = p else { continue };
@@ -784,12 +761,30 @@ fn region_load(model: &Model, sys: &System, f: &mut [f64], out: &mut Loads, li: 
             }
         }
         let nodes: Vec<(u32, f64)> = (0..nn as u32).map(|n| (n, wn[n as usize])).filter(|n| n.1 != 0.0).collect();
+        let (centre, omega) = torque_turn(&nodes, |n| final_pos[n as usize], tq);
+        let turn = |n: usize| v3::cross(omega, v3::sub(final_pos[n], centre));
         let mut total_m = [0.0; 3];
-        for (&(n, _), fv) in nodes.iter().zip(torque_forces(&nodes, |n| final_pos[n as usize], tq)) {
-            let pos = final_pos[n as usize];
+        for &(n, w) in &nodes {
+            let (pos, fv) = (final_pos[n as usize], v3::scale(turn(n as usize), w));
             for d in 0..3 {
                 f[n as usize * ndof + d] += fv[d];
                 add_axis_moment(ndof, &mut total_m, pos, d, fv[d]);
+            }
+        }
+        for (i, (c, p)) in sys.cells.iter().zip(&parts).enumerate() {
+            if p.is_none() {
+                continue;
+            }
+            for d in 0..3 {
+                for (fi, xi, w) in model.held_still(c, i, d, Some(&l.region), None) {
+                    for k in 0..8 {
+                        let n = c.nodes[k] as usize;
+                        let v = turn(n)[d] * w * shape_n(k, xi);
+                        f[n * ndof + d] -= v;
+                        held_load[fi][d] += v;
+                        add_axis_moment(ndof, &mut held_moment[fi], final_pos[n], d, v);
+                    }
+                }
             }
         }
         applied.push((l.name.clone(), [0.0; 3]));
@@ -798,14 +793,21 @@ fn region_load(model: &Model, sys: &System, f: &mut [f64], out: &mut Loads, li: 
     }
     if l.total_t.is_some() {
         let mut unit = vec![0.0; nn];
-        for (c, p) in sys.cells.iter().zip(&parts) {
+        let mut held = vec![0.0; s.fixes.len()];
+        for (i, (c, p)) in sys.cells.iter().zip(&parts).enumerate() {
             let Some((nodal, _)) = p else { continue };
             for k in 0..8 {
                 unit[c.nodes[k] as usize] += nodal[k] / vol;
             }
+            for (fi, xi, w) in model.held_still(c, i, 0, Some(&l.region), None) {
+                for k in 0..8 {
+                    unit[c.nodes[k] as usize] -= w / vol * shape_n(k, xi);
+                }
+                held[fi] += w / vol;
+            }
         }
         sys.fold(&mut unit, 1);
-        timed.push((li, unit));
+        timed.push((li, unit, held));
         applied.push((l.name.clone(), [0.0; 3]));
         applied_moments.push([0.0; 3]);
         return Ok(());
@@ -823,7 +825,7 @@ fn region_load(model: &Model, sys: &System, f: &mut [f64], out: &mut Loads, li: 
             }
         }
         for d in (0..ndof).filter(|&d| l.total[d] != 0.0) {
-            for (fi, xi, w) in model.held_still(i, d, Some(&l.region), None) {
+            for (fi, xi, w) in model.held_still(c, i, d, Some(&l.region), None) {
                 for k in 0..8 {
                     f[c.nodes[k] as usize * ndof + d] -= l.total[d] * w / vol * shape_n(k, xi);
                 }
@@ -835,4 +837,156 @@ fn region_load(model: &Model, sys: &System, f: &mut [f64], out: &mut Loads, li: 
     applied.push((l.name.clone(), l.total));
     applied_moments.push(total_m);
     Ok(())
+}
+
+/// Probes strictly in solid (`tape <= 0`) over each sample's spread box, else its own solid point, so a hold
+/// wholly in air takes none of a dropped lip's weight. Returns the probes and (sample, start, count) spans.
+fn lip_solid_probes(st: &Study, tape: &Tape, size: f64, pts: &[V3], occ: &[(f64, V3, crate::occupancy::Cov)], at: &[V3], of: &[usize]) -> (Vec<V3>, Vec<(usize, usize, usize)>) {
+    let reach: Vec<V3> = of.iter().map(|&k| std::array::from_fn(|a| (3.0 * occ[k].2[a].max(0.0)).sqrt() * 0.5 * size)).collect();
+    let thirds: Vec<V3> = of
+        .iter()
+        .zip(&reach)
+        .flat_map(|(&k, e)| {
+            let c = at[k];
+            (0..27).map(move |j| std::array::from_fn(|a| c[a] + ([j % 3, j / 3 % 3, j / 9][a] as f64 - 1.0) * 2.0 / 3.0 * e[a]))
+        })
+        .collect();
+    let mut sv = Vec::new();
+    eval_points(tape, st.ctx, &thirds, &mut sv);
+    let own_solid = st.solid_sample_pts(tape, size, pts, occ);
+    let mut solid_probes = Vec::with_capacity(thirds.len());
+    let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(of.len());
+    for (m, &k) in of.iter().enumerate() {
+        let start = solid_probes.len();
+        for j in m * 27..(m + 1) * 27 {
+            if sv[j] <= 0.0 {
+                solid_probes.push(thirds[j]);
+            }
+        }
+        if solid_probes.len() == start
+            && let Some(p) = own_solid[k]
+        {
+            solid_probes.push(p);
+        }
+        spans.push((k, start, solid_probes.len() - start));
+    }
+    (solid_probes, spans)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::Ctx;
+    use crate::solve::study::Study;
+    use crate::{Physics, Setup};
+    use ink_core::graph::{Graph, Var};
+
+    #[test]
+    fn oblique_guide_in_air_takes_no_dropped_lip_weight() {
+        // Solid x + y <= 0.12; the spread box reaches x + y ~ 0.145, so a guide over x + y >= 0.135 must hit no probe.
+        let ctx = Ctx::new(0.0, Vec::new());
+        let mut g = Graph::new();
+        let [x, y] = [Var::X, Var::Y].map(|v| g.var(v));
+        let sum = g.add(x, y);
+        let c12 = g.constant(0.12);
+        let solid = g.sub(sum, c12);
+        let shape = Arc::new(Tape::new(&g, solid));
+        let one_n = g.constant(1.0);
+        let one = Arc::new(Tape::new(&g, one_n));
+
+        let mut gg = Graph::new();
+        let [gx, gy] = [Var::X, Var::Y].map(|v| gg.var(v));
+        let gsum = gg.add(gx, gy);
+        let c135 = gg.constant(0.135);
+        let gdiff = gg.sub(c135, gsum);
+        let guide = RegionSel::Field(Arc::new(Tape::new(&gg, gdiff)));
+
+        let setup = Setup {
+            physics: Physics::Heat,
+            shape: shape.clone(),
+            coef: one,
+            coef_const: Some(1.0),
+            nu: None,
+            strength: None,
+            body: None,
+            fixes: Vec::new(),
+            loads: Vec::new(),
+            lo: [0.0; 3],
+            hi: [4.0; 3],
+            h: 4.0,
+            pressure_grid: 4.0,
+            tol: 1e-9,
+            support_margin: 0.0,
+            modes: 0,
+            density: None,
+            transient: None,
+            split_as: None,
+            both_ways: false,
+        };
+        let st = Study::new(&setup, &ctx).expect("study");
+        let (ctr, size) = ([2.0; 3], 4.0);
+        let pts: Vec<V3> = st.xis.iter().map(|&xi| at_xi(ctr, size, xi)).collect();
+        let occ = occupied_spread(&shape, &ctx, &pts, &st.xis, size);
+        let at: Vec<V3> = occ.iter().map(|o| at_xi(ctr, size, o.1)).collect();
+        let of: Vec<usize> = (0..pts.len()).filter(|&k| occ[k].0 > 0.0).collect();
+        assert!(!of.is_empty());
+        let (probes, spans) = lip_solid_probes(&st, &shape, size, &pts, &occ, &at, &of);
+        assert!(!probes.is_empty());
+        let hit = guide.contains_points(&ctx, &probes);
+        for &(_, start, count) in &spans {
+            assert!(hit[start..start + count].iter().all(|&b| !b), "oblique air guide must not hit any solid lip probe");
+        }
+    }
+
+    #[test]
+    fn held_still_borrows_density_from_whole_piece_matching_sample_cell() {
+        // Sample 0 (x = 0.5, air) must borrow solid sample 1's point across the piece: density 10 (solid), not 999 (air).
+        let ctx = Ctx::new(0.0, Vec::new());
+        let mut g = Graph::new();
+        let x = g.var(Var::X);
+        let c11 = g.constant(1.1);
+        let shape_n = g.sub(c11, x);
+        let shape = Arc::new(Tape::new(&g, shape_n));
+        let past = g.sub(x, c11);
+        let (air, solid) = (g.constant(999.0), g.constant(10.0));
+        let rho_n = g.select(past, air, solid);
+        let rho = Arc::new(Tape::new(&g, rho_n));
+        let one_n = g.constant(1.0);
+        let one = Arc::new(Tape::new(&g, one_n));
+
+        let setup = Setup {
+            physics: Physics::Heat,
+            shape: shape.clone(),
+            coef: one,
+            coef_const: Some(1.0),
+            nu: None,
+            strength: None,
+            body: None,
+            fixes: Vec::new(),
+            loads: Vec::new(),
+            lo: [0.0; 3],
+            hi: [4.0; 3],
+            h: 4.0,
+            pressure_grid: 4.0,
+            tol: 1e-9,
+            support_margin: 0.0,
+            modes: 0,
+            density: Some(rho.clone()),
+            transient: None,
+            split_as: None,
+            both_ways: false,
+        };
+        let st = Study::new(&setup, &ctx).expect("study");
+        let (ctr, size) = ([2.0; 3], 4.0);
+        let all_pts: Vec<V3> = st.xis.iter().map(|&xi| at_xi(ctr, size, xi)).collect();
+        let mut occ = occupied_spread(&shape, &ctx, &all_pts, &st.xis, size);
+        occ[0] = (0.2, st.xis[0], [0.0; 6]);
+        let whole = st.material_pts(&shape, size, &all_pts, &st.xis, &occ, Some(0b11));
+        let held_only = st.material_pts(&shape, size, &[all_pts[0]], &[st.xis[0]], &[occ[0]], None);
+        assert!(held_only[0].is_none(), "held-only search has no solid donor");
+        assert!(whole[0].is_some(), "whole-piece search borrows free sample 1's solid point");
+        let mut v_whole = Vec::new();
+        eval_points(&rho, &ctx, &[whole[0].unwrap()], &mut v_whole);
+        assert!((v_whole[0] - 10.0).abs() < 1e-12, "expected solid density 10, got {}", v_whole[0]);
+    }
 }

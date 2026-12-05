@@ -1,5 +1,3 @@
-//! Reads dynamics forms and registers the providers and claims they request.
-
 use crate::effort::{Effort, RMS_USAGE, Rmsing};
 use crate::loads::{LOAD_USAGE, Load, loads_not_applied, read_load};
 use crate::providers::Shared;
@@ -14,10 +12,8 @@ use ink_lang::view::ModelView;
 use ink_lang::{AssertDef, Claim, Cmp, Doc, Form, InkError, Package, ParamProvider, Quantity, Reader, Refused, Value, Xf};
 use std::sync::{Arc, OnceLock};
 
-/// `(gravity gx gy gz)`: the world's gravity, m/s^2; the file run's alone.
 pub struct Gravity {
     pub g: [f64; 3],
-    /// Written in the file run, not an import.
     pub run: bool,
     at: Sexp,
 }
@@ -31,12 +27,10 @@ impl Form for Gravity {
 const USAGE: &str = "(gravity gx gy gz): the world's gravity in m/s2, once, in the file run, e.g. (gravity 0 0 -9.81m/s2) for z up: an \
     effort, a reaction and every load the model works out need it, and a joint's (effort-limits LO HI) is claimed only with it";
 
-/// The run file's gravity (m/s^2), if it declares one.
 pub fn gravity(doc: &Doc) -> Option<[f64; 3]> {
     doc.forms::<Gravity>().find(|g| g.run).map(|g| g.g)
 }
 
-/// The error for a file without gravity, for an answer that needs it.
 pub fn no_gravity() -> InkError {
     InkError {
         hint: Some(USAGE.into()),
@@ -53,7 +47,6 @@ const SUPPORTS_USAGE: &str = "(supports PATH S ...): the parts S (instance paths
     support; a support touches what it holds. At the top \
     level, paths from root ((supports root/h/motor/rotor root/h/ba root/h/bb)); in an assembly, its own instances' ((supports motor/rotor ba bb))";
 
-/// `(supports PATH S ...)` at the top level: named by its path.
 struct Supports {
     path: String,
 }
@@ -64,22 +57,16 @@ impl Form for Supports {
     }
 }
 
-/// `(supports PATH S ...)` in an assembly: its paths as that assembly's instances'.
 struct AssemblySupports {
     path: String,
     by: Vec<String>,
 }
 
-/// `(head item ...)`, written where `at` is.
 fn listed(at: &Sexp, head: &str, items: &[Sexp]) -> Sexp {
     let sym = Sexp { k: ink_lang::sexp::SK::Sym(head.into()), line: at.line, col: at.col };
     Sexp { k: ink_lang::sexp::SK::List(std::iter::once(sym).chain(items.iter().cloned()).collect::<Vec<_>>().into()), line: at.line, col: at.col }
 }
 
-/// `(reaction PATH [FRAME])` in an expression: its six numbers, provided
-/// at each moment, and the frame they are in (None: PATH's own); or
-/// `(reaction PATH (by S ...))`, six for each support S, each in the frame
-/// its share is in (None: its placement).
 struct Want {
     path: String,
     frame: Option<Xf>,
@@ -87,7 +74,6 @@ struct Want {
     owns: Vec<usize>,
     run: bool,
     at: Sexp,
-    /// Said by `(supports ...)`, read by no expression: the division is named, its shares facts for ratings.
     named: bool,
 }
 
@@ -103,8 +89,6 @@ const REACTION_USAGE: &str = "(reaction PATH [FRAME]): what the rest of the mode
     (reaction PATH (by S ...)): its share each support S carries (a placed part whose record's load-ratings say what it carries, a bearing, a \
     carriage, at the frame its model declares, load), (vec W ...), each W in S's load frame about its origin, or in F where S is written (S F)";
 
-/// `(tension A B)` in an expression: the params it is provided as, the
-/// tension of each line of the coupling relating A and B at each moment.
 struct Pull {
     a: String,
     b: String,
@@ -123,8 +107,6 @@ const TENSION_USAGE: &str = "(tension A B): the tension of each line of the coup
     (vec T ...) in its lines' order (a belt's two spans, a gear's two flanks, a screw's push and pull): their relation's (couple ...), as std's \
     belt-drive, chain-drive, belt-span, gear-mesh, bevel-mesh, rack-mesh and lead-screw give one; its root assembly placed above";
 
-/// `(effort-rms PATH)` in an expression: the param it is provided as, the
-/// RMS over the file's span of the effort of the actuator PATH.
 struct Rms {
     path: String,
     owns: usize,
@@ -138,12 +120,10 @@ impl Form for Rms {
     }
 }
 
-/// Whether `path` names an instance `items` place.
 fn placed(items: &[ink_lang::Item], path: &str) -> bool {
     items.iter().any(|it| it.links.iter().any(|l| l.path == path))
 }
 
-/// The actuators placed under `root`, by instance path, with their joints.
 fn actuators(items: &[ink_lang::Item]) -> Vec<(String, ink_lang::Joint)> {
     let mut out: Vec<(String, ink_lang::Joint)> = Vec::new();
     for l in items.iter().flat_map(|it| &it.links) {
@@ -156,8 +136,6 @@ fn actuators(items: &[ink_lang::Item]) -> Vec<(String, ink_lang::Joint)> {
     out
 }
 
-/// The effort claims a file without gravity makes none of: each actuator
-/// under its root assembly, `effort-limits:PATH`.
 pub fn not_checked(doc: &mut Doc) -> Vec<String> {
     Dynamics.unchecked_claims(doc).unwrap_or_default().into_iter().map(|c| c.name).collect()
 }
@@ -165,8 +143,53 @@ pub fn not_checked(doc: &mut Doc) -> Vec<String> {
 const EFFORT_CLAIM: &str =
     "lo <= effort <= hi, the effort the actuator supplies along its motion (inverse dynamics of the bodies it moves), as value = min(effort - lo, hi - effort) >= 0";
 
-/// Why `not_checked` claims are not made.
 pub const NOT_CHECKED: &str = "the file declares no (gravity gx gy gz), so its actuators' effort-limits claims are not made: add one (z up: (gravity 0 0 -9.81m/s2))";
+
+fn unplaced(doc: &Doc) -> Vec<(String, String, String)> {
+    use std::collections::HashSet;
+    let definition = |a: &ink_lang::Assembly| a.of.clone().unwrap_or_else(|| a.name.clone());
+    let mut reached: HashSet<String> = HashSet::new();
+    let mut under = vec!["root".to_owned()];
+    while let Some(name) = under.pop() {
+        let Some(a) = doc.assembly(&name).filter(|_| reached.insert(name.clone())) else { continue };
+        under.extend(a.instances.iter().map(|i| i.child.clone()));
+    }
+    let defined: HashSet<String> = reached.iter().filter_map(|n| doc.assembly(n)).map(definition).collect();
+    let own = || doc.assemblies.iter().filter(|a| a.scope().file == 1);
+    let mut beside: HashSet<&str> = HashSet::new();
+    let mut spare: HashSet<&str> = HashSet::new();
+    let mut todo: Vec<&ink_lang::Assembly> = own().filter(|a| a.of.is_none() && !reached.contains(&a.name) && !defined.contains(&a.name)).collect();
+    while let Some(a) = todo.pop() {
+        if !spare.insert(a.name.as_str()) {
+            continue;
+        }
+        for i in &a.instances {
+            beside.insert(i.child.as_str());
+            todo.extend(doc.assembly(&i.child).filter(|c| !reached.contains(&c.name)));
+        }
+    }
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    for a in own() {
+        let listed = match &a.of {
+            None if !reached.contains(&a.name) && (!defined.contains(&a.name) || beside.contains(a.name.as_str())) => a.name.clone(),
+            Some(of) if !reached.contains(&a.name) && beside.contains(a.name.as_str()) => {
+                if defined.contains(of) {
+                    a.name.clone()
+                } else {
+                    of.clone()
+                }
+            }
+            _ => continue,
+        };
+        for i in &a.instances {
+            let Some(limit) = i.joint.as_ref().and_then(joint::effort).filter(|l| l.claimed) else { continue };
+            if !out.iter().any(|r| (&r.0, &r.1) == (&listed, &i.name)) {
+                out.push((listed.clone(), i.name.clone(), limit.declared_at));
+            }
+        }
+    }
+    out
+}
 
 impl Package for Dynamics {
     fn name(&self) -> &'static str {
@@ -175,6 +198,10 @@ impl Package for Dynamics {
 
     fn forms(&self) -> &'static [&'static str] {
         &["gravity", "load", "command", "supports", "springs"]
+    }
+
+    fn code(&self) -> Option<u128> {
+        Some(crate::code())
     }
 
     fn commands(&self) -> &'static [ink_lang::command::Command] {
@@ -193,15 +220,11 @@ impl Package for Dynamics {
         &["couple"]
     }
 
-    /// `(load NAME PATH ...)` in an assembly (clause.rs), `(effort-limits
-    /// LO HI)` and `(stiffness K)` on a joint (joint.rs), `(couple ...)` in
-    /// a relation (coupling.rs).
     fn clause(&self, r: &mut Reader, c: &Sexp, head: &str, args: &[Sexp]) -> R<Arc<dyn std::any::Any + Send + Sync>> {
         match head {
             "couple" => coupling::read(r, c, args),
             "effort-limits" | "actuator" | "stiffness" => joint::read(r, c, head, args),
             "supports" => {
-                // In an assembly: its instance paths, made whole where the assembly is placed (finish).
                 let [path, by @ ..] = args else { return Err(r.err_hint(c, "bad supports", Some(SUPPORTS_USAGE.into()))) };
                 if by.is_empty() {
                     return Err(r.err_hint(c, "supports names the parts that hold it", Some(SUPPORTS_USAGE.into())));
@@ -214,13 +237,17 @@ impl Package for Dynamics {
         }
     }
 
-    /// What the design applies and how it says it is held, for `ink check`: its gravity, each load (the file's
-    /// and its assemblies'), in the world's axes at the view's moment, and each reaction it divides among supports.
     fn check(&self, s: &mut ModelView) -> serde_json::Map<String, serde_json::Value> {
         use serde_json::json;
         let mut out = serde_json::Map::new();
+        let unplaced = unplaced(&s.doc);
+        if !unplaced.is_empty() {
+            out.insert(
+                "effort_limits_not_placed".into(),
+                json!(unplaced.iter().map(|(assembly, instance, at)| json!({"assembly": assembly, "instance": instance, "declared_at": at})).collect::<Vec<_>>()),
+            );
+        }
         let at = |s: &ModelView, v: &[NodeId; 3]| json!(v.map(|n| s.doc.scalar(n, &s.ctx)));
-        // The file's own: an imported file's top-level load is on that file's root, and is no load of this design.
         let mut loads: Vec<serde_json::Value> = (s.doc.forms::<Load>().filter(|l| l.run))
             .map(|l| json!({"name": l.name, "on": l.path, "force_N": at(s, &l.force), "torque_Nmm": at(s, &l.torque), "line": l.form.line}))
             .collect();
@@ -266,8 +293,6 @@ impl Package for Dynamics {
         &["reaction", "tension", "effort-rms", "simulate", "following-error"]
     }
 
-    /// `(reaction PATH [FRAME])`: six params this package provides at each
-    /// moment, their frame kept for the provider made once the file is read.
     fn value(&self, r: &mut Reader, e: &Sexp, head: &str, args: &[Sexp]) -> R<Value> {
         if head == "simulate" {
             let (x0, v0) = match args {
@@ -288,9 +313,6 @@ impl Package for Dynamics {
             let index = r.forms::<Simulated>().len();
             let run = run_of(r);
             let (owns, field) = taylor(r, &format!("simulated #{}", index + 1));
-            // Plus its coordinate's own param (0 here): passed as an
-            // argument, the def is that coordinate, so a solve or placement
-            // reading it moves along it (its bodies weigh on it).
             let field = r.as_coordinate(field, &format!("coordinate of simulation #{}", index + 1));
             let speed = r.graph().diff(field, Var::T);
             r.keep("dynamics", "simulate", e, Arc::new(Simulated { field, speed, owns, line: e.line, x0, v0, run, index }))?;
@@ -298,7 +320,6 @@ impl Package for Dynamics {
         }
         if head == "following-error" {
             let [p] = args else { return Err(r.err_hint(e, "bad following-error", Some(FOLLOWING_USAGE.into()))) };
-            // A deviation from the written motion is a spring's: without (springs) there is none to read.
             if !springs_said(r) && r.in_file_run() {
                 return Err(r.err_hint(
                     e,
@@ -308,8 +329,7 @@ impl Package for Dynamics {
                 ));
             }
             let path = r.name(p)?;
-            let n = r.forms::<Following>().into_iter().filter(|f| f.path == path).count();
-            let again = if n == 0 { String::new() } else { format!("#{}", n + 1) };
+            let again = nth(r.forms::<Following>().into_iter().filter(|f| f.path == path).count());
             let run = run_of(r);
             let (owns, field) = taylor(r, &format!("following-error:{path}{again}"));
             r.keep("dynamics", "following-error", e, Arc::new(Following { path, owns, run }))?;
@@ -318,13 +338,11 @@ impl Package for Dynamics {
         if head == "effort-rms" {
             let [p] = args else { return Err(r.err_hint(e, "bad effort-rms", Some(RMS_USAGE.into()))) };
             let path = r.name(p)?;
-            // A turn's effort is a torque, a slide's a force: the actuator's joint says which.
             let items = r.items("root").map_err(|m| r.err(e, m))?;
             let Some(turn) = actuators(&items).into_iter().find(|(a, _)| *a == path).map(|(_, j)| j.turn) else {
                 return Err(r.err_hint(e, format!("{path} is no actuator under root (a joint with effort-limits)"), Some(RMS_USAGE.into())));
             };
-            let n = r.forms::<Rms>().into_iter().filter(|x| x.path == path).count();
-            let again = if n == 0 { String::new() } else { format!("#{}", n + 1) };
+            let again = nth(r.forms::<Rms>().into_iter().filter(|x| x.path == path).count());
             let owns = r.derived(&format!("effort-rms:{path}{again}"));
             r.solved(owns);
             let run = r.in_file_run();
@@ -335,7 +353,6 @@ impl Package for Dynamics {
         if head == "tension" {
             let [a, b] = args else { return Err(r.err_hint(e, "bad tension", Some(TENSION_USAGE.into()))) };
             let (a, b) = (r.name(a)?, r.name(b)?);
-            // Its lines, one param each.
             let related = r.relations_under("root").map_err(|m| r.err(e, m))?;
             let Some(lines) = related
                 .iter()
@@ -345,8 +362,7 @@ impl Package for Dynamics {
             else {
                 return Err(InkError { hint: Some(TENSION_USAGE.into()), ..r.err(e, format!("no coupling relates {a} and {b}")) });
             };
-            let n = r.forms::<Pull>().into_iter().filter(|p| p.a == a && p.b == b).count();
-            let again = if n == 0 { String::new() } else { format!("#{}", n + 1) };
+            let again = nth(r.forms::<Pull>().into_iter().filter(|p| p.a == a && p.b == b).count());
             let owns: Vec<usize> = (1..=lines).map(|i| r.derived(&format!("tension:{a}~{b}{again}.{i}"))).collect();
             owns.iter().for_each(|&k| r.solved(k));
             let run = r.in_file_run();
@@ -395,8 +411,7 @@ impl Package for Dynamics {
             None => None,
         };
         let same = |w: &&Want| w.path == path && w.by.len() == by.len() && w.by.iter().zip(&by).all(|(a, b)| a.0 == b.0);
-        let n = r.forms::<Want>().into_iter().filter(|w| same(w)).count();
-        let again = if n == 0 { String::new() } else { format!("#{}", n + 1) };
+        let again = nth(r.forms::<Want>().into_iter().filter(|w| same(w)).count());
         let names: Vec<String> = if by.is_empty() { vec![format!("reaction:{path}{again}")] } else { by.iter().map(|(s, _)| format!("reaction:{path}{again}@{s}")).collect() };
         let mut owns = Vec::new();
         for name in &names {
@@ -409,7 +424,6 @@ impl Package for Dynamics {
         let run = r.in_file_run();
         let split = !by.is_empty();
         r.keep("dynamics", "reaction", e, Arc::new(Want { path, frame, by, owns: owns.clone(), run, at: e.clone(), named: head == "supports" }))?;
-        // Three forces (N), then three moments (N mm).
         let six: Vec<Value> = owns
             .chunks(6)
             .map(|w| {
@@ -432,8 +446,6 @@ impl Package for Dynamics {
             return read_load(r, form, args);
         }
         if head == "supports" {
-            // What holds a joint's load, said where the design is written: the same division of its reaction a
-            // claim reads with (reaction PATH (by S ...)), wanted here by being said.
             let [path, by @ ..] = args else { return Err(r.err_hint(form, "bad supports", Some(SUPPORTS_USAGE.into()))) };
             if by.is_empty() {
                 return Err(r.err_hint(form, "supports names the parts that hold it", Some(SUPPORTS_USAGE.into())));
@@ -443,8 +455,6 @@ impl Package for Dynamics {
             return Ok(Arc::new(Supports { path: name }));
         }
         if head == "springs" {
-            // The file's stated stiffnesses simulated as springs: what a joint they hold supplies, carries and
-            // lags is its spring's, whatever the file reads of it.
             if !args.is_empty() {
                 return Err(r.err_hint(form, "springs takes nothing", Some(SPRINGS_USAGE.into())));
             }
@@ -476,21 +486,13 @@ impl Package for Dynamics {
         Ok(Arc::new(Gravity { g, run, at: form.clone() }))
     }
 
-    /// Each actuator under the root assembly, in a file with gravity: its
-    /// effort, provided at each moment, claimed within its limits; each
-    /// reaction asked for, provided at each moment. Loads and reactions
-    /// name paths placed under the root.
     fn finish(&self, r: &mut Reader) -> R<()> {
-        // A reaction or tension an import asks for is answered in its own
-        // file, with its gravity, loads and span: here its claims are
-        // refused, saying so.
         let mut imported: Vec<(Vec<usize>, Sexp)> = r.forms::<Want>().into_iter().filter(|w| !w.run).map(|w| (w.owns.clone(), w.at.clone())).collect();
         imported.extend(r.forms::<Pull>().into_iter().filter(|p| !p.run).map(|p| (p.owns.clone(), p.at.clone())));
         imported.extend(r.forms::<Rms>().into_iter().filter(|x| !x.run).map(|x| (vec![x.owns], x.at.clone())));
         for (owns, at) in imported {
             r.keep("dynamics", "reaction", &at, Arc::new(Elsewhere { owns }))?;
         }
-        // The supports an assembly names, where the root places it: each a division of its joint's reaction.
         {
             let placed = r.clauses_under("root", "dynamics").unwrap_or_default();
             for p in placed {
@@ -508,24 +510,14 @@ impl Package for Dynamics {
         let pulls: Vec<(String, String, Vec<usize>, Sexp)> =
             r.forms::<Pull>().into_iter().filter(|p| p.run).map(|p| (p.a.clone(), p.b.clone(), p.owns.clone(), p.at.clone())).collect();
         let rms: Vec<(String, usize, Sexp)> = r.forms::<Rms>().into_iter().filter(|x| x.run).map(|x| (x.path.clone(), x.owns, x.at.clone())).collect();
-        // A simulation's provider reads what its model reads, by name.
-        let names = r.param_names();
-        if !r.forms::<Simulated>().is_empty() || !r.forms::<Following>().is_empty() || springs_said(r) {
-            let _ = run_of(r).names.set(names);
-        }
-        // A command is an actuator's, moving a simulated coordinate.
         let commands: Vec<(String, NodeId, Sexp)> = r.forms::<Command>().into_iter().filter(|c| c.run).map(|c| (c.path.clone(), c.effort, c.form.clone())).collect();
         if !r.forms::<Simulated>().is_empty() || !r.forms::<Following>().is_empty() || springs_said(r) {
             let run = run_of(r);
+            let _ = run.names.set(r.param_names());
             let _ = r.items("root");
             let _ = r.relations_under("root");
             let _ = clause::loads_read(r, "root");
             let mut inputs = r.motion_inputs();
-            // A simulated coordinate uses rates of the prescribed motion.
-            // A springs-only response also accepts a position step: the
-            // integrator transfers the jump to the following error while
-            // preserving the joint's physical position and speed. Explicit
-            // derivatives in those inputs still belong to motion_inputs.
             if !r.forms::<Simulated>().is_empty() {
                 inputs.extend(r.coordinate_rates("root"));
             }
@@ -534,8 +526,6 @@ impl Package for Dynamics {
             let _ = run.inputs.set(inputs);
         }
         if !commands.is_empty() {
-            // What a dynamics answer provides (a reaction, a tension, an RMS
-            // effort) is no state a simulation steps through.
             let mut answers: Vec<u32> = r.forms::<Want>().into_iter().flat_map(|w| w.owns.clone()).map(|k| k as u32).collect();
             answers.extend(r.forms::<Pull>().into_iter().flat_map(|p| p.owns.clone()).map(|k| k as u32));
             answers.extend(r.forms::<Rms>().into_iter().map(|x| x.owns as u32));
@@ -573,9 +563,6 @@ impl Package for Dynamics {
         if gravity.is_none() && wants.is_empty() && loads.is_empty() && pulls.is_empty() && rms.is_empty() {
             return Ok(());
         }
-        // What the model reads cannot read a reaction, which sums it: a
-        // load (friction as mu times a normal force), a placement, a drive,
-        // a limit, a density.
         let mut provided: Vec<u32> = r.forms::<Want>().into_iter().flat_map(|w| w.owns.iter().copied()).map(|k| k as u32).collect();
         provided.extend(r.forms::<Pull>().into_iter().flat_map(|p| p.owns.iter().copied()).map(|k| k as u32));
         if !provided.is_empty() {
@@ -586,13 +573,7 @@ impl Package for Dynamics {
                 .forms::<Load>()
                 .into_iter()
                 .filter(|l| l.run)
-                .map(|l| {
-                    (
-                        l.name.clone(),
-                        l.force.iter().chain(&l.torque).copied().chain(l.at.iter().flat_map(|x| x.r.iter().flatten().chain(&x.t).copied().collect::<Vec<_>>())).collect(),
-                        l.form.clone(),
-                    )
-                })
+                .map(|l| (l.name.clone(), l.force.iter().chain(&l.torque).chain(l.at.iter().flat_map(|x| x.r.iter().flatten().chain(&x.t))).copied().collect(), l.form.clone()))
                 .collect();
             for (name, ns, at) in loaded {
                 if reads(r, &ns) {
@@ -607,8 +588,7 @@ impl Package for Dynamics {
                 .or_else(|| r.forms::<Pull>().into_iter().next().map(|p| p.at.clone()))
                 .expect("a reaction or tension asked for");
             for l in clause::loads_read(r, "root").map_err(|m| r.err(&at, m))? {
-                let ns: Vec<NodeId> =
-                    l.force.iter().chain(&l.torque).copied().chain(l.at.iter().flat_map(|x| x.r.iter().flatten().chain(&x.t).copied().collect::<Vec<_>>())).collect();
+                let ns: Vec<NodeId> = l.force.iter().chain(&l.torque).chain(l.at.iter().flat_map(|x| x.r.iter().flatten().chain(&x.t))).copied().collect();
                 if reads(r, &ns) {
                     return Err(InkError { hint: Some(why.into()), ..r.err(&at, format!("the load {} ({}:{}) reads a reaction", l.name, l.file, l.line)) });
                 }
@@ -616,20 +596,13 @@ impl Package for Dynamics {
             if let Ok(items) = r.items("root") {
                 for it in &items {
                     let mut ns: Vec<NodeId> = vec![it.shape];
-                    ns.extend(it.instance.iter().flat_map(|(_, x)| x.r.iter().flatten().chain(&x.t).copied().collect::<Vec<_>>()));
+                    ns.extend(it.instance.iter().flat_map(|(_, x)| x.r.iter().flatten().chain(&x.t)).copied());
                     ns.extend(it.attrs.iter().filter_map(|(_, v)| if let Value::Field(f, _) = v { Some(*f) } else { None }));
                     for j in it.links.iter().filter_map(|l| l.joint.as_ref()) {
                         ns.push(j.drive);
                         ns.extend([j.limits, j.speed_limits, joint::effort(j).map(|e| (e.lo, e.hi))].into_iter().flatten().flat_map(|(a, b)| [a, b]));
                     }
                     if reads(r, &ns) {
-                        let at = r
-                            .forms::<Want>()
-                            .into_iter()
-                            .next()
-                            .map(|w| w.at.clone())
-                            .or_else(|| r.forms::<Pull>().into_iter().next().map(|p| p.at.clone()))
-                            .expect("a reaction or tension asked for");
                         return Err(InkError {
                             hint: Some(why.into()),
                             ..r.err(&at, format!("{} reads a reaction (its shape, placement, motion, limits or attributes)", it.label))
@@ -644,8 +617,6 @@ impl Package for Dynamics {
                 None => Ok(()),
             };
         };
-        // A reaction may be root's (the support's); a load and a support
-        // are of an instance.
         let reacting = wants.iter().map(|w| (&w.0, &w.3, false, REACTION_USAGE));
         let supports = wants.iter().flat_map(|w| w.4.iter().map(move |s| (&s.0, &w.3, true, REACTION_USAGE)));
         let ends = pulls.iter().flat_map(|p| [(&p.0, &p.3, true, TENSION_USAGE), (&p.1, &p.3, true, TENSION_USAGE)]);
@@ -672,11 +643,8 @@ impl Package for Dynamics {
         for (path, j) in &acts {
             let k = r.derived(&format!("effort:{path}"));
             r.solved(k);
-            owns.push(k);
             let lim = joint::effort(j).unwrap();
-            // An actuator that states no limits claims none: its effort is worked out where something reads it.
-            // Nor does one commanded in a simulation: its effort is its command clamped to its limits, within
-            // them by construction (whether the drive is enough is the simulated motion's to say).
+            owns.push((k, lim.accuracy.unwrap_or(0.0)));
             if !lim.claimed || commands.iter().any(|c| &c.0 == path) {
                 continue;
             }
@@ -698,7 +666,6 @@ impl Package for Dynamics {
                     accuracy: lim.accuracy,
                     quantity,
                     file: lim.file,
-                    // The run supplies gravity, loads and motion for every placed actuator.
                     scope: r.scope(),
                     line: lim.line,
                     terms,
@@ -707,8 +674,6 @@ impl Package for Dynamics {
                 Some(lim.declared_at),
             )?;
         }
-        // One provider per actuator and per reaction, sharing the model:
-        // each claim is decided, or refused, on its own.
         let names = r.param_names();
         let mut paths: Vec<String> = Vec::new();
         for (p, ..) in &wants {
@@ -716,13 +681,11 @@ impl Package for Dynamics {
                 paths.push(p.clone());
             }
         }
-        // A file simulating its springs (it says so) answers what they touch from them; another
-        // simulation's refusal touches none of these answers.
         let run = springs_said(r).then(|| run_of(r));
         let held = wants.iter().filter(|w| !w.4.is_empty()).map(|w| (w.0.clone(), w.4.iter().map(|(s, _)| s.clone()).collect())).collect();
         let shared = Arc::new(Shared { reload, gravity: g, paths: acts.into_iter().map(|(p, _)| p).collect(), reactions: paths.clone(), held, names, model: OnceLock::new(), run });
-        for (a, k) in owns.into_iter().enumerate() {
-            r.keep("dynamics", "effort-limits", &at, Arc::new(Effort { shared: shared.clone(), actuator: a, owns: [k] }))?;
+        for (a, (k, tol)) in owns.into_iter().enumerate() {
+            r.keep("dynamics", "effort-limits", &at, Arc::new(Effort { shared: shared.clone(), actuator: a, owns: [k], tol }))?;
         }
         for (path, k, at) in rms {
             let Some(actuator) = shared.paths.iter().position(|p| *p == path) else {
@@ -732,13 +695,9 @@ impl Package for Dynamics {
             r.keep("dynamics", "effort-rms", &at, Arc::new(Rmsing { shared: shared.clone(), actuator, owns: [k] }))?;
         }
         for (claim, (path, frame, owns, at, by, named)) in wants.into_iter().enumerate() {
-            // Its frame, if it names one, and its supports': compiled here,
-            // with the params they read.
             let n = shared.names.len();
             let frame = frame.map(|x| compiled(r, &x, n));
             let mut supports = Vec::new();
-            // A part on a joint is held by that joint: its load is the joint's reaction, and it is no support
-            // of itself. (`(reaction P (by P))` alone, a claim's, reads that reaction in P's load frame.)
             let own =
                 |s: &str| s == path || s.strip_prefix(path.as_str()).is_some_and(|rest| rest.starts_with('/')) || path.strip_prefix(s).is_some_and(|rest| rest.starts_with('/'));
             if let Some((s, _)) = by.iter().find(|(s, _)| own(s)).filter(|_| named && by.iter().all(|(s, _)| own(s))) {
@@ -773,8 +732,6 @@ impl Package for Dynamics {
     }
 }
 
-/// A reaction or tension an imported file asks for: its
-/// params, never set here.
 #[derive(Clone)]
 struct Elsewhere {
     owns: Vec<usize>,
@@ -814,4 +771,8 @@ impl ParamProvider for Elsewhere {
     fn provide(&self, _: &mut [f64], _: f64) -> Result<Option<String>, Refused> {
         Err("a reaction or a tension is answered in the file that asks for it, with that file's (gravity ...), loads and span: check the imported file itself".into())
     }
+}
+
+fn nth(n: usize) -> String {
+    if n == 0 { String::new() } else { format!("#{}", n + 1) }
 }

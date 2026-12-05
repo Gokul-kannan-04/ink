@@ -131,6 +131,17 @@ deg/s or mm/s.
   `ink require` includes these placements, though their parts are imported. An unchecked
   limit in the requested scope clears both hold summaries and gives exit 3. See Steps for how a
   step decides a limit when gravity is given.
+  A design asks only what it places, so effort limits in an assembly the
+  file defines but its root never places (a part's moving drive written
+  beside the part, or every assembly of a file with no root) are claimed
+  by nothing. `ink check` lists each such limit once in
+  `effort_limits_not_placed` (its `assembly`, `instance` and
+  `declared_at`). An assembly built with other arguments by one nothing
+  places is listed by its build's name (`spare/x`), though root places it
+  with others; one imported is its own file's, wherever its arguments
+  are passed. The list is informational: no claim, `not_checked` entry or
+  exit status of `ink require` changes with it. A file placing the
+  assembly claims the limits there.
 - `(attr spin-inertia J)` is a body's published moment about its own z
   axis, and states it a rotor balanced about that axis (a datasheet's rotor
   inertia, where the catalog models the rotor as its keyed shaft). It
@@ -168,7 +179,9 @@ any depth: its coordinates, named `INSTANCE.ARG` (`arm.shoulder`). An
 expression of t is a motion, its speed and acceleration its exact
 derivatives; a constant is a pose held still. An argument no joint reads
 (a length), or a constant a body's shape reads too (a lead read by a
-thread and a drive), is a size: it does not move. Write the motion as
+thread and a drive) — except where every such body has fixed-length
+carried material along it (a routed belt held at a pose) — is a size: it
+does not move. Write the motion as
 arguments, `(assembly (arm (shoulder 0) (elbow 0)) ...)` placed by
 `(instance arm (arm (swing 50 3) -30))`; every body whose placement reads
 a coordinate moves with it, however the expressions couple them (a rotor
@@ -453,10 +466,12 @@ tangents of the pitch circles about each frame's z), one span of a belt
 routed round several parts (std's `belt-route-span`), a gear mesh's two
 lines of action through the pitch point at pa, and a screw's axis either
 way at pitch lead / 2 pi. Each line must do no work along any coordinate
-(its ends move alike along it, to 1e-3 of their motion's terms); else the
-coupling does not match the joints' motion (a crossed belt written open, a
-ratio's or lead's sign), and its tensions are refused, naming the line
-and the coordinate.
+(its ends move alike along it, to 1e-3 of their motion's terms, each
+joint's alone among them: a bevel pinion spun on an arm about their apex,
+its arm's turning and its own spin cancelling at its teeth, to 1e-3 of
+those); else the coupling does not match the joints' motion (a crossed
+belt written open, a ratio's or lead's sign), and its tensions are
+refused, naming the line and the coordinate.
 
 **Tensions.** A passive joint carrying one end of a coupling passes
 nothing along its motion: what its bodies need along it is the lines'
@@ -489,20 +504,75 @@ motion requires. If they differ, its effort claim reports the mismatch
 and a tension or reaction depending on that balance is undecided; where
 they differ within the rounding of the drive's load, its effort claim is
 unknown, and a tension or reaction resting on that motion is read to the
-shortfall's share of its own rounding either way: a value claim holds
-where it holds over that band, and is undecided where its margin is
-within it. A belt's own material lying on its spans and wraps is in the
+shortfall's share of its own rounding either way besides. Every tension
+and reaction is read to its rounding either way: of what it sums, and
+what each balance's rounding moves it by through the couplings' lines and
+frictions (two opposed 1e18 N loads on a gear beside a 50 N mm torque
+read its mesh's tension, and a reaction that tension reaches, as if the
+torque were not there). A value claim holds where it holds over that
+band, and is undecided where its margin is within it. A belt's own material lying on its spans and wraps is in the
 balances (Reactions), a span's tension its mean along it. What else moves
 with a balancing joint's coordinate that no actuated or balancing joint
 carries (a coupler on a belt-driven crank, a deck sliding beside a
 screw's nut) is left out of the tensions, and `unseparated` names it. A
 loss resting on them can be off by at most its worst efficiency's share
 of what those bodies need (each stage's worst, multiplied along the stages
-moving it), and of the friction charged where several stages meet: an
-effort claim is decided only where its margin passes that
-(`loss_bound`). A group spinning under a balancing joint with
-a departure from round is resolved, never read at rest: its bound on a
-tension is not found.
+moving it), and of the friction charged where a routed belt meets another
+stage: an effort claim is decided only where its margin passes that
+(`loss_bound`). A group spinning under a balancing joint with a
+departure from round (a keyed pulley, a set screw's hole) is read at rest
+as any group is (Steps), with its band carried through the balances: its
+moment along the joint's axis, the part along its own spin's axis at most
+what its weight across that axis and the turning of its frame give (none
+in a steady spin under gravity along the shaft), and its force's moment
+about the joint's axis, move what the joint needs; the tensions are linear
+in that, the belt's slackening moving them by no more than a span moves;
+each loss moves by at most its share of the moment entering it, as
+Efficiency charges it, whichever way the power then flows, the losses of
+the stages it drives added; and the reactions and efforts by what those
+tensions and losses move. A routed belt's loss at a joint moving several
+of its parts (a carriage pulling two idlers' axles) is shared among them
+by the sizes of their pulls, which the departure moves: shares of pulls
+summing to P that move by D in all move by at most 2 D / P in all, so
+its friction moves what any one part's whole friction moves, by its own
+move, and by that share of itself besides. A claim on a tension, a
+reaction or an effort holds where it holds over that band and the band
+its measured masses leave added, and fails where it fails over the
+measured masses' band at the real value. That band is carried the same
+way: what the measures move the joints' needs moves each loss by its
+share, so an effort's band holds what a body a balancing joint carries
+moves its coupling's friction by, even where it moves no coordinate's
+effort (a lump turned back on its spindle so it stands still); a loss
+where power leaves throughout the band moves by none. A tension's and a
+reaction's band hold the losses' moves too: each friction's wrench on
+what bears it, and what it moves the tensions by through the needs (a
+belt between equal pulleys moves its bearing across its spans by its
+friction alone). A loss's share of another's is read from the tensions'
+slopes, exact: their least-norm part, and each set's lift as the line or
+stretch taking it there moves it (a tensioner's least line kept at its
+pretension, a locked belt's slack span at 0). A site's moment is its
+lines' where the losses it carries take the needs (those of the stages
+feeding it, not its own stage's nor one charged unfed), on the line or
+stretch taking each lift there: a span those losses slacken charges
+nothing, though taut without them, and a tensioner's switch moves no loss
+by a step (read where every loss took the needs, a stepped pulley's
+carriage's stepped by 300 N there). Where the band may reach a switch,
+the slope's change there is carried with it, and whatever more that moves
+the losses by may reach another. A
+one-way line no set tightens (a standalone `belt-span`) that the band
+may take to 0 would push there, its tensions refused, as the ideal
+couplings give them or with the losses in: every tension, a reaction a
+coupling reaches, and an effort through a lossy coupling, are then
+unknown at that moment. A coupling giving no efficiency
+has no loss to move: the band moves its tensions as a lossless one's.
+Where read round it passes no power, it passes some wherever the band can
+move what it turns on: a moving end's moment along its joint off 0 (a
+routed belt's part's, past 0 against its joint's motion), or a tension
+of one whose loss is on no carrier's frame. There what rests on its loss
+is unknown, as where it passes power read round; a coupling the
+departure does not reach is read as it is. What a body's measure leaves
+unknown of its departure is carried through the balances so too, at
+every moment, and passes power so too.
 
 **Reactions.** A reaction leaves out the lines and frictions of a
 coupling on what its path carries: a belt-driven shaft's joint passes no
@@ -620,18 +690,29 @@ end is written first (E where it enters by A, EB by B), along the joint
 that part rides, so what leaves is that share of what enters: a screw's
 drive torque is F lead / (2 pi E) and back-driven F lead EB / (2 pi)
 (Rexroth, screw assemblies, eq. 9 and 10). A single coupling's loss is on
-the power through each end's own joint. Where an end's axle rides a
-joint that moves, that power is the parts' motion in the carrier's frame
-(Willis's). A turning carrier (a planet's) is so read: an end it carries
-turns there by its own joint, and another coaxial with it, or held, by its
-own turn less the carrier's (a sun held still turns back at the carrier's
-rate), and the loss is charged there: a 0.98 mesh on a carrier driven
-round a held sun needs 1010.2 N mm where the ideal is 1000. Where the
-carrier slides (a pulley on a carriage rolling on a fixed span), or the
-other end turns about another axis, the loss is not found: such a
-coupling with an efficiency under 1 is taken as one that gives none, its
-efforts the least the motion needs and said as assumed, the reactions and
-tensions resting on it not settled. A routed belt's (one
+the power through each end's own joint. Where a joint that moves carries
+one end's axle and not the other's, that power is the parts' motion in
+the carrier's frame (Willis's), where the lines do no work as in the
+world's: the end it carries moves there by its own joint, the other by
+its own motion less the carrier's, held or along the carrier's motion (a
+sun held still, or coaxial with a turning carrier; a span's clamp, or a
+rack sliding beside a carriage), the carriers both ends ride aside (a
+pinion on a carriage on a turning arm, its rack on the arm), and the loss
+is charged there: a 0.98 mesh on a carrier driven round a held sun needs
+1010.2 N mm where the ideal is 1000; a pulley on a carriage rolling along a span clamped at its
+far end, 0.95, a 200 N mm drag on it at 10 rad/s, needs 2000 / 0.95 N
+mm/s from the carriage, and rolled back the drag driving it, the carriage
+gets 0.95 of the 2000. Where no one carrier's frame moves each end by one
+joint (a part on each of two carriers, or on two its partner does not
+ride; a pulley turning on a fixed axis belted to one on a carriage, which
+slides back across its turning in the carriage's frame), the loss is not found: such a coupling with an
+efficiency under 1 is taken as one that gives none, its efforts the
+least the motion needs and said as assumed, the reactions and tensions
+resting on it not settled; one giving none passes power so wherever its
+lines pull, though neither end turns on its own joint (wheels held still
+on two turning arms, belted, pass the arms' power as a parallelogram's
+coupler). A routed belt loses as one: its spans giving different
+efficiencies, or some none, are refused. A routed belt's (one
 mode of `belt-span`s) on the power each part gives it along each joint
 moving it, its own and those carrying that (a gantry's slide pulling its
 idlers' axles), but one moving every part of it. The friction is the
@@ -643,25 +724,53 @@ carries it, in its efforts and its tensions: each stage's loss is on the
 power entering it, its tensions what passes through it, and stages in
 series multiply, either way power flows (two 0.5 meshes lifting need the
 ideal torque over 0.25, the first's tooth force twice its ideal one;
-lowering, the motor brakes 0.25 of it). Where several stages meet in the
-joint, or a routed belt's part meets another stage there (a head two
-belts drive: they work beside each other, not in series), its friction is
-in the joint's balance, but the stages driving it do not pass it on in
-the efforts: what they would add is in `loss_bound` (above).
+lowering, the motor brakes 0.25 of it). Where a friction's pair moves the
+balance of another joint than its own (a sun's, at its planet's axle, the
+carrier's), the stages that balance reads carry it too, so meshes sharing
+a planet and its carrier multiply as well: a sun driving a carrier round a
+held ring (20, 20 and 60 teeth) through two 0.98 meshes, 1000 N mm on the
+carrier, needs 1000 / (1 + 3 x 0.98^2) = 257.652 N mm, and driven back
+holds 1000 / (1 + 3 / 0.98^2) = 242.501. A friction in a joint's own
+balance whose pair moves another is in both: a second train's sun riding
+the first's shaft is paired at its planet's axle on the second carrier,
+whose ring's mesh carries it. Each balance a friction moves is carried by
+every stage reading it, however many meet there: the balances fix every
+tension (a tension they leave free, two belts in parallel, is refused,
+above), so the stages meeting in a joint pass power in series through it. Two
+planetary trains in series, the first's carrier carrying the second's
+sun, multiply: at 0.6 a mesh, driven back by 1000 N mm on the second
+carrier, the first sun holds 1000 / (1 + 3 / 0.6^2)^2 = 11.480 N mm; turned
+the other way round, the first's carrier driving its sun into the second's,
+the carrier needs 1000 (1 + 3 / 0.6^2) / (1 + 3 x 0.6^2) = 4487.179. Three
+meshes meeting at a planet multiply alike (a Wolfrom train, 58:1 at 0.85 a
+mesh, needs 103.339 N mm for 1000, and driven back self-locks). Once the
+way power passes each stage is known its friction is linear in the
+others': they are solved at once, and the ways found again until they
+agree. Where a routed belt's part meets another stage in a joint (a head
+two belts drive: they work beside each other, not in series), its
+friction is in the joint's balance, but the stages driving it do not pass
+it on in the efforts: what they would add is in `loss_bound` (above), so
+a claim within it of its limit is undecided, never held.
 
 Newton's third law pairs the friction with the coupling's other part. A
 screw's is its thread's, a moment about its axis on the nut as on the
 screw, whichever end power enters by: raising, the nut's guide holds the
 motor's F lead / (2 pi E), and lowering F lead EB / (2 pi), the thrust the
 load either way. Otherwise it is the least force that leaves the other
-part nothing along its own joint: a moment alone where one does (a rack's
-pinion's on the rack; across a bevel pair, about the driver's axis on the
-wheel), else a force through the other's axis level with the lines,
+part nothing along the joint it moves by where the loss is charged (its
+own, or in the carrier's frame its motion there: a sun held still turns
+back about the carrier's axis), so the pair does the loss along the joint
+it is charged on and nothing along the carrier's: a moment alone where one
+does (a rack's pinion's on the rack; across a bevel pair, about the
+driver's axis on the wheel), else a force through the other's axis level with the lines,
 across the line between the axes: two wheels on parallel shafts C apart
 hold the friction's moment as a couple of that over C on their bearings,
 as the frame must (a belt drive's 1000 N mm at 0.9 puts 1.11 N across
-100 mm). A mesh's sliding friction along its line of centres, which E does
-not give, is not in them. A routed belt's friction has no one other part:
+100 mm; a planet driving a held sun at 0.98 holds its 10 N mm as a force
+at the carrier's axis, so the carrier's reaction about it is its effort,
+990, where a moment about the planet's own axis, turning with the
+carrier, was counted there twice). A mesh's sliding friction along its
+line of centres, which E does not give, is not in them. A routed belt's friction has no one other part:
 what reacts it through its other parts' supports is not found and not in
 their reactions, which say so. Through a joint carrying several of its
 parts (a gantry's idlers) it is shared among them by the size of each
@@ -670,6 +779,14 @@ A coupling whose two ends lie on one line (two slides along it, two
 wheels on one axle) moves its ends as one along it, with nothing turning
 or bending in it, and loses nothing, whatever efficiency it states.
 
+A coupling giving no efficiency passes none only where its lines carry
+exactly none, without the losses and with them, no balance rounds that
+reaches them (its own, or through another stage: an output's loads
+summing to 50 N mm, rounded to 0, reach the mesh driving the rack that
+drives it), no body's measure moves them, and no body moving with its
+train's coordinates is left out of the balances (`unseparated`): a
+moment that rounds to 0 (an idle belt's equal spans) is no proof, so it
+passes power there.
 A coupling giving no efficiency that passes power leaves the old effort
 claim (`effort-limits`) `unknown`, and the reactions and tensions of its
 train, which carry its friction; a requirement of ratings takes it as
@@ -799,8 +916,12 @@ them (after anything the design states):
 
 - On the part a joint moves (its path, or a frame the part has: a
   motor's `shaft`): `torque` and `speed` (`force` and `speed` on a slide)
-  where the joint is an actuator; `radial-load` and `axial-load`, the
-  joint's reaction across and along its axis (Reactions); `moment-x`,
+  where the joint is an actuator; on a frame of the part not along the
+  joint's axis (across it, or turned against it), `torque` (`force` on a
+  slide) is the joint's reaction's moment about that frame's z at its
+  origin (its force along that z); `radial-load` and `axial-load`, the
+  joint's reaction across and along its own axis (Reactions), on any
+  frame of the part, however it turns; `moment-x`,
   `moment-y` and `moment-z` (N mm), that reaction's moment about each
   axis of the instance the joint moves (a rail's carriage: its roll,
   pitch and yaw, by its part's frame).
@@ -839,7 +960,10 @@ Each is read at every moment of the motion (`ink effort`'s: the efforts'
 steps), as it is there, and the rating's answer is the worst moment's. A
 load is an estimate within what the masses it rests on can move it, each
 body's mass, centre and inertia, and each carried body's mass per mm,
-anywhere in its proven bounds. A reaction's peak between those moments is left out,
+anywhere in its proven bounds, and within its rounding (Reactions: its
+sums', and what each balance's rounding moves it by), through a split
+each share's; a `tension` within every line's, the largest any of them
+may be. A reaction's peak between those moments is left out,
 and each fact says so. A moment across a joint's axis is left out of its part's
 `radial-load`, saying how much: a shaft's rating is of a force at a
 point. Where a coupling (a belt, a mesh, a screw) pulls on what a joint
@@ -973,9 +1097,10 @@ neither: at t = 0). `--modes` (Modes) gives its own answer.
   simulation releases its joint (Simulation). A `spring` actuator's effort
   is its spring's force, as its claims read it, its limits at the
   commanded speed; the rigid model's demand for the written motion is
-  under `rigid`, `method` says so, and over a span its `band` is its
-  stiffness times the following error's band (`band_kind` `measured`, no
-  bound). Over a span it is read at the efforts' steps (Steps) and where
+  under `rigid`, `method` says so, and its `band`, at a moment or over a
+  span, is its stiffness times the following error's band there, as its
+  effort-limits claim reads it (`band_kind` `measured`, no bound). Over a
+  span it is read at the efforts' steps (Steps) and where
   the spring's force turns back, with its own `loose` and `partial`.
 - `coordinates`: each one's `name`, `value`, `rate`, `acceleration` and
   `effort`, per unit of the argument as written (N mm per degree for an
@@ -1004,9 +1129,11 @@ coordinate's `peak`; each reaction's `peak_force` and `peak_moment` (the
 moment its force, or moment, is largest, with both there), or where it is
 first refused, `refused` {t, why}; each coupling where its tightest line
 peaks. Where groups are read with their spin at rest (Steps), each
-actuator, coordinate and unpowered coordinate gives `bound`, and each
-reaction `bound` {force, moment}: the most their departure from round
-moves it over the span at any angle of their spins (absent where 0).
+actuator, coordinate and unpowered coordinate gives `bound`, each
+reaction `bound` {force, moment}, and each coupling `bound`, its lines'
+tensions': the most their departure from round moves it over the span at
+any angle of their spins (absent where 0; a coupling's null where a line
+that may slacken has none).
 `motion` gives the `span`, the `steps`, how they were chosen (`basis`),
 the intervals `unchecked` and `loose` (adjacent steps joined), and
 `partial`. Every step counts but an unchecked one, where nothing is read
@@ -1146,25 +1273,16 @@ including claims on the simulated coordinate.
   coordinate, is an error naming it; so is an actuator moving both a
   simulated and a written coordinate. A command may not read a reaction,
   a tension, an RMS effort or a following error.
-- **How**: at each state the model's inverse dynamics and generalized
-  inertia give the simulated coordinates' accelerations: the equations of
-  motion in the mechanism's own coordinates, constraints embedded (Kane's
-  method). Where a coupling's loss turns with the power's direction, they
-  are found by Newton's method. The integrator is Dormand and
-  Prince's 5(4) pair, switching to Radau IIA of order 5 where its
-  stiffness test finds the motion stiff and back once it is not; a
-  simulation of springs uses Radau IIA throughout. `simulated.method`
-  says which. Positions are held to
-  1e-8 a step. A switch in t (a `select` or `floor` on t in a command, a
-  limit, a load or a written motion) is found by bisection and stepped
-  across, so a pulse is never stepped over. Between steps the motion is
+- **How**: the integrator is Dormand and Prince's 5(4) pair, switching
+  to Radau IIA of order 5 where the motion is stiff and back once it is
+  not; a simulation of springs uses Radau IIA throughout.
+  `simulated.method` says which. Positions are held to 1e-8 a step. A
+  switch in t (a `select` or `floor` on t in a command, a limit, a load or
+  a written motion) is found by bisection and stepped across, so a pulse
+  is never stepped over (one shorter than the finest step, 1e-9 of the
+  span, may fall between a step's stages). Between steps the motion is
   the quintic Hermite through each end's position, speed and
-  acceleration. It is stepped only as far as what reads it asks, once for
-  every load asking the same question. A simulated coordinate and its speed
-  share their endpoint values between steps. Speed and effort claims may
-  therefore use the integrated path as an estimate. They check the written
-  motion and speeds used by its commands from the simulation's start,
-  including for a question about a later single moment.
+  acceleration.
 - **Springs**: a file saying `(springs)` releases the joints its
   springs hold (as Modes does, but an actuator that is commanded or
   states no stiffness): each one's deviation from what the coordinates
@@ -1184,15 +1302,19 @@ including claims on the simulated coordinate.
   no inertia): `(require lag (value (abs (following-error root/xy/gantry))
   < 0.11))`. It is an estimate known either way to within its band: 100
   of its tolerances (each deviation held to 1e-6 of the largest so far at
-  the parts it moves, at least a nanometre), and 0.3 more for each period
-  of the springs' fastest mode stepped. The band is measured, no bound
-  (DYNAMICS-VALIDATION.md); a claim within it, and its masses' band
-  (below), of its bound is undecided.
+  the parts it moves, at least a nanometre), and 0.06 more for each step
+  its simulation accepted to t, and more inside a step taken across a
+  switch in what drives it. The band is measured, no bound (DYNAMICS-VALIDATION.md);
+  a claim within it, and its masses' band (below), of its bound is
+  undecided.
   An actuator whose joint is released supplies its spring's force, its
   stiffness times its following error, which its effort-limits and
   effort-rms claims and `ink effort` read (`basis` `spring`), within its
-  stiffness times the band at the span's end and its masses' band (at
-  the moment; over the span, its largest). An actuator whose
+  stiffness times the band at the span's end and its masses' band: at a
+  moment (`ink effort --t` gives it as `band`), the masses' there and,
+  inside a step across a switch, that step's band too; over a span, the
+  masses' largest and the widest switch the span meets; for an RMS, each
+  such step's band weighed by its share of the span. An actuator whose
   coordinates move what the springs release has its effort claims
   `unknown`, as have a reaction carrying a part they move and a sprung
   coupling's tension, each saying why.
@@ -1210,41 +1332,19 @@ launch its jerk and snap come
   supplies along a simulated coordinate is never `unpowered`.
 - **Masses**: each body's mass, centre and inertia are measured, each of
   its ten moments known to its proven bounds (Scope and limits), and the
-  motion is known to within what those move it. Each moment alone at the
-  far side of its bounds moves the motion by its first-order sensitivity:
-  the variational equations stepped beside the motion (the change it
-  makes to the accelerations at each state, by inverse dynamics with that
-  moment moved, and the motion's Jacobian; the exponential midpoint rule
-  on its steps; a released joint's rest moved by what the springs give
-  for it), read between steps by its own quintic Hermite. A simulated
-  coordinate, a following error and their rates to the fourth are each
-  known either way to within the sum of those sizes at the moment read
-  (moments moving it alike are carried as one): a claim within it of its
-  bound is not settled, one past it decided. At an extreme a moment that
-  only shifts the motion in time moves it by nothing. A spinning body
-  read round within what its measure is known to carries that departure
-  at any angle: its centre off its axis each way across it, and its
-  second moment not round about it four ways. A change within the
-  rounding of what it moves is none (a block falling free moves by none
-  of its mass). A body's own published mass (`(attr mass M)` on it, read
-  at the configuration it is published for) is its mass exactly: its
-  moments are the measured ones scaled to it, the scale known as far as
-  its volume is (a curved body so published moves as its mass does). A
-  share of an assembly's published mass, or of a definition's a body is
-  built from, or one read at another configuration, is its density times
-  its measured volume, each known to its bounds: the density's over the
-  volumes it is spread by, and the body's own. A carried body's mass per
-  mm is a source too, at what its profile's measure (and its density) is
-  known to. Against reruns with each moment at either side of its bounds,
-  on a double pendulum and a ringing spring, the band is within 13% where it
-  is a twentieth of its largest (validation.rs's
-  `the_masses_band_is_what_each_measured_moment_moves_the_motion_by`).
-  First order, no bound: a rerun at one side reads its second-order part
-  too, up to 1.8 times the band where a moment's change turns at an
-  extreme of a speed.
-  A claim on an effort, a reaction or a tension in a file whose simulated
-  coordinate has a band is not settled, the band read through its own
-  solve, which carries none (every such solve reads every coordinate).
+  motion is known, to first order, to within what those move it. A
+  simulated coordinate, a following error and their rates to the fourth
+  are each known either way to within that band: a claim within it of its
+  bound is not settled, one past it decided. A body's own published mass
+  (`(attr mass M)` on it, read at the configuration it is published for)
+  is its mass exactly; a share of an assembly's published mass, or one
+  read at another configuration, is its density times its measured
+  volume, each known to its bounds. A carried body's mass per mm is known
+  as far as its profile's measure is. The band is first order, no bound
+  (DYNAMICS-VALIDATION.md): a rerun at one side reads its second-order
+  part too, up to 1.8 times the band. A claim on an effort, a reaction or
+  a tension in a file whose simulated coordinate has a band is not
+  settled.
 - `ink effort`'s `simulated`: the simulated `coordinates`; how far it was
   stepped (`end`), why it stopped short (`stopped` {t, why}, null where it
   ran its span), its `steps`, `rejected` steps and `evaluations`, its
@@ -1283,144 +1383,60 @@ simulated coordinate moving nothing but released joints.
 
 ### Steps
 
-Over a span an effort is measured at the span's two ends and at the
-middles of steps chosen from the motion, and its claims at the same
-moments. Each moment an actuator's limit may jump (a select or floor on
-t: a drive disabled for 0.2 ms) is found by bisection to the resolution of
-t (adjacent floats) and given a step of its own, so two jumps apart in t
-are found apart and the moments between them measured. A step a limit may
-jump in (one of those, or one holding jumps past the 512 the search
-locates) is judged by the limit's range over the whole step, bounded by
-intervals: where that can cross the effort read at its middle, the step
-is `loose`. A smooth limit given directly as a field of time is also
-checked over the step. A range that can cross the measured effort leads
-to finer rigid-effort steps and leaves the step `loose` if unresolved.
-Steps are halved until, inside each, no coordinate's speed or
-acceleration, no moving body's rotation, translation's acceleration or
-partial velocity, no carried body's circulation and no load's force or
-torque can stray from its value at the middle by more than 1% of its peak
-(max|f″| h²/8, from bounds of rates over the step). A partial velocity
-that nearly cancels can use higher time derivatives to enclose its
-curvature more tightly. Each component still uses its own measured peak.
-Steps are then halved until each
-effort lies within 4% of its peak of the line through its neighbours, a
-difference under its rounding (1e-9 of the terms summed into it) being
-none. Then, where an actuator's effort or its margin to either limit
-turns back between the moments measured, within 8% of its peak of its
-extreme there (a peak the line test reads up to a few percent low), the
-moment it turns back is found by bisection on the sign of its rate (by
-differences), as a simulated coordinate's extremes are, and given a step
-of its own: the peak and least margin are read there. A step where a
-coordinate's position or speed may jump is `unchecked`, and its answer
-`unknown`. When a motion switches on a linear clock, the position and
-speed can also be shown continuous by comparing their values exactly at
-the switch, including when several terms switch together or a cycloid
-stops at an exact full turn. Where only acceleration jumps (a trapezoid's
-corner), the step is halved to the finest and measured either side.
-At most 4096 adaptive steps: those left coarser are `loose`.
-A claim whose steps include a loose or unchecked one is
-`unknown` unless a moment measured fails it.
+Over a span an effort, and the claims on it, are measured at moments: the
+span's two ends and moments chosen from the motion. Steps are halved
+until, inside each, nothing the effort rests on (a coordinate's speed or
+acceleration, a body's motion, a load) strays from its value at the
+step's middle by more than 1% of its peak, and each effort lies within 4%
+of its peak of the line through its neighbours. An actuator's peak effort
+and least margin to its limits are read where they turn back, found by
+bisection, and a moment an actuator's limit jumps (a select or floor on
+t: a drive disabled for 0.2 ms) is found to the resolution of t and
+measured on both sides.
 
-A spinning body's effort reads the spin's rate and acceleration, and its
-angle only through its departure from round about the spin's axis. A body
-spins with a link where the lowest link of its placement that moves turns
-it: a joint; a WHERE riding one, placed on a frame of what the joint turns
-(a pulley on a motor's `(frame-of m shaft)`); or a WHERE that is a
-rotation about the child's own axis. A body whose shape and density show a
-turn symmetry about the axis (`turn_symmetry`: a roller, a pulley, a gear,
-a hex shaft), or whose axis is its own z and that has a `spin-inertia`, is
-round: its steps follow its placement with the spin at rest. The other
-bodies spinning with one link (a D-cut rotor and the pulley and grub
-riding it) are one group, whose departure from round is their measured
-mass off the axis and second moment a turn moves. Each body's measure
-knows its moments only so far (twice what its last refinement moved
-them): a part of its departure within that is its measure's error, not
-an imbalance, and the body is measured round there, at every moment and
-angle. A body whose shape repeats about a line of its own along the spin
-(a wheel moved a hair off its shaft; a pulley but for its set screw's
-hole and its bore's flat) is not left to its measure: the part that
-repeats has its centre on its own line exactly, and no product of
-inertia with it, so what it adds is exact (a 308 kg wheel 2e-7 mm off
-its axis, measured 0.5 um off, reads its real 0.024 N at 100 rev/s, and
-nothing of it is unknown), and the small parts that break the symmetry
-(what is cut from it, what is added) are measured, each known only so
-far: the body's unknown is theirs alone. What an imbalance is under what
-is known is not
-known, and is not read as none: it is carried as a departure that may
-lie at any angle, by the same bounds a real one read at rest has, at
-every moment, whether the group's spin is resolved or not. An effort,
-a reaction and the ratings that read the reaction are each known only to
-what an imbalance that large would move them at the body's spin (a body
-with no line it repeats about, whose measure is known to 31,498 g mm,
-leaves 12,435 N on what carries it at 100 rev/s), so a claim inside that
-is not settled and one past it holds. Where the
-motion has no bound over a step (simulated, or through a solve) the
-bound is the moment's own. `motion.basis` names each such body with
-what its moments are known to. A tension is not so bounded: a group
-spinning under a balancing joint has its band left out of the tensions.
-Its effect on each
-effort, B, is bounded over each step; a B no bound is found for (a group
-moving through a solve) is infinite. A group is read with its spin at rest
-where the B of the groups so read, summed, stay within 1% of each effort's
-peak; or where resolving its spin is past the step budget and the B
-summed stay under each claim's margin at every moment measured (a fan
-held at speed, far from its limits). Else its rotation is resolved as any
-body's. A group read at rest is read round, so the effort read is the one
-it would need at every angle, and the real one within B of it.
-`motion.basis` names each group with its departure and the most it moves
-each effort. A spinning body riding a WHERE's own turn, rather than a
-joint, is resolved on its own.
+- A step where a coordinate's position or speed may jump is `unchecked`.
+- A step still coarser after 4096 adaptive steps, or one a limit may
+  jump in whose range over the step can cross the effort, is `loose`.
+- A claim whose steps include a `loose` or `unchecked` one is `unknown`,
+  unless a moment measured fails it.
+
+A body spinning with a link (a rotor, a pulley on its shaft, a grub
+screw in that pulley) is read with its spin at rest where its departure
+from round moves each effort by at most 1% of its peak, or, where
+following its spin would pass the step budget, by less than each claim's
+margin; otherwise its rotation is followed as any body's. A departure its
+measure cannot resolve is not read as none: it is carried at every angle,
+in each effort's band. `motion.basis` names each such body, what its
+moments are known to and the most it moves each effort.
 
 **An effort claim's value** at a step is `min(effort - LO, HI -
-effort)`, read with the groups read at rest made round (outside the
-file's span, and in a file without one, every body as measured). With B
-the most those groups move that effort there, the step holds where the
-value is at least B, fails where it is below −B or where the effort at
-that moment's own angles is past a limit (a witness), and is undecided
-between: the claim is `unknown` there, saying the effort, the limits and
-B. An unpowered coordinate a claim rests on is likewise one where the
-effort nothing supplies is past B, undecided under it. The claim's
-`motion.basis` gives the most B over its steps. A claim failing gives the
-first failing step's moment and terms; holding, its value nearest its
-bound over the steps. Between steps it is an estimate, as every effort
-is (`"accuracy": null`, its `solved_inputs` naming its effort), unless
-it is bounded there (below).
+effort)`. Its band B is what can move that effort: rounding, the
+departures of bodies read at rest, the bodies' measured masses, and a
+coupling's loss resting on bodies it leaves out. With X the claim's
+`(accuracy x)` (0 where it gives none), the step holds where the value is
+at least B − X, fails where it is below −B − X (or where the effort at
+that moment is past a limit by more than its own band and X), and is
+`unknown` between, saying the effort, the limits and B's parts. `ink
+effort`'s facts and `(effort-rms PATH)` carry the same band. A failing
+claim gives its first failing moment; a holding one its value nearest
+its bound. Between moments an effort is an estimate (`"accuracy": null`),
+unless it is bounded there.
 
-**Between its moments** an effort claim on a mechanism the bound covers
-is bounded, not estimated. Over each step its effort is inverse dynamics
-in interval arithmetic rounded outward, over every moment of the step at
-once. Each moving body's share is the virtual work of its mass moving
-with its placement x = R u + p: along coordinate k, the integral over its
-mass of (dR_k u + dp_k) . (R″ u + p″ − g), linear in its mass, first
-moment and second moment, so it reads only its placement's second rates
-and its partials along the coordinates; each load acts through its
-point's partial velocities, as at a moment. Every number is read over the
-step as its bound there, its bound at the step's middle and its rate's
-bound over the step, and each sum is the meet of its plain bound and its
-mean value form, which shrinks with the step's square. Each body's
-measured mass, centre and inertia lie anywhere in their proven bounds;
-the drives' constant ratios are inverted in intervals; the limits are
-bounded over the step, so a torque-speed line is read over every speed
-the step passes. A step whose bound lies inside the limits throughout is
-proven. One whose bound crosses a limit is halved while that may settle
-it, at most 4096 halvings in all, and where the claim fails at a halved
-step's middle, past its masses' band, that moment is its witness and the
-halved steps are read (a 5 N bump 0.2 ms wide between 16 even moments, a
-dip 2 µs wide in a rating that follows the speed). A step not settled
-(its bound still crossing a limit at the budget, as a body spinning too
-fast for a step's bound of its rotation leaves it, or crossing at its
-middle within what the masses or the rounding are known to) keeps its
-moments' reading, as above: an estimate there. `motion.basis` says how
-many steps were proven, how many halvings it took, and how many were
-left to their moments. The bound covers a rigid mechanism whose motion is
-written as a field of t, its drives' ratios constant and as many drives
-as coordinates in each set they join. It is not made, and the steps are
-read as above, where the motion is simulated or sprung, moves through a
-solve made again at each moment (a loop's closure), has couplings or a
-carried body's material running round its path, where drives share a
-coordinate (their split rests on their limits) or a drive's ratio moves,
-where a spinning body's departure from round is not known within its
-measure, or where a rating is one number; `motion.basis` says which.
+**Between its moments** an effort claim is bounded, not estimated, on a
+rigid mechanism whose motion is a field of t, with as many drives as
+coordinates in each set they join or more, its couplings a fixed-axis
+train (belts, meshes, racks and screws between shafts that do not move)
+each giving its efficiency, and its rating not one number. Each step's
+effort is enclosed over every moment of the step at once: a step whose
+bound lies inside the limits is proven, one crossing a limit is halved
+(at most 4096 halvings in all), and a failure found at a halved step's
+middle is its witness. A step not settled (a dead point, a bound still
+crossing at the budget) keeps its moments' reading, an estimate. The
+bound is not made where the motion is simulated, sprung or moves through
+a solve, carries material round a path, or has other couplings (a planet
+on its carrier, a routed belt, a one-way line that can go slack, more
+than 8 places a loss is charged). `motion.basis` says which, and how
+many steps were proven, halved and left to their moments.
 
 ### Scope and limits
 
@@ -1478,9 +1494,5 @@ What is not modelled:
 
 Known limits of what is found:
 
-- A single coupling's loss is on the power through its ends' own joints:
-  where its ends' joints turn in frames moving apart and the power enters
-  through the one with no joint (a planet's sun held still, its carrier
-  driven), none is charged.
 - A simulation runs to the moment asked, past the call's time limit;
   under `ink mcp` such a call is stopped at the limit with no answer.

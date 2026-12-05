@@ -1,59 +1,32 @@
-//! Interference: every pair of a target's instances whose boxes meet,
-//! claimed disjoint outside their declared contact zones (contacts, and
-//! relations with a zone), to the accuracy asked (by default the model's,
-//! as a claim's: ModelView::accuracy), each answered as a `disjoint`
-//! claim is. Still pairs are proven in parallel, each question once
-//! (pairs placed alike, in a frame of their own: pairs::framed), and
-//! answered by the claims' own step (claims::answer); pairs that move over
-//! the motion are checked as `disjoint` claims are (claims::ask), their
-//! searches side by side.
-//! Results are typed; clients name and present them (`ink interfere`).
-
 use crate::InkError;
 use crate::claims::{self, Check, ClaimOptions, Status};
 use crate::motion::{self, Asked, Found, Search};
 use crate::pairs::{self, Framed};
-use crate::view::ModelView;
+use crate::view::{ModelView, receive_before_stop};
 use crate::{Claim, Inexact, Item, PlacedRelation};
 use ink_core::V3;
 use ink_core::eval::Ctx;
 use ink_core::tape::Tape;
 use ink_kernel::query::{self, Verdict, max_extent};
 use ink_kernel::ranged::{self, Proof, ProofOptions};
+use ink_kernel::stop::reached;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// The pairs to check, found (`plan`): what the answer says besides its
-/// pairs, and each pair's question, built.
+#[derive(Default)]
 pub struct Plan {
-    /// The accuracy the pairs are asked to, mm, but those whose parts
-    /// declare tolerances (Pair::tolerances).
     pub accuracy: f64,
-    /// Items resting on a solve with no value here, with its error: no
-    /// pair with one is checked (as assert's claims: ModelView::refusal).
+    pub planning_incomplete: bool,
     pub unsolved_items: Vec<(String, InkError)>,
-    /// Items not proven bounded: checked against every other item.
     pub unbounded_items: Vec<String>,
-    /// Pairs apart by their boxes, proven (to the accuracy).
     pub apart: usize,
-    /// Pairs apart by their boxes, these and those of which one reads
-    /// inexact inputs (an estimate).
     pub boxed_apart: usize,
-    /// The contacts and relations under the target, which pairs name by
-    /// index (Pair::zones, Pair::relations).
     pub relations: Vec<PlacedRelation>,
-    /// What is asked at one moment though its question reads t
-    /// (claims::reads_t: its items' fields and zones), no span covering
-    /// it: each pair so asked, and each such instance in none of them
-    /// (its pairs apart by their boxes there), with that moment.
     pub one_moment: Vec<(String, f64)>,
     items: Vec<Item>,
     candidates: Vec<(usize, usize)>,
     regions: Vec<(V3, V3)>,
-    /// Each pair's region holds all of its intersection at every moment of
-    /// the motion: it is its parts' boxes' (one of them is bounded), each
-    /// holding its part at every moment (motion::boxes_of).
     boxed: Vec<bool>,
     facts: Vec<Facts>,
     zones: Vec<Option<u32>>,
@@ -61,69 +34,40 @@ pub struct Plan {
     riding: Vec<bool>,
     questions: Vec<Question>,
     asks: Vec<(usize, usize, Option<Framed>)>,
-    /// Each pair's accuracy.
     tols: Vec<f64>,
+    planned_motion: Option<(f64, f64)>,
+    planned_ctx: Option<Ctx>,
 }
 
-/// A pair's answer: its items, its contact zones and relations (indices
-/// into Plan::relations), the inexact inputs it reads, whether its
-/// intersection is proven bounded, and what checking it found.
 pub struct Pair {
     pub items: [String; 2],
-    /// The relations whose zones its proof leaves out.
     pub zones: Vec<usize>,
-    /// The relations between its items (a kind says what relate says).
     pub relations: Vec<usize>,
-    /// The inexact inputs it reads (sampled fields, solved values): then
-    /// it is an estimate.
     pub inexact: Inexact,
-    /// Its intersection is proven bounded. Else it was examined in the
-    /// window only: apart there is not apart (`status`).
     pub whole: bool,
-    /// What gave it its accuracy, where not its default: --accuracy, or
-    /// its parts' tolerances (claims::finest).
     pub accuracy_by: Option<claims::AccuracyBy>,
     pub answer: Answer,
-    /// Wall-clock milliseconds it took: its own proof's (a still pair), or
-    /// its own wall time, built, searched and finished (a moving one).
     pub ms: Option<f64>,
-    /// Answered from the cache: a still pair whose question another pair
-    /// asked first (Some(true); the first, None); a moving pair none of
-    /// whose kernel answers was computed.
     pub cached: Option<bool>,
-    /// The one moment it was asked at though its question reads t
-    /// (Plan::one_moment).
     pub one_moment: Option<f64>,
 }
 
-/// What checking a pair found.
 pub enum Answer {
-    /// A still pair's claim, its proof proven beside the others' (as a
-    /// `disjoint` claim answers it: claims::answer), with its overlap's
-    /// volume where it overlaps.
     Still { check: Check, volume: Option<Volume> },
-    /// A moving pair's claim, checked over the motion.
     Moving { check: Check },
-    /// Not checked: the call's time limit had passed.
     NotBegun,
-    /// Not checked: a contact zone of its rests on a solve with no value
-    /// here, as the error says.
     Unsolved(String),
 }
 
-/// An overlap's volume, estimated; measured in a pair's frame, scaled by
-/// its |det R|.
 pub struct Volume {
     pub estimate: f64,
 }
 
 impl Pair {
-    /// Whether it was found overlapping.
     pub fn overlaps(&self) -> bool {
         self.status() == Status::Fails
     }
 
-    /// Its status: its claim's.
     pub fn status(&self) -> Status {
         match &self.answer {
             Answer::Still { check, .. } | Answer::Moving { check, .. } => check.status,
@@ -132,7 +76,6 @@ impl Pair {
     }
 }
 
-/// What a pair is besides its answer (Pair's fields).
 struct Facts {
     items: [String; 2],
     zones: Vec<usize>,
@@ -141,13 +84,11 @@ struct Facts {
     whole: bool,
     one_moment: Option<f64>,
     accuracy_by: Option<claims::AccuracyBy>,
-    /// A still pair's field as placed, with its zones (Plan::world_question).
     world: Option<u32>,
 }
 
 impl Facts {
     fn pair(&self, answer: Answer, ms: Option<f64>, cached: Option<bool>) -> Pair {
-        let one_moment = self.one_moment;
         Pair {
             items: self.items.clone(),
             zones: self.zones.clone(),
@@ -158,28 +99,20 @@ impl Facts {
             answer,
             ms,
             cached,
-            one_moment,
+            one_moment: self.one_moment,
         }
     }
 }
 
-/// A still pair's question (`prove_pairs`): its field clipped to its
-/// region, and whether it is asked in a shared frame (pairs::framed).
 struct Question {
     node: u32,
     region: (V3, V3),
     framed: bool,
-    /// The accuracy it is asked to, its pairs'.
     tol: f64,
-    /// With a zone: the intersection (clipped as `node` is) and the zone, the
-    /// question being no point inside the one and not inside the other
-    /// (query::Except), `node` max(f, -zone).
     except: Option<(u32, u32)>,
 }
 
-/// The question for intersection f where `zone` is not, in region lo..hi:
-/// its field (clipped) and, with a zone, its two shapes (`Question`).
-fn outside(v: &mut ModelView, f: u32, zone: Option<u32>, (lo, hi): (V3, V3)) -> (u32, Option<(u32, u32)>) {
+fn clipped_overlap(v: &mut ModelView, f: u32, zone: Option<u32>, (lo, hi): (V3, V3)) -> (u32, Option<(u32, u32)>) {
     match zone {
         None => (v.doc.clip(f, lo, hi), None),
         Some(z) => {
@@ -189,8 +122,19 @@ fn outside(v: &mut ModelView, f: u32, zone: Option<u32>, (lo, hi): (V3, V3)) -> 
     }
 }
 
-/// What interfere checks without a target: root, else every body, each
-/// unplaced at its own origin, so refused once an assembly places a body.
+fn placed_fields(v: &mut ModelView, items: &[Item], (i, j): (usize, usize)) -> (u32, u32) {
+    (v.doc.placed_field(&items[i]), v.doc.placed_field(&items[j]))
+}
+
+fn placed_intersection(v: &mut ModelView, items: &[Item], pair: (usize, usize)) -> u32 {
+    let (a, b) = placed_fields(v, items, pair);
+    v.doc.g.max(a, b)
+}
+
+fn reads_inexact(seen: &mut HashMap<u32, bool>, v: &ModelView, certified: &[u32], f: u32) -> bool {
+    *seen.entry(f).or_insert_with(|| v.doc.inexact(&[f], certified).any())
+}
+
 pub fn default_items(v: &mut ModelView) -> Result<Vec<Item>, InkError> {
     let d = &v.doc;
     if d.body("root").is_none() && d.assembly("root").is_none() && d.assemblies.iter().any(|a| a.instances.iter().any(|i| d.body(&i.child).is_some())) {
@@ -199,27 +143,23 @@ pub fn default_items(v: &mut ModelView) -> Result<Vec<Item>, InkError> {
     Ok(v.doc.default_items()?)
 }
 
-/// The pairs of `all` (a target's items, `target` what it places, where
-/// it names a body or assembly: Doc::target) to check, at `res`, to
-/// `accuracy` (None: each pair's parts', claims::finest), and each still
-/// pair's question.
 pub fn plan(v: &mut ModelView, all: Vec<Item>, target: Option<&crate::Target>, res: Option<f64>, accuracy: Option<f64>) -> Result<Plan, InkError> {
     if all.len() < 2 {
         return Err(InkError::msg("interfere needs a target with at least two instances"));
     }
-    // Every question over its ranged params' whole range, as the claims'
-    // entry points: a pointwise view (a library caller's) would box each
-    // item at one value and call pairs apart that meet at another.
+    if reached() {
+        return Ok(Plan { accuracy: accuracy.unwrap_or_else(|| v.accuracy()), planning_incomplete: true, ..Default::default() });
+    }
     v.scope_question()?;
+    let (planned_motion, planned_ctx) = (v.motion, v.ctx.clone());
     let given = accuracy;
     let accuracy = accuracy.unwrap_or_else(|| v.accuracy());
-    // As assert's claims (ModelView::refusal): an item resting on a solve
-    // with no value here is left out, with the solve's error, and the rest
-    // are checked. Over a motion, an item that moves with t is solved at
-    // each step. An item's field is placed only where read: over a motion,
-    // and for the pairs whose boxes meet asked in the world.
+    let stopped = || Ok(Plan { accuracy, planning_incomplete: true, ..Default::default() });
     let (mut items, mut unsolved_items, mut item_motion) = (Vec::new(), Vec::new(), Vec::new());
     for it in all {
+        if reached() {
+            return stopped();
+        }
         let motion = motion::FieldMotion::of_item(v, &it);
         let reads = v.doc.placed_reads(std::slice::from_ref(&it));
         match v.refusal(&reads).filter(|_| motion == motion::FieldMotion::Still) {
@@ -230,10 +170,7 @@ pub fn plan(v: &mut ModelView, all: Vec<Item>, target: Option<&crate::Target>, r
             }
         }
     }
-    // Contacts and relations: a relation's zone is a contact's. Those
-    // enclosing assemblies declare between its parts are the target's too.
     let relations = target.map_or_else(Vec::new, |t| v.doc.relations_of(t));
-    // A relation's end covers an item if it names it or one of its parents.
     let covers = |end: &str, label: &str| label == end || label.starts_with(&format!("{end}/"));
     let relating = |p: &str, q: &str| -> Vec<usize> {
         (0..relations.len())
@@ -244,76 +181,53 @@ pub fn plan(v: &mut ModelView, all: Vec<Item>, target: Option<&crate::Target>, r
             .collect()
     };
     let zone = |k: usize| relations[k].zone;
-    // Items that read inexact inputs (Doc::inexact: sampled fields, solved
-    // values): every pair with one is measured, and so is its box. What
-    // reads one of a union's parts reads one, so each field is asked once.
     let certified = v.certified();
-    let mut reads_inexact: HashMap<u32, bool> = HashMap::new();
-    let measured: Vec<bool> = items
-        .iter()
-        .map(|it| v.doc.placed_reads(std::slice::from_ref(it)).into_iter().any(|f| *reads_inexact.entry(f).or_insert_with(|| v.doc.inexact(&[f], &certified).any())))
-        .collect();
-    // Over a motion, boxes holding each item at every moment of it.
+    let mut seen: HashMap<u32, bool> = HashMap::new();
+    let measured: Vec<bool> = items.iter().map(|it| v.doc.placed_reads(std::slice::from_ref(it)).into_iter().any(|f| reads_inexact(&mut seen, v, &certified, f))).collect();
     let (mut bounds, mut whole, mut over) = (Vec::with_capacity(items.len()), Vec::with_capacity(items.len()), Vec::with_capacity(items.len()));
     for (b, w, o) in motion::boxes_of(v, &items, &item_motion) {
         bounds.push(b);
         whole.push(w);
         over.push(o);
     }
-    // Outside ink's range, no pair is answered, by boxes or otherwise: its
-    // parts' numbers and the target's contact zones', over the span asked.
+    if reached() {
+        return stopped();
+    }
     let mut fields = v.doc.placed_reads(&items);
     fields.extend(relations.iter().filter_map(|r| r.zone));
     let scope = crate::validity::scope(v);
-    // Each pair's accuracy: the one given, else its parts' (Doc::parts_of:
-    // an item's body, or what a def is made of), as a claim's.
     let mut made_of: HashMap<u32, Vec<Option<(String, f64)>>> = HashMap::new();
     let parts: Vec<Vec<Option<(String, f64)>>> = items.iter().map(|it| made_of.entry(it.shape).or_insert_with(|| v.doc.parts_of(it.shape)).clone()).collect();
     let finest = given.or_else(|| parts.iter().flatten().flatten().map(|t| t.1).reduce(f64::min)).map_or(accuracy, |t| t.min(accuracy));
     crate::validity::refuse(&v.doc, &scope, &fields, bounds.iter().flatten().map(|b| (b.0, b.1)), res.unwrap_or(finest).min(finest))?;
     let exact: Vec<bool> = measured.iter().map(|m| !m).collect();
     let (candidates, boxed_apart, among) = pairs::candidate_pairs(&bounds, &whole, &over, &[&exact]);
+    if reached() {
+        return stopped();
+    }
     drop(over);
     let apart = among[0];
-    // The reach of each pair neither of whose items is bounded (pair_region),
-    // found for all of them at once.
-    let open: Vec<u32> = candidates
-        .iter()
-        .filter(|&&(i, j)| !whole[i] && !whole[j])
-        .map(|&(i, j)| {
-            let (a, b) = (v.doc.placed_field(&items[i]), v.doc.placed_field(&items[j]));
-            v.doc.g.max(a, b)
-        })
-        .collect();
+    let open: Vec<u32> = candidates.iter().filter(|&&(i, j)| !whole[i] && !whole[j]).map(|&pair| placed_intersection(v, &items, pair)).collect();
     v.reach_all(&open);
+    if reached() {
+        return stopped();
+    }
     let mut regions = Vec::with_capacity(candidates.len());
     let mut pair_whole = Vec::with_capacity(candidates.len());
     for &c in &candidates {
+        if reached() {
+            return stopped();
+        }
         let (r, w) = pair_region(v, &items, c, &bounds, &whole);
         regions.push(r);
         pair_whole.push(w);
     }
     let boxed: Vec<bool> = candidates.iter().map(|&(i, j)| whole[i] || whole[j]).collect();
-    // Narrow phase: each pair's field as a graph node now (cheap); it is
-    // compiled inside the parallel proof and focused on the pair's region at
-    // once, so a pair against a huge union (a screen of 10 000 holes) holds
-    // only the parts near it, and only one full tape per thread exists.
-    // Overlap inside the pair's contact zones is intended: it is left out.
-    let pair_relations: Vec<Vec<usize>> = candidates.iter().map(|&(i, j)| relating(&items[i].label, &items[j].label)).collect();
-    let pair_zones: Vec<Vec<usize>> = pair_relations.iter().map(|rs| rs.iter().copied().filter(|&k| zone(k).is_some()).collect()).collect();
-    // A pair's inputs are what its items' fields read and its zones: the
-    // refusal and measured rules apply to them all (a zone may read t or a
-    // solve).
+    let mut pair_relations = Vec::with_capacity(candidates.len());
+    let mut pair_zones = Vec::with_capacity(candidates.len());
     let mut pair_inputs: Vec<Vec<u32>> = Vec::with_capacity(candidates.len());
     let mut zones: Vec<Option<u32>> = Vec::with_capacity(candidates.len());
-    // A pair whose zone rests on a solve with no value here: unknown, with
-    // the solve's error.
     let mut unsolved: Vec<Option<String>> = vec![None; candidates.len()];
-    // Pairs that move over the motion: an item or a zone of theirs does.
-    // Of those, the pairs whose items ride one rigid group (the same moving
-    // instance, nothing below it moving: motion::rigid_group) and whose
-    // zones do not move keep their placement relative to each other: a still
-    // question, asked once in that instance's frame.
     let groups: Vec<Option<usize>> = match v.motion {
         Some(span) => items.iter().zip(&item_motion).map(|(it, &m)| if m == motion::FieldMotion::UnboundedSpeed { None } else { motion::rigid_group(v, it, span) }).collect(),
         None => vec![Some(0); items.len()],
@@ -324,7 +238,12 @@ pub fn plan(v: &mut ModelView, all: Vec<Item>, target: Option<&crate::Target>, r
     };
     let mut moving: Vec<bool> = Vec::with_capacity(candidates.len());
     let mut riding: Vec<bool> = Vec::with_capacity(candidates.len());
-    for (k, (&(i, j), zs)) in candidates.iter().zip(&pair_zones).enumerate() {
+    for (k, &(i, j)) in candidates.iter().enumerate() {
+        if reached() {
+            return stopped();
+        }
+        let rs = relating(&items[i].label, &items[j].label);
+        let zs: Vec<_> = rs.iter().copied().filter(|&k| zone(k).is_some()).collect();
         let mut inputs = v.doc.placed_reads(&items[i..=i]);
         inputs.extend(v.doc.placed_reads(&items[j..=j]));
         moving.push(item_motion[i] != motion::FieldMotion::Still || item_motion[j] != motion::FieldMotion::Still);
@@ -342,13 +261,9 @@ pub fn plan(v: &mut ModelView, all: Vec<Item>, target: Option<&crate::Target>, r
         }
         zones.push(z);
         pair_inputs.push(inputs);
+        pair_relations.push(rs);
+        pair_zones.push(zs);
     }
-    // Each pair's own inexact inputs: what its fields read is what each
-    // reads, so a pair of items and a zone reading none reads none.
-    // Asked at one moment though the question reads t: no span covers
-    // it and the run asked for none. Looked for only where the model
-    // reads t at all; a pair reads it where one of its parts or its zones
-    // does.
     let at = v.unspanned_moment().filter(|_| claims::model_reads_t(v));
     let pair_one_moment: Vec<Option<f64>> = pair_inputs.iter().map(|inputs| at.and_then(|_| claims::one_moment_of(v, inputs))).collect();
     let mut one_moment: Vec<(String, f64)> = Vec::new();
@@ -366,19 +281,17 @@ pub fn plan(v: &mut ModelView, all: Vec<Item>, target: Option<&crate::Target>, r
             }
         }
     }
-    let zone_inexact: Vec<bool> = zones.iter().map(|z| z.is_some_and(|z| *reads_inexact.entry(z).or_insert_with(|| v.doc.inexact(&[z], &certified).any()))).collect();
-    let (mut tols, mut pair_by) = (Vec::with_capacity(candidates.len()), Vec::with_capacity(candidates.len()));
-    for &(i, j) in &candidates {
-        let (tol, by) = match given {
+    let zone_inexact: Vec<bool> = zones.iter().map(|z| z.is_some_and(|z| reads_inexact(&mut seen, v, &certified, z))).collect();
+    let (tols, mut pair_by): (Vec<f64>, Vec<_>) = candidates
+        .iter()
+        .map(|&(i, j)| match given {
             Some(x) => (x, Some(claims::AccuracyBy::Run)),
             None => {
                 let (tol, parts) = claims::finest(accuracy, parts[i].iter().chain(&parts[j]).cloned());
                 (tol, Some(parts).filter(|p| !p.is_empty()).map(claims::AccuracyBy::Tolerance))
             }
-        };
-        tols.push(tol);
-        pair_by.push(by);
-    }
+        })
+        .unzip();
     let facts: Vec<Facts> = (0..candidates.len())
         .map(|k| {
             let (i, j) = candidates[k];
@@ -398,12 +311,10 @@ pub fn plan(v: &mut ModelView, all: Vec<Item>, target: Option<&crate::Target>, r
             }
         })
         .collect();
-    // Pairs that move over the motion are checked as a claim over it is
-    // (motion: t ranged), their searches side by side; the rest, and
-    // those riding one group, are proven at once, in parallel.
     let still: Vec<usize> = (0..candidates.len()).filter(|&k| (!moving[k] || riding[k]) && unsolved[k].is_none()).collect();
     let mut plan = Plan {
         accuracy,
+        planning_incomplete: false,
         unsolved_items,
         unbounded_items: items.iter().zip(&whole).filter(|(_, w)| !**w).map(|(it, _)| it.label.clone()).collect(),
         apart,
@@ -421,15 +332,14 @@ pub fn plan(v: &mut ModelView, all: Vec<Item>, target: Option<&crate::Target>, r
         questions: Vec::new(),
         asks: Vec::with_capacity(still.len()),
         tols,
+        planned_motion,
+        planned_ctx: Some(planned_ctx),
     };
-    // Each still pair's question: asked in a frame of its own (pairs::framed:
-    // one of its parts', else the deepest instance holding it), where its
-    // fields are bodies placed rigidly and its zones are in its ends'
-    // coordinates, so pairs placed alike (every copy of a sub-assembly, a
-    // screw on each of its nuts, on a carriage or not) are one question; else
-    // where it lies, its fields placed.
     let mut asked: HashMap<(u32, u64), usize> = HashMap::new();
     for &k in &still {
+        if reached() {
+            break;
+        }
         let world = plan.world_question(v, k);
         plan.facts[k].world = Some(world.node);
         let (i, j) = plan.candidates[k];
@@ -437,8 +347,6 @@ pub fn plan(v: &mut ModelView, all: Vec<Item>, target: Option<&crate::Target>, r
             plan.facts[k].zones.iter().map(|&z| plan.relations[z].local.filter(|l| l.b.is_none()).map(|l| (l.a, plan.relations[z].a.as_str()))).collect();
         let frame = parts.filter(|_| plan.facts[k].whole && !plan.facts[k].inexact.any()).and_then(|p| pairs::framed(v, &plan.items[i], &plan.items[j], &p, plan.tols[k]));
         let Some(fr) = frame else {
-            // Riding a group, it is asked in its frame or over t: the
-            // world's question holds at one moment.
             if plan.riding[k] {
                 continue;
             }
@@ -448,17 +356,13 @@ pub fn plan(v: &mut ModelView, all: Vec<Item>, target: Option<&crate::Target>, r
         };
         let (fa, fb) = (fr.items[0].0, fr.items[1].0);
         let f = v.doc.g.max(fa, fb);
-        let (node, except) = outside(v, f, fr.zone, fr.region);
-        // Riding a moving group, it is proven once only where its whole
-        // question in the group's frame reads no t: a zone still in the
-        // world moves in that frame (it counter-moves), and its parts may
-        // too. Else over t, as one with no frame.
-        if plan.riding[k] && claims::reads_t(v, &[node]) {
+        let (node, except) = clipped_overlap(v, f, fr.zone, fr.region);
+        let question = Question { node, except, region: fr.region, tol: plan.tols[k], framed: true };
+        if plan.riding[k] && claims::reads_t(v, &[question.node]) {
             continue;
         }
-        let tol = plan.tols[k];
-        let q = *asked.entry((node, tol.to_bits())).or_insert_with(|| {
-            plan.questions.push(Question { node, region: fr.region, framed: true, tol, except });
+        let q = *asked.entry((question.node, question.tol.to_bits())).or_insert_with(|| {
+            plan.questions.push(question);
             plan.questions.len() - 1
         });
         plan.asks.push((k, q, Some(fr)));
@@ -466,12 +370,6 @@ pub fn plan(v: &mut ModelView, all: Vec<Item>, target: Option<&crate::Target>, r
     Ok(plan)
 }
 
-/// Where a pair of items can meet, and whether that holds all of their
-/// intersection: inside the intersection of their boxes (each field is
-/// positive outside its own proven bounds), so proofs start there, clipped
-/// to it. For a pair of items neither of which is bounded, their
-/// intersection's own reach: it may be bounded (or empty) all the same; if
-/// not, the window, and only results that need all of it say so.
 fn pair_region(v: &mut ModelView, items: &[Item], (i, j): (usize, usize), bounds: &[Option<(V3, V3, f64)>], whole: &[bool]) -> ((V3, V3), bool) {
     let (mut lo, mut hi) = ([f64::NEG_INFINITY; 3], [f64::INFINITY; 3]);
     for k in [i, j].into_iter().filter(|&k| whole[k]) {
@@ -481,8 +379,7 @@ fn pair_region(v: &mut ModelView, items: &[Item], (i, j): (usize, usize), bounds
     }
     let mut w = whole[i] || whole[j];
     if !w {
-        let (a, b) = (v.doc.placed_field(&items[i]), v.doc.placed_field(&items[j]));
-        let f = v.doc.g.max(a, b);
+        let f = placed_intersection(v, items, (i, j));
         let r = v.reach(f);
         (lo, hi, w) = (r.lo, r.hi, r.whole);
     }
@@ -490,12 +387,8 @@ fn pair_region(v: &mut ModelView, items: &[Item], (i, j): (usize, usize), bounds
     ((lo.map(|v| v - pad), hi.map(|v| v + pad)), w)
 }
 
-/// A pair's row of a caller's answer, reported with it as it is decided
-/// (`report`).
 pub type Row<'a> = dyn Fn(&Pair) -> Option<serde_json::Value> + Sync + 'a;
 
-/// Pair p, decided, reported (claims::progress) with its row, so a call
-/// stopped at its time limit gives the rows of the pairs done.
 fn report(p: Pair, row: &Row) -> Pair {
     let mut done = serde_json::json!({"done": p.items, "status": p.status().as_str(), "ms": p.ms});
     if let Some(r) = row(&p) {
@@ -505,85 +398,60 @@ fn report(p: Pair, row: &Row) -> Pair {
     p
 }
 
-/// How many moving pairs past the one being checked are judged ahead
-/// (`Judging`): a fixed number, so what is built in the graph, and in what
-/// order, is the same on every machine.
 const AHEAD: usize = 64;
 
-/// What a judgement found ahead sends back: its pair's place in the order,
-/// the reach (None: begun past the call's time limit, or once the call
-/// stopped judging) or its panic, and whether the cache did not answer it.
 type Judged = (usize, std::thread::Result<Option<crate::Reach>>, bool);
 
-/// A moving pair's judgement over the motion, as its check asks it
-/// (validity::outside: a box holding its intersection over the span, to
-/// learn its farthest coordinate): its region where that holds all of it
-/// at every moment (Plan::boxed) and is inside ink's range, so that it
-/// judges the pair as a still pair's region does (validity::outside_region);
-/// else the reach of its intersection over the span, searched.
 enum Judgement {
     Region(crate::Reach),
     Search(crate::view::ReachSearch),
 }
 
-/// The moving pairs' judgements over the motion, found ahead of their
-/// checks. Each check judges its pair's range there first
-/// (claims::validate): with no region to judge it on, a search of its own
-/// before the pair is measured, which, one pair after another, kept one
-/// thread busy while the rest of the pool sat idle. Here the judgements of
-/// the next AHEAD pairs are found, those searched on the runners
-/// (ink_kernel::runners), side by side, while the view checks the pairs
-/// before them, and each is handed to its pair's check
-/// (ModelView::found_ahead), which takes it in place of searching. Those
-/// still queued once the call stops judging (it has its answer, past its
-/// time limit, or it is unwound) are not begun (`stop`).
 struct Judging {
     tx: std::sync::mpsc::Sender<Judged>,
     rx: std::sync::mpsc::Receiver<Judged>,
-    /// The cells its pairs' accuracy reaches (ClaimOptions::res).
     res: Option<f64>,
-    /// The call stopped judging (Drop).
     stop: Arc<std::sync::atomic::AtomicBool>,
-    /// The pairs judged ahead so far (their places in the order: moving[..sent]).
     sent: usize,
-    /// Each judgement begun, by its pair's place, with its key in the view.
-    keys: HashMap<usize, (u32, crate::view::Scope)>,
-    /// Those back, not yet handed to their checks.
-    back: HashMap<usize, (Option<crate::Reach>, bool)>,
+    pending: HashMap<usize, PendingJudgement>,
+}
+
+struct PendingJudgement {
+    key: (u32, crate::view::Scope),
+    answer: Option<(Option<crate::Reach>, bool)>,
 }
 
 impl Judging {
     fn new(res: Option<f64>) -> Judging {
         let (tx, rx) = std::sync::mpsc::channel();
-        Judging { tx, rx, res, stop: Default::default(), sent: 0, keys: HashMap::new(), back: HashMap::new() }
+        Judging { tx, rx, res, stop: Default::default(), sent: 0, pending: HashMap::new() }
     }
 
-    /// The judgement of the pair at place p in `moving`, handed to the view
-    /// for its check, once back (it is begun now if it was not), the next
-    /// AHEAD pairs' begun: whether the cache did not answer it.
     fn before(&mut self, plan: &Plan, v: &mut ModelView, moving: &[usize], p: usize) -> bool {
-        while self.sent < moving.len().min(p + 1 + AHEAD) {
+        while self.sent < moving.len().min(p + 1 + AHEAD) && !reached() {
             let q = self.sent;
-            match plan.judge_ahead(v, moving[q], self.res) {
-                Some((key, Judgement::Region(r))) => {
-                    self.keys.insert(q, key);
-                    self.back.insert(q, (Some(r), false));
-                }
-                Some((key, Judgement::Search(search))) => {
-                    judge(q, move || search.run(), &self.tx, &self.stop);
-                    self.keys.insert(q, key);
-                }
-                None => {}
+            if let Some((key, judgement)) = plan.judge_ahead(v, moving[q], self.res) {
+                let answer = match judgement {
+                    Judgement::Region(r) => Some((Some(r), false)),
+                    Judgement::Search(search) => {
+                        judge(q, move || search.run(), &self.tx, &self.stop);
+                        None
+                    }
+                };
+                self.pending.insert(q, PendingJudgement { key, answer });
             }
             self.sent += 1;
         }
-        let Some(key) = self.keys.remove(&p) else { return false };
-        while !self.back.contains_key(&p) {
-            let (q, r, computed) = self.rx.recv().expect("a judgement sends what it found");
-            // A panic in it raised here, as it would have been in its check.
-            self.back.insert(q, (r.unwrap_or_else(|p| std::panic::resume_unwind(p)), computed));
+        if !self.pending.contains_key(&p) {
+            return false;
         }
-        let (r, computed) = self.back.remove(&p).expect("its judgement is back");
+        while self.pending[&p].answer.is_none() {
+            let Some((q, r, computed)) = receive_before_stop(&self.rx) else { return false };
+            let r = r.unwrap_or_else(|p| std::panic::resume_unwind(p));
+            self.pending.get_mut(&q).expect("judgement begun").answer = Some((r, computed));
+        }
+        let PendingJudgement { key, answer } = self.pending.remove(&p).expect("judgement begun");
+        let (r, computed) = answer.expect("its judgement is back");
         if let Some(r) = r {
             v.found_ahead(key, r);
         }
@@ -592,34 +460,23 @@ impl Judging {
 }
 
 impl Drop for Judging {
-    /// The call has its answer, or is unwound: what is still queued is not
-    /// begun, and what runs is not waited for (past the time limit it
-    /// stops; else no pair is left to check).
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
-/// The judgement of the pair at place q, `search`, run on a runner, what it
-/// found sent back, a panic too, as `beside` sends a search's: not begun
-/// past the call's time limit, nor once its caller stopped judging (`stop`).
 fn judge(q: usize, search: impl FnOnce() -> crate::Reach + Send + 'static, tx: &std::sync::mpsc::Sender<Judged>, stop: &Arc<std::sync::atomic::AtomicBool>) {
     let (tx, stop) = (tx.clone(), stop.clone());
     ink_kernel::runners::spawn(move || {
         let before = ink_kernel::cache::here().0;
-        let begun = || !stop.load(std::sync::atomic::Ordering::Relaxed) && !ink_kernel::stop::reached();
+        let begun = || !stop.load(std::sync::atomic::Ordering::Relaxed) && !reached();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| begun().then(search)));
         _ = tx.send((q, r, ink_kernel::cache::here().0 > before));
     });
 }
 
-/// What a moving pair's search sends back: the pair, what it found (or its
-/// panic), its wall time, and whether the cache did not answer it.
 type Sent = (usize, std::thread::Result<Found>, Duration, bool);
 
-/// Pair k's search run on a runner (ink_kernel::runners), beside the view
-/// and the other pairs', what it found sent back, a panic too: the view,
-/// which keeps a sender itself, would otherwise wait for it forever.
 fn beside(k: usize, search: impl FnOnce() -> Found + Send + 'static, tx: &std::sync::mpsc::Sender<Sent>) {
     let tx = tx.clone();
     ink_kernel::runners::spawn(move || {
@@ -629,17 +486,11 @@ fn beside(k: usize, search: impl FnOnce() -> Found + Send + 'static, tx: &std::s
     });
 }
 
-/// What `ink interfere` asks at one moment though it reads t, in a view
-/// scoped as interfere scopes it: its default target's plan and each
-/// assembly's no other places, as `plan` finds them (Plan::one_moment:
-/// the pairs it would check, and its moving instances apart by their
-/// boxes). A target interfere refuses asks nothing. Named, for `ink check`.
 pub fn at_one_moment(v: &mut ModelView) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     if !claims::model_reads_t(v) || v.motion_over(v.doc.spans_hull()).is_err() || v.unspanned_moment().is_none() {
         return out;
     }
-    // Placed, or a copy of it built with arguments is.
     let placed: std::collections::HashSet<String> =
         v.doc.assemblies.iter().flat_map(|a| a.instances.iter()).flat_map(|i| [Some(i.child.clone()), v.doc.assembly(&i.child).and_then(|c| c.of.clone())]).flatten().collect();
     let tops: Vec<String> = v.doc.assemblies.iter().filter(|a| a.of.is_none() && !placed.contains(&a.name) && a.name != "root").map(|a| a.name.clone()).collect();
@@ -650,8 +501,6 @@ pub fn at_one_moment(v: &mut ModelView) -> Vec<String> {
         };
         let target = v.doc.target(name.as_deref().unwrap_or("root"));
         let Ok(items) = items else { continue };
-        // Planned only where its parts' fields or its zones read t: else
-        // no pair of it, nor part, is asked at one moment.
         let mut reads = v.doc.placed_reads(&items);
         reads.extend(target.as_ref().map_or_else(Vec::new, |t| v.doc.relations_of(t)).iter().filter_map(|r| r.zone));
         if claims::one_moment_of(v, &reads).is_none() {
@@ -667,29 +516,93 @@ pub fn at_one_moment(v: &mut ModelView) -> Vec<String> {
     out
 }
 
+#[derive(Clone, Copy)]
+enum ParamScope {
+    Point(f64),
+    Span(f64, f64),
+}
+
+fn param_scope(ctx: &Ctx, k: u32, include_derived_band: bool) -> Option<ParamScope> {
+    let finite_span = |(lo, hi): (f64, f64)| (lo.is_finite() && hi.is_finite() && lo <= hi).then_some((lo, hi));
+    match ctx.p_spans.iter().find(|s| s.k == k) {
+        Some(s) => {
+            let (s_lo, s_hi) = finite_span(s.span)?;
+            let (lo, hi) = if include_derived_band && s.derived {
+                let (b_lo, b_hi) = finite_span(s.band)?;
+                (s_lo.min(b_lo), s_hi.max(b_hi))
+            } else {
+                (s_lo, s_hi)
+            };
+            Some(ParamScope::Span(lo, hi))
+        }
+        None => {
+            let x = ctx.params.get(k as usize).copied()?;
+            x.is_finite().then_some(ParamScope::Point(x))
+        }
+    }
+}
+
+fn params_within(doc: &crate::Doc, roots: &[u32], cur: &Ctx, planned: &Ctx) -> bool {
+    let mut ks: Vec<usize> = doc.params_read(roots);
+    for s in doc.solves_under(&ks) {
+        ks.extend(&doc.solves[s].reads);
+        ks.extend(&doc.solves[s].owns);
+    }
+    ks.sort_unstable();
+    ks.dedup();
+    ks.into_iter().all(|k| match (param_scope(planned, k as u32, false), param_scope(cur, k as u32, true)) {
+        (Some(ParamScope::Point(p)), Some(ParamScope::Point(c))) => p == c,
+        (Some(ParamScope::Span(p_lo, p_hi)), Some(ParamScope::Span(c_lo, c_hi))) => p_lo <= c_lo && c_lo <= c_hi && c_hi <= p_hi,
+        _ => false,
+    })
+}
+
 impl Plan {
-    /// What each pair is estimated to cost (ink::cost), by its name as
-    /// its progress gives it ("a ~ b"): null where it is not estimated.
     pub fn estimates(&self, v: &mut ModelView) -> serde_json::Map<String, serde_json::Value> {
         let mut out = serde_json::Map::new();
-        for (k, &(i, j)) in self.candidates.iter().enumerate().filter(|(k, _)| self.unsolved[*k].is_none()) {
-            let (fa, fb) = (v.doc.placed_field(&self.items[i]), v.doc.placed_field(&self.items[j]));
+        for (k, &pair) in self.candidates.iter().enumerate().take_while(|_| !reached()).filter(|(k, _)| self.unsolved[*k].is_none()) {
+            let (fa, fb) = placed_fields(v, &self.items, pair);
             out.insert(self.facts[k].items.join(" ~ "), crate::cost::proof(v, &[fa, fb]).json());
         }
         out
     }
 
-    /// Moving pair k's judgement over the motion at cells `res`, as its
-    /// check asks it (validity::outside: a box holding its intersection over
-    /// the span, which its claim searches, disjoint or outside its zones),
-    /// to find ahead (`Judging`): its key (ModelView::reach_ahead) and its
-    /// region, else its reach's search. None: no motion, the view has it,
-    /// or one asked otherwise: a pair reading a solve on t is judged over
-    /// what that sets ranged (claims::judged_scope).
+    fn proven_box(&self, v: &mut ModelView, k: usize, res: Option<f64>) -> Option<motion::ProvenBox> {
+        let planned_span = self.planned_motion?;
+        let planned_ctx = self.planned_ctx.as_ref()?;
+        let cur_span = v.motion?;
+        if !(planned_span.0 <= cur_span.0 && cur_span.0 <= cur_span.1 && cur_span.1 <= planned_span.1) {
+            return None;
+        }
+        if v.ctx.t_span.is_some() || planned_ctx.t_span.is_some() {
+            return None;
+        }
+        if !self.boxed[k] || self.facts[k].inexact.any() {
+            return None;
+        }
+        let (a, b) = placed_fields(v, &self.items, self.candidates[k]);
+        let roots: Vec<u32> = [a, b].into_iter().chain(self.zones[k]).collect();
+        if v.doc.solves_read(&roots).iter().any(|&s| v.doc.solves[s].on_t) {
+            return None;
+        }
+        if !params_within(&v.doc, &[a, b], &v.ctx, planned_ctx) {
+            return None;
+        }
+        let region = self.regions[k];
+        if !(0..3).all(|d| region.0[d].is_finite() && region.1[d].is_finite() && region.0[d] < region.1[d]) {
+            return None;
+        }
+        let at = crate::validity::scope(v);
+        if crate::validity::outside_region(&v.doc, &at, region, None, self.tols[k], res).is_some() {
+            return None;
+        }
+        let field = v.doc.g.max(a, b);
+        Some(motion::ProvenBox { field, span: planned_span, region })
+    }
+
     fn judge_ahead(&self, v: &mut ModelView, k: usize, res: Option<f64>) -> Option<((u32, crate::view::Scope), Judgement)> {
         v.motion?;
-        let (i, j) = self.candidates[k];
-        let (a, b) = (v.doc.placed_field(&self.items[i]), v.doc.placed_field(&self.items[j]));
+        let (a, b) = placed_fields(v, &self.items, self.candidates[k]);
         let roots: Vec<u32> = [a, b].into_iter().chain(self.zones[k]).collect();
         if v.doc.solves_read(&roots).iter().any(|&s| v.doc.solves[s].on_t) {
             return None;
@@ -697,66 +610,41 @@ impl Plan {
         let f = v.doc.g.max(a, b);
         let at = crate::validity::scope(v);
         let key = v.reach_ahead(&at, f)?;
-        // Its region holds all of its intersection at every moment, proven
-        // (no part's box an estimate's): the judgement its check makes of
-        // a box holding it, which, inside ink's range, is the still pair's.
-        let region = self.regions[k];
-        if self.boxed[k] && !self.facts[k].inexact.any() && crate::validity::outside_region(&v.doc, &at, region, None, self.tols[k], res).is_none() {
-            return Some((key, Judgement::Region(crate::Reach { lo: region.0, hi: region.1, whole: true })));
+        if let Some(pb) = self.proven_box(v, k, res) {
+            return Some((key, Judgement::Region(crate::Reach { lo: pb.region.0, hi: pb.region.1, whole: true, stopped: false })));
         }
         Some((key, Judgement::Search(v.reach_search(&at, f))))
     }
 
-    /// Pair k's question where it lies, its fields placed.
     fn world_question(&self, v: &mut ModelView, k: usize) -> Question {
-        let (i, j) = self.candidates[k];
-        let (fa, fb) = (v.doc.placed_field(&self.items[i]), v.doc.placed_field(&self.items[j]));
-        let f = v.doc.g.max(fa, fb);
-        let (node, except) = outside(v, f, self.zones[k], self.regions[k]);
-        Question { node, region: self.regions[k], framed: false, tol: self.tols[k], except }
+        let f = placed_intersection(v, &self.items, self.candidates[k]);
+        let region = self.regions[k];
+        let (node, except) = clipped_overlap(v, f, self.zones[k], region);
+        Question { node, except, region, tol: self.tols[k], framed: false }
     }
 
-    /// Every pair checked, in order, at cell size `res` (None: automatic). Each is reported as it is decided
-    /// (claims::progress), with its row of the caller's answer, `row`, so
-    /// a call stopped at its time limit gives the rows of the pairs done.
     pub fn run(self, v: &mut ModelView, res: Option<f64>, row: &Row) -> Result<Vec<Pair>, InkError> {
         claims::progress(serde_json::json!({"total": self.candidates.len(), "of": "pairs", "kept": true}));
-        // What each will cost, for a caller that may stop the run.
         if ink_kernel::progress::reporting() {
             claims::progress(serde_json::json!({"estimates": self.estimates(v)}));
         }
         let n = self.candidates.len();
         let mut rows: Vec<Option<Pair>> = (0..n).map(|_| None).collect();
         let mut again = Vec::new();
-        let opts = ClaimOptions { res, ..Default::default() };
         for (k, pair) in prove_pairs(v, &self.questions, &self.asks, &self.facts, res, row) {
             match pair {
                 Some(p) => rows[k] = Some(p),
                 None => again.push(k),
             }
         }
-        // What its frame left to the world (a witness not shown inside
-        // there): where it lies; riding a group, over t below.
         again.retain(|&k| !self.riding[k]);
         again.sort_unstable();
-        let questions: Vec<Question> = again.iter().map(|&k| self.world_question(v, k)).collect();
-        let asks: Vec<(usize, usize, Option<Framed>)> = again.iter().enumerate().map(|(q, &k)| (k, q, None)).collect();
+        let questions: Vec<Question> = again.iter().take_while(|_| !reached()).map(|&k| self.world_question(v, k)).collect();
+        let asks: Vec<(usize, usize, Option<Framed>)> = again.iter().take(questions.len()).enumerate().map(|(q, &k)| (k, q, None)).collect();
         for (k, pair) in prove_pairs(v, &questions, &asks, &self.facts, res, row) {
             rows[k] = pair;
         }
-        // Moving pairs, in order: each one's question is built here, in the
-        // graph, one after another; its search (motion::Search: tapes
-        // alone) runs beside the others' while the next is built, and what it
-        // found is finished here as it comes back, which may ask another. The
-        // searches share the runners, their pieces in turn (ink_kernel::runners). A
-        // search whose question another in flight asks (its key in the answer
-        // cache: every copy of a sub-assembly) waits for that one, then is
-        // answered from the cache. At most twice the pool's threads are in
-        // flight or waiting, each holding its tapes. A pair's ms is its own
-        // wall time (built, searched sharing the threads, finished); cached,
-        // that none of it was computed.
-        // Moving pairs run beside each other (ClaimOptions::beside).
-        let opts = ClaimOptions { beside: true, ..opts };
+        let opts = ClaimOptions { res, beside: true, ..Default::default() };
         struct Waiting {
             then: Box<dyn FnOnce(&mut ModelView, Found) -> Result<Asked<Answer>, InkError>>,
             key: Option<u128>,
@@ -765,42 +653,30 @@ impl Plan {
         }
         let (tx, rx) = std::sync::mpsc::channel::<Sent>();
         let mut waiting: HashMap<usize, Waiting> = HashMap::new();
-        // The keys of the searches in flight, each with the pairs whose search
-        // asks the same, held back until it returns.
         let mut flying: HashMap<u128, Vec<(usize, Search)>> = HashMap::new();
         let cap = 2 * rayon::current_num_threads();
         let moving: Vec<usize> = (0..n).filter(|&k| self.unsolved[k].is_none() && rows[k].is_none()).collect();
         let mut queue = moving.iter().copied().enumerate();
         let mut judging = Judging::new(res);
-        // Searches that may replace a pair's answer (motion::Upgrade: t
-        // ranged after its sampled answer), begun once every pair has an
-        // answer, as runners free, until the call's time limit: what each
-        // stands in for (its pair, check, joint's word, time).
         let mut deferred: std::collections::VecDeque<(usize, motion::Upgrade, Check, Duration, bool)> = Default::default();
         let misses = || ink_kernel::cache::here().0;
         loop {
-            let next = if waiting.len() < cap { queue.next() } else { None };
+            let next = if waiting.len() < cap && !reached() { queue.next() } else { None };
             let (k, asked, spent, computed) = match next {
-                // Past the call's time limit the rest are not begun, as
-                // assert's claims (a pair's setup alone, its shapes and joint,
-                // is milliseconds: tens of thousands of them would run ten
-                // minutes on).
-                Some((_, k)) if ink_kernel::stop::reached() => {
-                    rows[k] = Some(report(self.facts[k].pair(Answer::NotBegun, None, None), row));
-                    continue;
-                }
                 Some((p, k)) => {
                     let start = Instant::now();
                     let ahead = judging.before(&self, v, &moving, p);
+                    if reached() {
+                        continue;
+                    }
                     let before = misses();
                     claims::progress(serde_json::json!({"running": self.facts[k].items}));
-                    let (i, j) = self.candidates[k];
-                    let (a, b) = (v.doc.placed_field(&self.items[i]), v.doc.placed_field(&self.items[j]));
-                    let asked = over_motion(v, (a, b), self.zones[k], ClaimOptions { accuracy: Some(self.tols[k]), ..opts })?;
+                    let (a, b) = placed_fields(v, &self.items, self.candidates[k]);
+                    let proven = self.proven_box(v, k, res);
+                    let asked = over_motion(v, (a, b), self.zones[k], proven, ClaimOptions { accuracy: Some(self.tols[k]), ..opts })?;
                     (k, asked, start.elapsed(), ahead || misses() > before)
                 }
-                // Every pair answered: an upgrade begun as a runner frees.
-                None if waiting.len() < cap && !deferred.is_empty() && !ink_kernel::stop::reached() => {
+                None if waiting.len() < cap && !deferred.is_empty() && !reached() => {
                     let (k, up, check, spent, computed) = deferred.pop_front().expect("an upgrade");
                     let start = Instant::now();
                     match (up.start)(v)? {
@@ -810,9 +686,6 @@ impl Plan {
                             rows[k] = Some(report(self.facts[k].pair(Answer::Moving { check }, Some(ms), Some(false)), row));
                             continue;
                         }
-                        // Its search waits as a first answer's does: on one
-                        // in flight that asks the same (every copy of a
-                        // sub-assembly), then from the cache.
                         motion::Later::Wait(search, then) => {
                             let then: Box<dyn FnOnce(&mut ModelView, Found) -> Result<Asked<Answer>, InkError>> =
                                 Box::new(move |v, found| Ok(Asked::Done(Answer::Moving { check: then(v, found)?.unwrap_or(check) })));
@@ -822,12 +695,13 @@ impl Plan {
                 }
                 None if waiting.is_empty() => break,
                 None => {
-                    let (k, found, took, computed) = rx.recv().expect("a search sends what it found");
-                    // A search that panicked panics here, as it would searched in turn.
+                    let Some((k, found, took, computed)) = receive_before_stop(&rx) else { break };
                     let found = found.unwrap_or_else(|p| std::panic::resume_unwind(p));
                     let w = waiting.remove(&k).expect("a pair waits on its search");
                     for (h, search) in w.key.and_then(|key| flying.remove(&key)).unwrap_or_default() {
-                        beside(h, move || search.run(), &tx);
+                        if !reached() {
+                            beside(h, move || search.run(), &tx);
+                        }
                     }
                     let (start, before) = (Instant::now(), misses());
                     let asked = (w.then)(v, found)?;
@@ -864,36 +738,30 @@ impl Plan {
             .enumerate()
             .map(|(k, p)| match &self.unsolved[k] {
                 Some(why) => report(self.facts[k].pair(Answer::Unsolved(why.clone()), None, None), row),
-                None => p.expect("every pair is checked or not begun"),
+                None => p.unwrap_or_else(|| {
+                    debug_assert!(reached(), "every pair is checked unless the time limit passed");
+                    report(self.facts[k].pair(Answer::NotBegun, None, None), row)
+                }),
             })
             .collect())
     }
 }
 
-/// The proofs of still pairs (`asks`: each pair's index into `facts`; its
-/// question's into `questions`; its frame), each question proven once, in
-/// parallel, and each of its pairs answered as a `disjoint` claim to the
-/// accuracy is (claims::answer) and reported as decided (`row`), with the
-/// overlap's volume; None where the pair is to be asked in the world. A
-/// framed question is asked to the accuracy less the frame's share, at the
-/// cells the accuracy reaches, and moved to each pair's world (`framed`).
-/// The first pair asking a question gives its proof's time; the others are
-/// `cached`.
 fn prove_pairs(v: &ModelView, questions: &[Question], asks: &[(usize, usize, Option<Framed>)], facts: &[Facts], res: Option<f64>, row: &Row) -> Vec<(usize, Option<Pair>)> {
     use rayon::prelude::*;
+    if reached() {
+        return Vec::new();
+    }
     let ctx = v.ctx.clone();
     let mut of: Vec<Vec<usize>> = vec![Vec::new(); questions.len()];
     for (n, &(_, q, _)) in asks.iter().enumerate() {
         of[q].push(n);
     }
-    // Each question's ranged params (a witness names these). A disjoint
-    // claim's accuracy is a length.
     let reads: Vec<Vec<(u32, (f64, f64))>> = questions.iter().map(|q| v.ranged_reads(&[q.node])).collect();
     let quantity = Some(crate::units::Quantity::Length);
     let g = &v.doc.g;
     let why: Vec<Option<String>> =
         asks.iter().map(|(_, q, fr)| crate::validity::outside_region(&v.doc, &ctx, questions[*q].region, fr.as_ref().map(|fr| &fr.at), questions[*q].tol, res)).collect();
-    // Each question's proof options, at its accuracy.
     let proving: Vec<ProofOptions> = questions.iter().map(|q| v.proof_options(res, q.tol)).collect();
     questions
         .par_iter()
@@ -901,12 +769,13 @@ fn prove_pairs(v: &ModelView, questions: &[Question], asks: &[(usize, usize, Opt
         .zip(&of)
         .zip(&reads)
         .flat_map_iter(|(((n, q), of), read)| {
+            if reached() {
+                return Vec::new();
+            }
             let (lo, hi) = q.region;
             let (tol, world) = (q.tol, &proving[n]);
             let shared = ProofOptions { tol: Framed::asked(tol), ..*world };
             let asked = Instant::now();
-            // The proof focuses it on the region (when not cached); the
-            // volume's descent prunes it cell by cell.
             let tape = Arc::new(Tape::new(g, q.node));
             let outside = |k: usize, why: &String| {
                 let unknown = Check { accuracy: None, ..claims::checked(claims::Status::Unknown, claims::Evidence::Outside(why.clone())) };
@@ -925,16 +794,8 @@ fn prove_pairs(v: &ModelView, questions: &[Question], asks: &[(usize, usize, Opt
             let except = q.except.map(|(a, z)| ink_kernel::query::Except { a: Arc::new(Tape::new(g, a)), b: Arc::new(Tape::new(g, z)) });
             let p = ranged::prove_except(&tape, except.as_ref(), &ctx, lo, hi, if q.framed { &shared } else { world });
             let proof_ms = asked.elapsed();
-            // Overlap volume for colliding pairs, measured once a pair gives
-            // it (a frame's witness not shown in the world gives none: the
-            // world measures its own).
             let measured = std::cell::OnceCell::new();
             let volume = || *measured.get_or_init(|| p.disproven().then(|| overlap_volume(&tape, &ctx, q.region)).flatten());
-            // How it held: outright only where a frame reads back exactly;
-            // its near point found in the question (once, where in the
-            // scope with it), moved to each pair's world and confirmed on
-            // the pair's world field there (a frame moved at the view's
-            // values: a point it misplaces is not confirmed).
             let candidates = std::cell::OnceCell::new();
             let check = |c: Proof, k: usize, fr: Option<&Framed>| {
                 let held = Some(match fr {
@@ -964,7 +825,6 @@ fn prove_pairs(v: &ModelView, questions: &[Question], asks: &[(usize, usize, Opt
                         _ if let Some(w) = &why[a] => Some(outside(*k, w)),
                         None => Some(Answer::Still { check: check(p.clone(), *k, None), volume: volume().map(|estimate| Volume { estimate }) }),
                         Some(fr) => framed(&p, fr, &tape, &ctx, tol).map(|proof| {
-                            // Its volume is the frame's, measured.
                             let volume = volume().map(|x| Volume { estimate: x * fr.det.mid() });
                             Answer::Still { check: check(proof, *k, Some(fr)), volume }
                         }),
@@ -981,12 +841,6 @@ fn prove_pairs(v: &ModelView, questions: &[Question], asks: &[(usize, usize, Opt
         .collect()
 }
 
-/// A question's proof in a pair's frame `fr` (pairs::framed), moved to the
-/// world: holds where it holds; fails where the cube that puts the cube of
-/// half-side the accuracy about the witness's world point inside the
-/// world's pair (`Framed::cube`) is shown inside the pair in the frame, at
-/// the witness's params; unknown with its undecided cell's box moved.
-/// None: a witness not so shown, which the world is asked.
 fn framed(p: &Proof, fr: &Framed, tape: &Tape, ctx: &Ctx, tol: f64) -> Option<Proof> {
     use ink_core::interval::I;
     let verdict = match &p.verdict {
@@ -1009,28 +863,20 @@ fn framed(p: &Proof, fr: &Framed, tape: &Tape, ctx: &Ctx, tol: f64) -> Option<Pr
                 let (a, b) = fr.at.aabb(lo, hi);
                 [a, b]
             });
-            // Its attained accuracy is the frame's, which the frame's
-            // rounding moves: none is given.
             Verdict::Unknown { cells: *cells, volume: volume * fr.det.mid(), ended: *ended, cell, attained: None, hunt: *hunt }
         }
     };
     Some(Proof { verdict, res: p.res, tol, exact: p.exact, loose: Vec::new(), deepest: p.deepest })
 }
 
-/// A moving pair checked over the motion as a claim (claims::ask), a
-/// apart from b outside its zones.
-fn over_motion(v: &mut ModelView, (a, b): (u32, u32), zone: Option<u32>, opts: ClaimOptions) -> Result<Asked<Answer>, InkError> {
-    // Apart outside the zone: what they share lies in it.
+fn over_motion(v: &mut ModelView, (a, b): (u32, u32), zone: Option<u32>, proven: Option<motion::ProvenBox>, opts: ClaimOptions) -> Result<Asked<Answer>, InkError> {
     let claim = match zone {
         None => Claim::Disjoint(a, b),
         Some(z) => Claim::Subset(v.doc.g.max(a, b), z),
     };
-    claims::ask(v, claim, None, opts)?.then(v, move |_, check| Ok(Asked::Done(Answer::Moving { check })))
+    claims::ask_with_box(v, claim, None, opts, proven)?.then(v, move |_, check| Ok(Asked::Done(Answer::Moving { check })))
 }
 
-/// The volume of a pair's intersection (its tape) in its region,
-/// estimated as `ink mass` measures one (query::measured). None: it has no
-/// box.
 fn overlap_volume(tape: &Arc<Tape>, ctx: &Ctx, (lo, hi): (V3, V3)) -> Option<f64> {
     let (blo, bhi, _) = query::bounds_quick(tape, ctx, lo, hi)?;
     Some(query::measured(tape, &[None], false, ctx, blo, bhi, query::Until::Accuracy(query::ACCURACY)).sums[0])
@@ -1040,9 +886,6 @@ fn overlap_volume(tape: &Arc<Tape>, ctx: &Ctx, (lo, hi): (V3, V3)) -> Option<f64
 mod tests {
     use super::*;
 
-    /// A moving pair's search that panics sends its panic back, for the
-    /// view to raise: the view keeps a sender itself, so it would wait for
-    /// the search forever (interfere hanging past its time limit).
     #[test]
     fn a_search_that_panics_is_sent_back() {
         let (tx, rx) = std::sync::mpsc::channel::<Sent>();
@@ -1051,39 +894,37 @@ mod tests {
         assert!(k == 7 && found.is_err());
     }
 
-    /// Two cubes, b moving 1 mm along x over a second, overlapping at
-    /// every moment, `at` mm from the origin along x, planned: the view and
-    /// its plan.
-    fn moving_cubes(at: f64) -> (ModelView, Result<Plan, InkError>) {
+    fn planned(src: &str, motion: Option<(f64, f64)>) -> (ModelView, Result<Plan, InkError>) {
         static CORE: crate::Registry = crate::Registry::new(&[]);
-        let src = format!(
-            "(import \"std\")\n(t-span 0 1s)\n(body cube (shape (box 2 2 2)))\n\
-             (assembly root (instance a cube (at (move {at} 0 0))) (instance b cube (at (move (+ {at} (* 1mm/s t)) 0 0))))"
-        );
-        let doc = crate::Doc::load_str_in(&CORE, &src, "t", std::path::Path::new("."), &[]).unwrap();
+        let doc = crate::Doc::load_str_in(&CORE, src, "t", std::path::Path::new("."), &[]).unwrap();
         let (ctx, _) = doc.ctx_at(&[], 0.0).unwrap();
         let mut v = ModelView::new(doc, ctx);
-        v.set_motion(Some((0.0, 1.0))).unwrap();
+        if motion.is_some() {
+            v.set_motion(motion).unwrap();
+        }
         let (items, target) = (v.doc.items("root").unwrap(), v.doc.target("root"));
         let plan = plan(&mut v, items, target.as_ref(), None, None);
         (v, plan)
     }
 
-    /// Pair 0's check over the motion, as Plan::run asks it.
+    fn moving_cubes(at: f64) -> (ModelView, Result<Plan, InkError>) {
+        let src = format!(
+            "(import \"std\")\n(t-span 0 1s)\n(body cube (shape (box 2 2 2)))\n\
+             (assembly root (instance a cube (at (move {at} 0 0))) (instance b cube (at (move (+ {at} (* 1mm/s t)) 0 0))))"
+        );
+        planned(&src, Some((0.0, 1.0)))
+    }
+
     fn check_moving(v: &mut ModelView, plan: &Plan) -> Check {
-        let (a, b) = (v.doc.placed_field(&plan.items[0]), v.doc.placed_field(&plan.items[1]));
+        let (a, b) = placed_fields(v, &plan.items, (0, 1));
+        let proven = plan.proven_box(v, 0, None);
         let opts = ClaimOptions { accuracy: Some(plan.tols[0]), beside: true, ..Default::default() };
-        match over_motion(v, (a, b), plan.zones[0], opts).unwrap().wait(v).unwrap() {
+        match over_motion(v, (a, b), plan.zones[0], proven, opts).unwrap().wait(v).unwrap() {
             Answer::Moving { check } => check,
             _ => unreachable!("a moving pair's answer"),
         }
     }
 
-    /// A moving pair whose parts are boxed over the motion is judged on its
-    /// region (no search), and its check reads that judgement, found ahead
-    /// (Judging): the cubes' check fails as it does judged by its own
-    /// reach; handed a reach out past ink's range instead, it answers that
-    /// it is outside the range, as it would had it found that reach itself.
     #[test]
     fn a_moving_pair_boxed_over_the_motion_is_judged_on_its_region() {
         let (mut v, plan) = moving_cubes(0.0);
@@ -1095,20 +936,16 @@ mod tests {
         v.found_ahead(key, r);
         assert_eq!(check_moving(&mut v, &plan).status, Status::Fails);
         let (key, _) = plan.judge_ahead(&mut v, 0, None).expect("judged ahead");
-        v.found_ahead(key, crate::Reach { lo: [-1e12; 3], hi: [1e12; 3], whole: true });
+        v.found_ahead(key, crate::Reach { lo: [-1e12; 3], hi: [1e12; 3], whole: true, stopped: false });
         let c = check_moving(&mut v, &plan);
         assert!(c.status == Status::Unknown && matches!(&c.evidence, claims::Evidence::Outside(why) if why.contains("outside ink's range")), "{:?}", c.evidence);
     }
 
-    /// One whose region is not inside ink's range is judged by its reach,
-    /// searched, as its check would search it (ModelView::reach over the
-    /// span); so is one whose region does not hold all of it.
     #[test]
     fn a_moving_pair_judged_otherwise_searches_the_views_reach() {
         let (mut v, plan) = moving_cubes(0.0);
         let mut plan = plan.unwrap();
-        let (a, b) = (v.doc.placed_field(&plan.items[0]), v.doc.placed_field(&plan.items[1]));
-        let f = v.doc.g.max(a, b);
+        let f = placed_intersection(&mut v, &plan.items, (0, 1));
         let at = crate::validity::scope(&v);
         let reach = v.at_point(at.clone(), |v| v.reach(f));
         for (region, boxed) in [(([6e7; 3], [6e7 + 2.0; 3]), true), (plan.regions[0], false)] {
@@ -1118,8 +955,6 @@ mod tests {
         }
     }
 
-    /// A moving part 60 km from the origin is outside ink's range at the
-    /// accuracy asked: refused, as its box is.
     #[test]
     fn a_moving_part_60_km_away_is_outside_the_range() {
         let (_, plan) = moving_cubes(6e7);
@@ -1127,8 +962,6 @@ mod tests {
         assert!(e.message.contains("outside ink's range"), "{}", e.message);
     }
 
-    /// A judgement that panics is sent back, for the view to raise, as a
-    /// search's is; one queued once its caller stops judging is not begun.
     #[test]
     fn a_judgement_that_panics_is_sent_back_and_one_stopped_is_not_begun() {
         let (tx, rx) = std::sync::mpsc::channel::<Judged>();
@@ -1142,21 +975,203 @@ mod tests {
         assert!(q == 4 && matches!(r, Ok(None)));
     }
 
-    /// A library caller's view is pointwise: plan scopes it over the
-    /// ranged params itself, so two cubes apart at u = 0 that meet at
-    /// u = 10 are not called apart by their boxes at one value.
     #[test]
     fn a_pointwise_view_is_planned_over_its_ranges() {
-        static CORE: crate::Registry = crate::Registry::new(&[]);
         let src = "(import \"std\")\n(def u (ranged 0 10))\n(body cube (shape (box 2 2 2)))\n\
                    (assembly root (instance a cube) (instance b cube (at (move (- 10 u) 0 0))))";
-        let doc = crate::Doc::load_str_in(&CORE, src, "t", std::path::Path::new("."), &[]).unwrap();
-        let (ctx, _) = doc.ctx_at(&[], 0.0).unwrap();
-        let mut v = ModelView::new(doc, ctx);
-        let (items, target) = (v.doc.items("root").unwrap(), v.doc.target("root"));
-        let plan = plan(&mut v, items, target.as_ref(), None, None).unwrap();
+        let (mut v, plan) = planned(src, None);
+        let plan = plan.unwrap();
         assert_eq!((plan.apart, plan.candidates.len()), (0, 1));
         let pairs = plan.run(&mut v, None, &|_| None).unwrap();
         assert!(pairs[0].overlaps());
+    }
+
+    #[test]
+    fn world_frame_ranged_upgrade_reuses_proven_box_for_unbounded_partner() {
+        let disjoint = "(import \"std\")\n(t-span 0 1s)\n\
+            (body b (shape (box 2 2 2)))\n\
+            (body wall (shape (- (+ 10 (* 1 (/ t 1s))) x)))\n\
+            (assembly root (instance a b (at (move (* 2mm/s t) 0 0))) (instance w wall))";
+        let (mut v, plan) = planned(disjoint, Some((0.0, 1.0)));
+        let plan = plan.unwrap();
+        assert_eq!(plan.unbounded_items, vec!["root/w"]);
+        assert!(plan.boxed[0]);
+        assert_eq!(plan.proven_box(&mut v, 0, None).expect("proven box").region, plan.regions[0]);
+        let pairs = plan.run(&mut v, None, &|_| None).unwrap();
+        let Answer::Moving { check } = &pairs[0].answer else { panic!("moving") };
+        assert_eq!(check.status, Status::Holds);
+        assert!(check.motion.as_ref().is_some_and(|m| m.ranged), "settled by t ranged");
+        assert!(check.accuracy.is_some());
+
+        let world_wait = "(import \"std\")\n(t-span 0 1s)\n\
+            (def blur (/ 1 (+ 0.5 (- (sin (* 6 (/ t 1s))) (sin (+ (* 6 (/ t 1s)) 1e-6))))))\n\
+            (body b (shape (box 2 2 2)))\n\
+            (body wall (shape (- 10 x)))\n\
+            (assembly root (instance a b) (instance w wall (at (move blur 0 0))))";
+        let (mut vw, planw) = planned(world_wait, Some((0.0, 1.0)));
+        let planw = planw.unwrap();
+        assert_eq!(planw.unbounded_items, vec!["root/w"]);
+        assert!(planw.boxed[0]);
+        let (aw, bw) = placed_fields(&mut vw, &planw.items, (0, 1));
+        let pbw = planw.proven_box(&mut vw, 0, None).expect("proven box");
+        let optsw = ClaimOptions { accuracy: Some(planw.tols[0]), beside: true, ..Default::default() };
+        let _ = over_motion(&mut vw, (aw, bw), None, Some(pbw), optsw).unwrap().wait(&mut vw).unwrap();
+        let up = vw.upgrades.pop().expect("deferred upgrade");
+        match (up.start)(&mut vw).unwrap() {
+            motion::Later::Wait(search, then) => {
+                assert_eq!(search.region(), planw.regions[0], "world upgrade must reuse plan's proven box, not [-500, 500]^3");
+                let found = search.run();
+                let upgraded = then(&mut vw, found).unwrap().expect("upgraded check");
+                assert_eq!(upgraded.status, Status::Holds);
+                assert!(upgraded.motion.as_ref().is_some_and(|m| m.ranged));
+            }
+            motion::Later::Now(_) => panic!("expected parallel world-frame upgrade search"),
+        }
+
+        let zoned = "(import \"std\")\n(t-span 0 1s)\n\
+            (body b (shape (box 2 2 2)))\n\
+            (body wall (shape (- (+ 0.5 (* 0.2 (/ t 1s))) x)))\n\
+            (assembly root (instance a b) (instance w wall)\n\
+              (contact a w (box 4 4 4)))";
+        let (mut vz, planz) = planned(zoned, Some((0.0, 1.0)));
+        let pairs_z = planz.unwrap().run(&mut vz, None, &|_| None).unwrap();
+        let Answer::Moving { check: cz } = &pairs_z[0].answer else { panic!("moving") };
+        assert_eq!(cz.status, Status::Holds);
+        assert!(cz.motion.as_ref().is_some_and(|m| m.ranged), "zoned pair settled by t ranged");
+
+        let overlapping = "(import \"std\")\n(t-span 0 1s)\n\
+            (body b (shape (box 2 2 2)))\n\
+            (body wall (shape (- (+ 1.5 (* 0 (/ t 1s))) x)))\n\
+            (assembly root (instance a b (at (move (* 2mm/s t) 0 0))) (instance w wall))";
+        let (mut vo, plano) = planned(overlapping, Some((0.0, 1.0)));
+        let pairs_o = plano.unwrap().run(&mut vo, None, &|_| None).unwrap();
+        assert_eq!(pairs_o[0].status(), Status::Fails);
+    }
+
+    #[test]
+    fn proven_box_is_ignored_when_field_span_or_frame_does_not_match() {
+        let tiny_away = ([50.0; 3], [52.0; 3]);
+
+        let world_src = "(import \"std\")\n(t-span 0 1s)\n\
+            (def blur (/ 1 (+ 0.5 (- (sin (* 6 (/ t 1s))) (sin (+ (* 6 (/ t 1s)) 1e-6))))))\n\
+            (body cube (shape (box 2 2 2)))\n\
+            (assembly root (instance a cube) (instance w cube (at (move (+ (- 5 (* 5 (/ t 1s))) (- blur 2)) 0 0))))";
+        let (mut vw, planw) = planned(world_src, Some((0.0, 1.0)));
+        let planw = planw.unwrap();
+        let (aw, bw) = placed_fields(&mut vw, &planw.items, (0, 1));
+        let fw = vw.doc.g.max(aw, bw);
+        let opts = ClaimOptions { accuracy: Some(planw.tols[0]), beside: true, ..Default::default() };
+
+        let bad_span = motion::ProvenBox { field: fw, span: (0.0, 0.5), region: tiny_away };
+        match motion::ranged(&mut vw, &Claim::Disjoint(aw, bw), None, (0.0, 1.0), opts, Some(bad_span)).unwrap() {
+            motion::Ranged::Wait(search, ..) => {
+                assert_ne!(search.region(), tiny_away, "uncertified span must not use proven box");
+                assert!(search.run().disproven(), "collision must still be found");
+            }
+            _ => panic!("expected world-frame ranged search"),
+        }
+
+        let bad_field = motion::ProvenBox { field: aw, span: (0.0, 1.0), region: tiny_away };
+        match motion::ranged(&mut vw, &Claim::Disjoint(aw, bw), None, (0.0, 1.0), opts, Some(bad_field)).unwrap() {
+            motion::Ranged::Wait(search, ..) => {
+                assert_ne!(search.region(), tiny_away, "wrong field must not use proven box");
+                assert!(search.run().disproven(), "collision must still be found");
+            }
+            _ => panic!("expected world-frame ranged search"),
+        }
+
+        let rigid_src = "(import \"std\")\n(t-span 0 1s)\n\
+            (body cube (shape (box 2 2 2)))\n\
+            (assembly root (instance a cube) (instance b cube (at (move (- 10 (* 10 (/ t 1s))) 0 0))))";
+        let (mut vr, planr) = planned(rigid_src, Some((0.0, 1.0)));
+        let mut planr = planr.unwrap();
+        let (ar, br) = placed_fields(&mut vr, &planr.items, (0, 1));
+        let fr = vr.doc.g.max(ar, br);
+        let world_far = motion::ProvenBox { field: fr, span: (0.0, 1.0), region: tiny_away };
+        match motion::ranged(&mut vr, &Claim::Disjoint(ar, br), None, (0.0, 1.0), opts, Some(world_far)).unwrap() {
+            motion::Ranged::Wait(search, ..) => {
+                assert_ne!(search.region(), tiny_away, "world box must never be used in a moving frame");
+                assert!(search.run().disproven(), "collision in moving frame must still be found");
+            }
+            _ => panic!("expected moving-frame ranged search"),
+        }
+
+        let orig_region = planr.regions[0];
+        planr.boxed[0] = false;
+        assert!(planr.proven_box(&mut vr, 0, None).is_none());
+        planr.boxed[0] = true;
+        planr.regions[0] = ([6e7; 3], [6e7 + 2.0; 3]);
+        assert!(planr.proven_box(&mut vr, 0, None).is_none());
+        planr.regions[0] = orig_region;
+        assert!(planr.proven_box(&mut vr, 0, None).is_some());
+    }
+
+    #[test]
+    fn plan_proven_box_rejects_widened_param_or_motion_scope_before_run() {
+        let param_src = "(import \"std\")\n(t-span 0 1s)\n(param p 0)\n(def u (/ t 1s))\n\
+            (body b (shape (box 2 2 2)))\n\
+            (body wall (shape (- (+ 7.5 (* 4000 (* (- u 0.03125) (- u 0.03125)))) x)))\n\
+            (assembly root (instance a b (at (move (+ p (* 0.2 u)) 0 0))) (instance w wall))";
+        let (mut vp, planp) = planned(param_src, Some((0.0, 1.0)));
+        let planp = planp.unwrap();
+        assert_eq!(planp.candidates.len(), 1);
+        assert!(planp.proven_box(&mut vp, 0, None).is_some());
+        vp.set_param_spans(&[(0, (0.0, 8.0))]).unwrap();
+        assert!(planp.proven_box(&mut vp, 0, None).is_none(), "widened param scope must invalidate planned box");
+        let pairs_p = planp.run(&mut vp, None, &|_| None).unwrap();
+        let Answer::Moving { check: cp } = &pairs_p[0].answer else { panic!("moving") };
+        assert_eq!(cp.status, Status::Fails, "collision under widened param range must not be hidden");
+        assert!(cp.motion.as_ref().is_some_and(|m| m.ranged), "collision between sample moments must be caught by t ranged");
+
+        let motion_src = "(import \"std\")\n(t-span 0 1s)\n(def u (/ t 1s))\n\
+            (body b (shape (box 2 2 2)))\n\
+            (body wall (shape (- (+ 6.5 (* 4000 (* (- u 0.78125) (- u 0.78125)))) x)))\n\
+            (assembly root (instance a b (at (move (* 8 u) 0 0))) (instance w wall))";
+        let (mut vm, planm) = planned(motion_src, Some((0.0, 0.5)));
+        let planm = planm.unwrap();
+        assert_eq!(planm.candidates.len(), 1);
+        assert_eq!(planm.proven_box(&mut vm, 0, None).expect("proven box at planned span").span, (0.0, 0.5));
+        vm.set_motion(Some((0.0, 1.0))).unwrap();
+        assert!(planm.proven_box(&mut vm, 0, None).is_none(), "widened motion span must invalidate planned box");
+        let pairs_m = planm.run(&mut vm, None, &|_| None).unwrap();
+        let Answer::Moving { check: cm } = &pairs_m[0].answer else { panic!("moving") };
+        assert_eq!(cm.status, Status::Fails, "collision under widened motion span must not be hidden");
+        assert!(cm.motion.as_ref().is_some_and(|m| m.ranged), "collision between sample moments must be caught by t ranged");
+
+        let (mut vpt, planpt) = planned(param_src, Some((0.0, 1.0)));
+        let planpt = planpt.unwrap();
+        vpt.ctx.params[0] = 8.0;
+        assert!(planpt.proven_box(&mut vpt, 0, None).is_none(), "mutated pointwise param must invalidate planned box");
+
+        let (mut vsw, plansw) = planned(param_src, Some((0.0, 1.0)));
+        let plansw = plansw.unwrap();
+        vsw.set_param_spans(&[(0, (0.0, 0.0))]).unwrap();
+        assert!(plansw.proven_box(&mut vsw, 0, None).is_none(), "pointwise-to-singleton-span mode switch must invalidate planned box");
+
+        let ranged_src = "(import \"std\")\n(t-span 0 1s)\n(param p 0)\n(def u (/ t 1s))\n\
+            (body b (shape (box 2 2 2)))\n\
+            (body wall (shape (- (+ 7.5 (* 4000 (* (- u 0.03125) (- u 0.03125)))) x)))\n\
+            (assembly root (instance a b (at (move (+ p (* 0.2 u)) 0 0))) (instance w wall))";
+        static CORE_R: crate::Registry = crate::Registry::new(&[]);
+        let doc_r = crate::Doc::load_str_in(&CORE_R, ranged_src, "r", std::path::Path::new("."), &[]).unwrap();
+        let (ctx_r, _) = doc_r.ctx_at(&[], 0.0).unwrap();
+        let mut vr = ModelView::new(doc_r, ctx_r);
+        vr.set_motion(Some((0.0, 1.0))).unwrap();
+        vr.set_param_spans(&[(0, (0.0, 0.0))]).unwrap();
+        let (items_r, target_r) = (vr.doc.items("root").unwrap(), vr.doc.target("root"));
+        let planr = plan(&mut vr, items_r, target_r.as_ref(), None, None).unwrap();
+        assert!(planr.proven_box(&mut vr, 0, None).is_some());
+        vr.set_param_spans(&[]).unwrap();
+        assert!(planr.proven_box(&mut vr, 0, None).is_none(), "singleton-span-to-pointwise mode switch must invalidate planned box");
+
+        let (mut vn, plann) = planned(motion_src, Some((0.0, 1.0)));
+        let plann = plann.unwrap();
+        vn.set_motion(Some((0.1, 0.4))).unwrap();
+        assert_eq!(plann.proven_box(&mut vn, 0, None).expect("narrowed span still covered").span, (0.0, 1.0));
+
+        let (mut vs, plans) = planned(motion_src, None);
+        let plans = plans.unwrap();
+        vs.set_motion(Some((0.0, 1.0))).unwrap();
+        assert!(plans.proven_box(&mut vs, 0, None).is_none(), "static plan must not certify a later motion span");
     }
 }

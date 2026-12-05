@@ -1,62 +1,20 @@
-//! Sweeps over ranged params and the call's time limit, studies (`ink
-//! solve`), the queries an agent's loop reads (ray, mass, distance), claims
-//! on numbers, and
-//! `for`'s generated forms.
-
-use crate::common::*;
+use crate::common::{num as n, *};
+use crate::{any_has, has, same};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-/// Numbers compared as numbers (0 is 0.0), the rest as JSON.
-fn same(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
-        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same(p, q)),
-        (Value::Object(x), Value::Object(y)) => x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| same(v, w))),
-        _ => a == b,
-    }
-}
-
-/// A number, NaN where it is none (so every comparison with it fails).
-fn n(v: &Value) -> f64 {
-    v.as_f64().unwrap_or(f64::NAN)
-}
-
-/// Whether a string contains `text`.
-fn has(v: &Value, text: &str) -> bool {
-    v.as_str().is_some_and(|s| s.contains(text))
-}
-
-/// Whether a string names `word` (a name the test gave: a param, a solve,
-/// a part) as a word of its own. What the kernel says around it is the
-/// kernel's, and its tests'.
 fn names(v: &Value, word: &str) -> bool {
     v.as_str().is_some_and(|s| s.split(|c: char| !(c.is_alphanumeric() || "_-./:".contains(c))).any(|w| w == word))
 }
 
-/// Whether any string of a list contains `text`.
-fn any_has(v: &Value, text: &str) -> bool {
-    v.as_array().is_some_and(|a| a.iter().any(|w| has(w, text)))
-}
-
-/// A list's rows by a key of theirs (`name`, `target`).
 fn by(v: &Value, key: &str) -> BTreeMap<String, Value> {
     v.as_array().unwrap_or_else(|| panic!("not a list: {}", pretty(v))).iter().map(|r| (r[key].as_str().unwrap_or("?").to_string(), r.clone())).collect()
 }
 
-/// Each target's mass, by target.
 fn masses(d: &Value) -> BTreeMap<String, f64> {
     by(&d["targets"], "target").into_iter().map(|(k, v)| (k, n(&v["mass"]))).collect()
 }
 
-/// The call's time limit (INK_DEADLINE) `secs` from now; searches stop 3 s
-/// before it.
-fn deadline(secs: f64) -> String {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
-    format!("{:.3}", now + secs)
-}
-
-/// Two calls made side by side: the longer one's time, not their sum.
 fn both<A: Send, B: Send>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) {
     std::thread::scope(|s| {
         let b = s.spawn(b);
@@ -65,21 +23,49 @@ fn both<A: Send, B: Send>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + 
     })
 }
 
-/// A call answering afresh (INK_NO_CACHE), its TMPDIR the scratch's.
 fn fresh<S: AsRef<std::ffi::OsStr>>(sc: &Scratch, args: impl IntoIterator<Item = S>) -> Ink {
     sc.ink(args).env("INK_NO_CACHE", "1")
 }
 
-/// The first claim of an `ink require` answer.
 fn first(d: &Value) -> Value {
     d["requirements"][0].clone()
 }
 
-// ---- ranged sweeps and the call's time limit ----
+#[test]
+fn local_refinement_validates_its_size_and_keys_its_region() {
+    let sc = Scratch::new("local-refinement");
+    let model = |clause: &str| {
+        sc.model(
+            "local.ink",
+            &format!(
+                "(import \"std\") (param at 0.3) (def bar (box 8 4 4))
+(study hot (shape bar) (heat (k 1W/m/K))
+  (temperature cold (face bar (normal -1 0 0)) 20degC) (res 1) {clause})"
+            ),
+        )
+    };
+    let cache = sc.path("cache");
+    let run = |m: &str, at: &str| sc.ink(["solve", m, "--setup", "--param", at]).env("XDG_CACHE_HOME", &cache).env_remove("INK_NO_CACHE").ok();
+    let base = run(&model(""), "at=0.3");
+    assert_eq!(base["grid"]["cells_refined"], 0);
+    let local = model("(refine (- (abs (- x at)) 0.02) 0.4mm)");
+    let cold = run(&local, "at=0.3");
+    assert_eq!(n(&cold["grid"]["refined_res"]), 0.25);
+    assert_eq!(cold["solver"]["cached"], false);
+    assert_eq!(run(&local, "at=0.3")["solver"]["cached"], true);
+    assert_eq!(run(&local, "at=1.3")["solver"]["cached"], false);
+    let moved = run(&model("(refine (- (abs (- y at)) 0.02) 0.4mm)"), "at=0.3");
+    assert_eq!(moved["solver"]["cached"], false);
+    assert_ne!(moved["grid"]["cells_refined"], cold["grid"]["cells_refined"]);
+    let smaller = run(&model("(refine (- (abs (- x at)) 0.02) 0.2mm)"), "at=0.3");
+    assert_eq!(smaller["solver"]["cached"], false);
+    assert_eq!(n(&smaller["grid"]["refined_res"]), 0.125);
+    for size in ["0", "-0.1"] {
+        let bad = model(&format!("(refine x {size})"));
+        message_has(&sc.ink(["check", &bad]).err()["error"]["message"], &["cell size above 0 and finite"]);
+    }
+}
 
-/// A cross turned through a ranged angle inside a ring `r` in (its arms'
-/// tips at 29+). The ring's field has no slope bound (a floor term, as a
-/// belt's select), so the direct clearance search decides.
 const CROSS: &str = r#"(import "std")
 (param a 0)
 (param r 30)
@@ -94,11 +80,6 @@ const CROSS: &str = r#"(import "std")
 
 #[test]
 fn a_clearance_over_a_wide_ranged_turn_is_proven_and_a_failure_gives_the_turn_there() {
-    // A finest cell settled at the angle's middle but not over its span has
-    // the angle halved where it blurs the cell more than the cell's size,
-    // not space: proven (it was unknown, 12648 cells undecided at every
-    // size). A ring 0.9 clear fails, the witness giving the angle there and
-    // the row the ranged params.
     let sc = Scratch::new("st-cross");
     let cross = sc.model("cross.ink", CROSS);
     let (held, failed) =
@@ -113,24 +94,28 @@ fn a_clearance_over_a_wide_ranged_turn_is_proven_and_a_failure_gives_the_turn_th
 }
 
 #[test]
+fn a_study_past_the_time_limit_is_stopped() {
+    let sc = Scratch::new("study-timeout");
+    for name in ["two-materials-heat", "layout"] {
+        let model = format!("{ROOT}/examples/{name}.ink");
+        let d = fresh(&sc, ["require", &model, "--timeout", "0.000001"]).ok();
+        assert!(d["stopped"] == json!(true) && !d.to_string().contains("not proven bounded"), "{name}: {}", pretty(&d));
+    }
+}
+
+#[test]
 fn a_distance_stopped_at_the_time_limit_gives_the_bracket_it_has_saying_so() {
     let sc = Scratch::new("st-dist-limit");
     let cross = sc.model("cross.ink", CROSS);
-    let d = fresh(&sc, ["distance", &cross, "--a", "root/k", "--b", "root/c", "--param", "a=30"]).env("INK_DEADLINE", deadline(-1.0)).ok();
-    // The true distance is 30 - |(28.5, 2)| = 1.43. Stopped before its first
-    // box, the search has no pair yet: no upper bound, a lower one still sound.
+    let d = fresh(&sc, ["distance", &cross, "--a", "root/k", "--b", "root/c", "--param", "a=30"])
+        .env("INK_DEADLINE", format!("{:.3}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() - 1.0))
+        .ok();
     let up = &d["distance"]["upper_witness"];
     assert!(d["stopped"] == json!(true) && n(&d["distance"]["lower_proven"]) <= 1.43 && (up.is_null() || n(up) >= 1.43), "{}", pretty(&d));
 }
 
-// ---- derivatives through solves ----
-
-// ---- solve ----
-
 #[test]
 fn the_shelf_study_converges_in_equilibrium_under_its_weight_and_takes_probes() {
-    // The self-weight is the material's volume times its density. Probes take
-    // --keys and --compact; one outside the grid says so, apart.
     let shelf = fixture("shelf-study.ink");
     let d = ink(["solve", &shelf, "--res", "6"]);
     let w = n(&d["loads"][0]["total"][2]);
@@ -140,6 +125,9 @@ fn the_shelf_study_converges_in_equilibrium_under_its_weight_and_takes_probes() 
         "self-weight {w} against {weight}:\n{}",
         pretty(&json!({"solver": d["solver"], "imbalance": d["equilibrium_imbalance"], "loads": d["loads"]}))
     );
+    let check = ink(["check", &shelf]);
+    assert!(d["sources"].as_str().is_some_and(|s| s.len() == 32) && d["sources"] == check["sources"], "{} against {}", d["sources"], check["sources"]);
+    assert!(d["solved_at_t_s"].as_f64() == Some(0.0), "{}", d["solved_at_t_s"]);
     let t = ink(["solve", &shelf, "--res", "6", "--points", "[[1000,0,0],[-100,5,2]]", "--keys", "von_mises_mpa", "--compact"])["probes"].clone();
     assert!(
         t["columns"] == json!(["von_mises_mpa"])
@@ -155,9 +143,6 @@ fn the_shelf_study_converges_in_equilibrium_under_its_weight_and_takes_probes() 
 
 #[test]
 fn a_solve_is_an_estimate_and_says_which_stress_peak_leaves_out_the_supports() {
-    // accuracy null, as a claim on a study; the peak away from the fixes
-    // says what it excludes (the margin, at least 2 cells: 12 at res 6),
-    // and the near-support peak its margin and that it bounds nothing.
     let d = ink(["solve", &fixture("shelf-study.ink"), "--res", "6"]);
     let (away, near) = (&d["results"]["max_von_mises_mpa"], &d["results"]["max_von_mises_near_supports_mpa"]);
     assert!(
@@ -172,8 +157,6 @@ fn a_solve_is_an_estimate_and_says_which_stress_peak_leaves_out_the_supports() {
     );
 }
 
-/// A solve states its material, and an elastic study gives its Poisson's ratio: none is assumed (a claim
-/// on a part held sideways answers by it, and would rest on a number its file never gave).
 #[test]
 fn a_solve_states_its_material_and_assumes_no_poissons_ratio() {
     let sc = Scratch::new("material-line");
@@ -181,23 +164,14 @@ fn a_solve_states_its_material_and_assumes_no_poissons_ratio() {
     let m = ink(["solve", &sc.model("m.ink", &study.replace("NU", "(nu 0.33)")), "--study", "s"])["material"].clone();
     assert!(n(&m["E_mpa"]) == 70000.0 && n(&m["nu"]) == 0.33 && n(&m["yield_mpa"]) == 200.0 && m.get("nu_assumed").is_none(), "{}", pretty(&m));
     message_has(&sc.ink(["solve", &sc.model("none.ink", &study.replace("NU ", "")), "--study", "s"]).err()["error"]["message"], &["elastic needs (nu ratio)"]);
-    // A material brings its own.
     let named = ink(["solve", &sc.model("named.ink", &study.replace("(E 70000MPa) NU (yield 200MPa)", "(material aluminum-6061)")), "--study", "s"])["material"].clone();
     assert!(n(&named["nu"]) > 0.3 && n(&named["nu"]) < 0.36, "{}", pretty(&named));
 }
 
-/// A 10 mm slab (x 0..10) whose face x < 0 is held at 100 °C from 20 °C
-/// at t = 0, its far face insulated: alpha 0.1211 mm²/s, Fourier number
-/// 0.727 at 600 s.
 const HELD_SLAB: &str = "(import \"std\")\n(param r 0.5)\n(study heat (shape (move (box 11 1 1) 4.5 0 0)) (heat (k 0.2W/m/K) (density 1270kg/m3) (capacity 1300J/kg/K))\n  (temperature face (- x 0) 100degC) (transient (duration 600s) (steps 60) (initial 20degC)) (res r))\n";
 
 #[test]
 fn a_transient_with_a_held_face_converges_to_the_series_solution_as_the_cells_shrink() {
-    // The series solution reads T(10) = 83.051 at 600 s; backward Euler's
-    // 60 steps read it about 0.7% of the rise low, at every cell size. Each
-    // step's residual was relative to a right-hand side the held face's
-    // penalty dominates (as 1/h² against the heat capacity's), so most
-    // steps took no iterations: 0.25 mm cells read 72.9, 0.125 mm 25.8.
     let sc = Scratch::new("st-held-slab");
     let slab = sc.model("slab.ink", HELD_SLAB);
     let series = 83.051;
@@ -210,11 +184,6 @@ fn a_transient_with_a_held_face_converges_to_the_series_solution_as_the_cells_sh
 
 #[test]
 fn a_held_temperature_is_held_as_it_is_at_each_step() {
-    // The slab held at 20 °C, its initial temperature, for 120 s, then at
-    // 100 °C: at 720 s it reads as HELD_SLAB at 600 s, step for step (its
-    // steps end at the switch, the one ending there holding 20). Read once,
-    // at its start, a held temperature held 20 throughout; read at the step
-    // ending at the switch, its heat came a step early.
     let sc = Scratch::new("st-held-in-time");
     let at = |src: &str| {
         let d = sc.ink(["solve", &sc.model("slab.ink", src), "--points", "[[10,0,0],[1,-0.4,0],[1,0.4,0]]"]).ok();
@@ -225,8 +194,6 @@ fn a_held_temperature_is_held_as_it_is_at_each_step() {
     let whole = at(HELD_SLAB)[0];
     let later = at(&switched("(+ 20degC (* 80 (- 1degC 0degC) (select (- t 120s) 0 1)))"))[0];
     assert!((later - whole).abs() < 1e-3 * (whole - 20.0) && (whole - 83.051).abs() / 63.051 < 0.01, "{later} at 720 s against {whole} at 600 s");
-    // So too a held temperature varying over the face as well as in time,
-    // against the same held from the start.
     let over = "(* 80 (- 1degC 0degC) (+ 1 y))";
     let whole = at(&HELD_SLAB.replace("100degC", &format!("(+ 20degC {over})")));
     let later = at(&switched(&format!("(+ 20degC (* {over} (select (- t 120s) 0 1)))")));
@@ -234,8 +201,6 @@ fn a_held_temperature_is_held_as_it_is_at_each_step() {
     for (a, b) in whole.iter().zip(&later) {
         assert!((a - b).abs() < 1e-3 * (a - 20.0), "{later:?} at 720 s against {whole:?} at 600 s");
     }
-    // A switch between the steps' ends ends a step: one at 30 s on steps of
-    // 25 s, the step ending there holding the value before it.
     let d = sc
         .ink([
             "solve",
@@ -245,8 +210,6 @@ fn a_held_temperature_is_held_as_it_is_at_each_step() {
     let history: Vec<(f64, f64)> = d["results"]["transient"]["history"].as_array().unwrap().iter().map(|p| (n(&p[0]), n(&p[1]))).collect();
     let at = history.iter().position(|p| (p.0 - 30.0).abs() < 1e-6).unwrap_or_else(|| panic!("{history:?}"));
     assert!((history[at].1 - 20.0).abs() < 1e-6 && history[at + 1].1 > 50.0, "{history:?}");
-    // A steady study has no time to hold one at: refused alike by check
-    // and solve.
     let steady =
         sc.model("steady.ink", &HELD_SLAB.replace("(transient (duration 600s) (steps 60) (initial 20degC))", "").replace("100degC", "(+ 20degC (* (- 1degC 0degC) (/ t 1s)))"));
     for cmd in ["check", "solve"] {
@@ -267,19 +230,11 @@ fn a_held_temperatures_switch_is_read_on_its_side() {
     };
     let bar = "(move (box 11 1 1) 4.5 0 0)";
     let switch = |at: &str| format!("(+ 20degC (* 80 (- 1degC 0degC) (select (- t {at}) 0 1)))");
-    // Switching to 100 C at the end of its 10 s, its last step holds 20 C
-    // (read at the end, it held 100 over the step: 53.19 C at 0.5 mm).
     let (t, peak) = slab(bar, "(- x 0)", &switch("10s"), "(duration 10s) (steps 4)");
     assert!((t[0] - 20.0).abs() < 1e-6 && (peak - 20.0).abs() < 1e-6, "{t:?} {peak}");
-    // A pulse of 1e-10 s at 2 s in a run of 1e6 s: its step holds 100 C
-    // (the moment before its end, stepped back by a share of the run,
-    // was before its start: it held nothing).
     let pulse = "(+ 20degC (* 80 (- 1degC 0degC) (- (select (- t 2s) 0 1) (select (- t 2.0000000001s) 0 1))))";
     let (_, peak) = slab(bar, "(- x 0)", pulse, "(duration 1000000s) (steps 100)");
     assert!((peak - 100.0).abs() < 1e-6, "{peak}");
-    // Its switches are where its fix holds: at the far end of a 20 mm bar,
-    // switching at t = x s/mm, none in its 10 s (over the whole bar, one at
-    // every moment, refused).
     let (t, _) = slab("(move (box 20 1 1) 10 0 0)", "(- 19.5 x)", "(+ 20degC (* 80 (- 1degC 0degC) (select (- (/ t 1s) x) 0 1)))", "(duration 10s) (steps 4)");
     assert!((t[1] - 20.0).abs() < 1e-6, "{t:?}");
 }
@@ -299,8 +254,6 @@ fn ranged_heater(power: &str) -> String {
 fn check_ranged_heater(power: &str) {
     let sc = Scratch::new("ranged-heater");
     let heater = sc.model("heater.ink", &format!("{}\n(require below-ten (max-temperature ramp < 10degC))", ranged_heater(power)));
-    // Both heaters supply 50 J at the hot endpoint to a cube of heat
-    // capacity 0.512 J/K, with less than 0.04 J lost to convection.
     let hot = sc.ink(["require", &heater, "--param", "gain=100:100"]).any();
     let a = &hot["requirements"][0];
     assert!(a["status"] == "fails" && (97.0..99.0).contains(&n(&a["value"])), "{}", pretty(a));
@@ -336,7 +289,6 @@ fn a_heat_sources_speed_reads_its_own_clock() {
     let model = sc.model("earlier.ink", &src.replace("1.5", "0.5"));
     let d = sc.ink(["require", &model]).any();
     assert_eq!(d["requirements"][0]["status"], "unknown", "{}", pretty(&d));
-    // (the jump's clock: the kernel's words for it are its, and its tests')
     assert!(d["requirements"][0]["unavailable"].as_str().is_some_and(|u| !u.is_empty()), "{}", pretty(&d));
 }
 
@@ -347,7 +299,6 @@ fn ranged_heater_ramping_from_zero() {
 
 #[test]
 fn ranged_heater_switching_on_after_a_delay() {
-    // The power is off at the start, middle and end of the study.
     check_ranged_heater("(* 1W (select (- (/ t 1s) 0.125) 0 (select (- (/ t 1s) 0.375) (* 2 gain) 0)))");
 }
 
@@ -362,10 +313,6 @@ fn a_moving_probe_of_a_ranged_heater_cannot_use_its_nominal_temperature_field() 
     assert!(names(&error["error"]["message"], "gain"), "{}", pretty(&error));
 }
 
-/// A 20 x 10 x 2 mm block of heat capacity 0.4 J/K, barely cooled, whose
-/// heater gives a 10 J triangular pulse from t = 2 to 3 s, inside the first
-/// 6 s step of the default 100 over 600 s: its peak is at least 44.97 °C
-/// (25 K from the pulse, convection taking at most 0.013 J of it).
 fn heat_pulse(limit: &str, transient: &str) -> String {
     format!(
         "(import \"std\")\n(def part (box 20 10 2))\n(study hot (shape part) (heat (k 200W/m/K) (density 1000kg/m3) (capacity 1000J/kg/K))\n \
@@ -374,15 +321,6 @@ fn heat_pulse(limit: &str, transient: &str) -> String {
     )
 }
 
-/// A 0.1 s pulse of 1 J into a 4 mm end of a 100 x 10 x 2 mm conductive bar
-/// (200 W/m/K), over 10 s: every step of 1 s, 2 s or 3.3 s spreads it over
-/// more of the bar than it reached by its peak, so all three read the
-/// end's peak low (23.08, 22.26, 21.79 degC; 28.35 on 640 steps), their
-/// differences growing as the steps shrink. Read as three step counts not
-/// converging, its error in time was 3 times the last difference and
-/// `< 27` held; no error can be read from them, so it is unknown, saying
-/// to take more steps, and on steps short enough to follow the pulse it
-/// fails.
 #[test]
 fn a_peak_its_step_counts_do_not_converge_on_is_not_decided() {
     let sc = Scratch::new("st-heat-spread");
@@ -410,9 +348,6 @@ fn a_peak_its_step_counts_do_not_converge_on_is_not_decided() {
 
 #[test]
 fn a_heater_pulse_inside_a_time_step_puts_its_heat_in_and_its_steps_are_checked() {
-    // Each step read its source at its end: the pulse put no heat in, and
-    // `< 35` held at 20.0 °C (and `> 35` failed), told to add a t-span
-    // (the study's own t is not the model's, and its peak is over time).
     let sc = Scratch::new("st-heat-pulse");
     let one = |name: &str, text: &str| sc.ink(["require", &sc.model(name, text)]).any();
     let d = one("pulse.ink", &heat_pulse("35", "(transient (duration 600s) (initial 20degC))"));
@@ -422,12 +357,8 @@ fn a_heater_pulse_inside_a_time_step_puts_its_heat_in_and_its_steps_are_checked(
     let (x, band) = (n(&a["value"]), &a["band"]);
     assert!((44.5..45.1).contains(&x) && n(&band["low"]) < 44.97 && n(&band["high"]) > 44.97 && band["dominant"] == "time steps", "{}", pretty(a));
     assert!(!d.to_string().contains("one moment") && a.get("one_moment").is_none(), "{}", pretty(&d));
-    // Under a t-span it is the same, asked once: the study reads no
-    // moment of the model.
     let d = one("spanned.ink", &format!("(t-span 0 600s)\n{}", heat_pulse("35", "(transient (duration 600s) (initial 20degC))")));
     assert!(statuses(&d)["cool"] == "fails estimate" && d["requirements"][0].get("motion").is_none(), "{}", pretty(&d));
-    // A bound inside its error in time is unknown, saying to take more
-    // steps; one step has nothing to compare with, so decides nothing.
     for (limit, tr) in [("44.7", "(transient (duration 600s) (initial 20degC))"), ("35", "(transient (duration 600s) (steps 1) (initial 20degC))")] {
         let d = one("near.ink", &heat_pulse(limit, tr));
         let a = &d["requirements"][0];
@@ -438,9 +369,6 @@ fn a_heater_pulse_inside_a_time_step_puts_its_heat_in_and_its_steps_are_checked(
 #[test]
 #[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
 fn a_transient_peak_is_placed_where_and_when_it_is() {
-    // Two separate cubes: the left heated until t = 1, the right after 9.
-    // The peak, at 0.9 s or so, was placed at the final state's hottest
-    // point, on the right cube, then still at 20 °C.
     let sc = Scratch::new("st-peak-place");
     let m = sc.model(
         "two.ink",
@@ -451,18 +379,67 @@ fn a_transient_peak_is_placed_where_and_when_it_is() {
     let r = sc.ink(["solve", &m, "--study", "hot"]).ok()["results"].clone();
     let (mt, peak) = (&r["max_temperature"], &r["transient"]["peak"]);
     assert!(n(&mt["at"][0]) < -2.0 && n(&mt["time_s"]) <= 1.0 && mt["at"] == peak["at"] && n(&mt["value"]) > 90.0, "{}", pretty(&r));
-    // Its three grids read 97.79, 97.71 and 97.60 on cells of 0.32, 0.16 and 0.08 mm, each change larger than
-    // the last: no grid error, so the claim is not settled, read at the peak's place.
     let a = sc.ink(["require", &m]).any()["requirements"][0].clone();
-    assert!(a["status"] == "unknown" && has(&a["estimate"], "three grids moving apart") && n(&a["at"][0]) < -2.0, "{}", pretty(&a));
+    assert!(a["status"] == "fails" && a["accuracy"].is_null() && has(&a["estimate"], "three grids close, not in order") && n(&a["at"][0]) < -2.0, "{}", pretty(&a));
+    let lump = 20.0 + 2.0 / 0.024 * (1.0 - (-3f64).exp());
+    assert!(n(&a["band"]["low"]) > 90.0 && n(&a["band"]["low"]) < lump && lump < n(&a["band"]["high"]) && a["band"]["dominant"] == "time steps", "{}", pretty(&a));
+}
+
+#[test]
+fn a_file_s_claims_on_its_studies_each_answer_as_they_do_alone() {
+    let sc = Scratch::new("st-shared-reads");
+    let head = "(import \"std\")\n(def part (min (move (box 24 8 8) 12 0 0) (move (box 8 8 24) 4 0 8)))\n\
+        (study a (shape part) (elastic (E 200000MPa) (nu 0.3) (yield 250MPa)) (fix root (- 19 z)) (load tip (force 0 0 -50N) (region (- 23 x))) (res 2))\n\
+        (study named (shape part) (elastic (E 200000MPa) (nu 0.3) (yield 250MPa)) (fix clamp (- 19 z)) (load push (force 0 0 -50N) (region (- 23 x))) (res 2))\n\
+        (study weak (shape part) (elastic (E 200000MPa) (nu 0.3) (yield 100MPa)) (fix root (- 19 z)) (load tip (force 0 0 -50N) (region (- 23 x))) (res 2))\n";
+    let claims = [
+        "(max-stress a < 40MPa)",
+        "(max-stress a < 40MPa (excluding support-margin))",
+        "(max-stress a < 40MPa (excluding sharp-corners))",
+        "(max-stress a < 40MPa (excluding support-margin sharp-corners))",
+        "(max-stress a > 40MPa (excluding support-margin sharp-corners))",
+        "(max-stress a < 5MPa (excluding support-margin sharp-corners))",
+        "(max-stress named < 40MPa (excluding sharp-corners))",
+        "(max-stress weak < 40MPa (excluding support-margin))",
+        "(min-safety-factor a > 2)",
+        "(min-safety-factor a > 2 (excluding support-margin sharp-corners))",
+        "(min-safety-factor a < 2 (excluding support-margin sharp-corners buckling))",
+        "(min-safety-factor named > 2 (excluding support-margin sharp-corners))",
+        "(min-safety-factor weak > 2 (excluding support-margin sharp-corners))",
+        "(min-safety-factor weak > 2 (excluding sharp-corners))",
+        "(max-displacement a < 1)",
+        "(max-displacement named > 1)",
+        "(compliance a < 100N*mm)",
+        "(compliance weak > 100N*mm)",
+        "(min-buckling-factor a > 2)",
+    ];
+    let asked = |name: &str, claims: &[&str]| {
+        let text: String = claims.iter().enumerate().map(|(i, c)| format!("(require c{i} {c})\n")).collect();
+        fresh(&sc, ["require", &sc.model(name, &format!("{head}{text}"))]).any()
+    };
+    let answer = |d: &Value, i: usize| {
+        let mut a = d["requirements"][i].clone();
+        for k in ["ms", "name", "from"] {
+            a.as_object_mut().unwrap_or_else(|| panic!("{}", pretty(d))).remove(k);
+        }
+        a
+    };
+    let together = asked("together.ink", &claims);
+    let mut answers = Vec::new();
+    for (i, claim) in claims.iter().enumerate() {
+        let (shared, alone) = (answer(&together, i), answer(&asked(&format!("alone-{i}.ink"), &[claim]), 0));
+        assert!(same(&shared, &alone), "{claim}\nwith the file's others: {}\nalone: {}", pretty(&shared), pretty(&alone));
+        answers.push(alone);
+    }
+    let value = |i: usize| n(&answers[i]["value"]);
+    assert!((value(11) / value(12) - 2.5).abs() < 1e-9 && value(9) == value(11), "{} {} {}", value(9), value(11), value(12));
+    assert!(any_has(&json!([answers[6]["excludes"][0]["what"]]), "'clamp'") && any_has(&json!([answers[2]["excludes"][0]["what"]]), "'root'"), "{}", pretty(&answers[6]));
+    let statuses: std::collections::BTreeSet<&str> = answers.iter().filter_map(|a| a["status"].as_str()).collect();
+    assert_eq!(statuses.len(), 3, "holds, fails and unknown each answered: {statuses:?}");
 }
 
 #[test]
 fn a_solve_that_glued_a_gap_shut_decides_no_claim_either_way() {
-    // A hairline cut through the bar parts its loaded end from its fix:
-    // there is no finite answer. Its cells glue the cut shut and read a
-    // stiff, strong bar; the claims that would hold there were unknown,
-    // and those that would fail failed.
     let sc = Scratch::new("st-glued-both");
     let m = sc.model(
         "cut.ink",
@@ -477,7 +454,6 @@ fn a_solve_that_glued_a_gap_shut_decides_no_claim_either_way() {
 
 #[test]
 fn whole_part_transient_keeps_the_insulated_heated_cube() {
-    // Half of 10.24 W heats an insulated 0.512 J/K cube for one second.
     let sc = Scratch::new("st-insulated-cube");
     let cubes = sc.model(
         "cubes.ink",
@@ -526,16 +502,17 @@ fn whole_part_transient_distinguishes_a_gap_from_a_missed_web() {
   (transient (duration 100s) (steps 4) (initial 0)) (res 1))
 (require hot (max-temperature s > 60degC))"#;
     let web = sc.model("web.ink", src);
+    let web_missed = |a: &Value| has(&a["unavailable"], "web") && has(&a["unavailable"], "missed");
     let a = first(&fresh(&sc, ["require", &web]).any());
     assert_eq!(a["status"], "unknown");
-    assert!(has(&a["unavailable"], "web") && has(&a["unavailable"], "Refine"), "{}", pretty(&a));
+    assert!(web_missed(&a), "{}", pretty(&a));
     let film = src.replace("(source heater", "(convection film (max (- 1 x) (- 1.99 z)) (coefficient 0.1W/m2/K) (ambient 0)) (source heater");
     let steady = film.replace("(transient (duration 100s) (steps 4) (initial 0))", "");
     for (name, body) in [("film", film), ("steady", steady), ("temperature", src.replace("(source heater", "(temperature heater-end (- 4 x) 78degC) (source heater"))] {
         let f = sc.model(&format!("{name}.ink"), &body);
         let a = first(&fresh(&sc, ["require", &f]).any());
         assert_eq!(a["status"], "unknown", "{name}: {a}");
-        assert!(has(&a["unavailable"], "web the cells missed"), "{name}: {a}");
+        assert!(web_missed(&a), "{name}: {a}");
     }
     let shapes = src.split("(study").next().unwrap();
     for (name, additional, claim) in [("elastic", "(load pull (force 1N 0 0) (region (- 3 x)))", "(max-displacement s < 1)"), ("modal", "(modes 1)", "(min-frequency s > 1Hz)")] {
@@ -544,7 +521,7 @@ fn whole_part_transient_distinguishes_a_gap_from_a_missed_web() {
         let f = sc.model(&format!("{name}.ink"), &study);
         let a = first(&fresh(&sc, ["require", &f]).any());
         assert_eq!(a["status"], "unknown", "{name}: {a}");
-        assert!(has(&a["unavailable"], "web the cells missed"), "{name}: {a}");
+        assert!(web_missed(&a), "{name}: {a}");
     }
     let split = sc.model("split.ink", &src.replace("(shape body)", "(shape blocks)").replace("(region (- 1 x))", "(region (- 3 x))"));
     let a = first(&fresh(&sc, ["require", &split]).any());
@@ -566,19 +543,12 @@ fn whole_part_clearance_around_a_heated_pin_is_real() {
  (transient (duration 1s) (steps 2) (initial 0)) (res 0.5))
 (require warm (max-temperature s > 0.5degC))"#,
     );
-    // On cells of 2, 1 and 0.5 its three grids read 1.3320, 1.3270 and 1.3266,
-    // converging on the exact 1.3263 faster than their elements can, so it
-    // is given three times their whole movement, 0.017. (They read 1.3276,
-    // 1.3275 and 1.3266, close and not in order, while the round pin's and
-    // the bore's cells under 3% full were dropped: once moving apart, not
-    // settled.) On 0.25 it holds too.
     let a = first(&fresh(&sc, ["require", &f]).any());
-    assert!(a["status"] == "holds" && has(&a["estimate"], "three grids converging"), "{a}");
+    assert!(a["status"] == "holds" && has(&a["estimate"], "three grids, one difference within what the solves resolve"), "{a}");
     assert!((n(&a["value"]) - 100.0 / (24.0 * std::f64::consts::PI)).abs() <= n(&a["grid_error"]), "{a}");
     let f = sc.model("pin-finer.ink", &std::fs::read_to_string(&f).unwrap().replace("(res 0.5)", "(res 0.25)"));
     let a = first(&fresh(&sc, ["require", &f]).any());
     assert_eq!(a["status"], "holds", "{a}");
-    // 0.1 J heats a cylinder of volume 24 pi mm^3.
     assert!((n(&a["value"]) - 100.0 / (24.0 * std::f64::consts::PI)).abs() < 0.01, "{a}");
 }
 
@@ -604,7 +574,6 @@ fn whole_part_a_web_can_leave_the_pieces_box_and_come_back() {
 #[test]
 fn whole_part_two_reversed_mirrors_win_on_a_two_span_beam() {
     let sc = Scratch::new("st-two-spans");
-    // A middle support forces the spans to bow in opposite directions.
     let f = sc.model(
         "two-spans.ink",
         r#"(import "std")
@@ -622,10 +591,6 @@ fn whole_part_two_reversed_mirrors_win_on_a_two_span_beam() {
     assert_eq!(b["sectors_solved"], 4);
     assert_eq!(b["antisymmetric_axes"], json!(["x", "z"]));
     assert!(n(&b["factor"]) < 10.0 && n(&b["symmetric_factor"]) > 10.0, "{b}");
-    // Its factor on three grids converges, 4.270, 4.283 and 4.317 on cells
-    // of 0.5, 1 and 2 mm: it fails, decided. (Held by penalties over the cells
-    // its supports cut, it rose 4.425, 4.459 and 4.595, by more than its
-    // eigensolve's band: no grid error, and not settled.)
     let a = first(&fresh(&sc, ["require", &f]).any());
     assert!(a["status"] == "fails" && has(&a["estimate"], "three grids converging"), "{a}");
 }
@@ -644,10 +609,6 @@ fn pressure_uncertainty_on_a_soft_bar_cannot_be_diluted_by_a_stiff_bar() {
   (res 1))
 (require tiny (max-displacement s < 0.00020))"#,
     );
-    // A polymer bar beside a diamond-stiff one, which carries nearly all
-    // of the load: 160 N against the soft bar's 0.016 N and its ridge's.
-    // Over the free 15 mm the mean elongation of the soft bar alone
-    // is at least 15 * (0.001 + 0.12 / (64 * 4)) / 100 = 0.0002203125 mm.
     let a = first(&fresh(&sc, ["require", &f]).any());
     assert_eq!(a["status"], "unknown", "{a}");
     assert!(has(&a["unavailable"], "pressure load 'ends'"), "{a}");
@@ -678,8 +639,6 @@ fn whole_part_pressure_checks_the_magnitude_between_samples() {
 #[test]
 fn whole_part_pressure_reports_both_sides_of_its_coverage_cutoff() {
     let sc = Scratch::new("st-pressure-fraction");
-    // On each affected facet the ridge can add its full amplitude
-    // to the sampled background of 0.1 MPa.
     for (amplitude, refused) in [(0.002999, false), (0.003001, true)] {
         let src = format!(
             r#"(import "std")
@@ -694,7 +653,6 @@ fn whole_part_pressure_reports_both_sides_of_its_coverage_cutoff() {
         if refused {
             assert!((fraction - amplitude / 0.1).abs() < 1e-9, "{sol}");
         } else {
-            // The narrow triangular ridge contributes 8 * amplitude/64 N.
             assert!(fraction <= 1.01e-8, "{sol}");
             assert!((n(&sol["loads"][0]["total"][0]) - (6.4 + amplitude / 8.0)).abs() < 1e-8, "{sol}");
         }
@@ -714,9 +672,6 @@ fn whole_part_a_small_wave_between_samples_cannot_certify_a_close_limit() {
  (fix base (- x 0.01)) (load end (pressure (* 1MPa (- -1 (* 0.028 (square (sin (* 18.84955592153876 y))))))) (region (face bar (normal 1 0 0)))) (res 1))
 (require travel (max-displacement s < 0.003225))"#,
     );
-    // The 8 mm face spans 24 full periods of sin^2(6 pi y). Its mean
-    // tension is 1.014 MPa. The last 31.99 mm of bar therefore extend
-    // at least 0.003243786 mm even before the root displacement.
     let a = first(&fresh(&sc, ["require", &f]).any());
     assert!(matches!(a["status"].as_str(), Some("fails" | "unknown")), "{a}");
     if a["status"] == "unknown" {
@@ -727,8 +682,6 @@ fn whole_part_a_small_wave_between_samples_cannot_certify_a_close_limit() {
 #[test]
 fn whole_part_a_resolved_pressure_gradient_needs_no_claim_warning() {
     let sc = Scratch::new("st-pressure-gradient");
-    // An affine pressure integrates exactly even where its variation
-    // across one facet exceeds the coverage cutoff.
     let f = sc.model(
         "gradient.ink",
         r#"(import "std")
@@ -742,14 +695,37 @@ fn whole_part_a_resolved_pressure_gradient_needs_no_claim_warning() {
     assert!(!any_has(&a["warnings"], "pressure load"), "{a}");
 }
 
+/// A straight step in normal pressure is bounded (the strip load's stress is): two loads meeting at
+/// a step across the surface above z = 4.5 converge (max displacement 4.92, 4.89, 4.82, 4.81e-4 mm
+/// on 8 to 0.5 mm cells, peak 10.4 to 10.7 MPa) and hold with a finite band. One load whose
+/// pressure steps inside the same surface (`select x`) leaves the facets straddling this step
+/// short of the integration tolerance, so every claim is unknown ("Refine"). The integrator accepts
+/// a facet whose variation it integrates to tolerance, so this refusal is this step's, not every
+/// jump's. A corner of a pressure front is not bounded and still has a logarithmic shear-stress singularity.
+#[test]
+fn a_straight_pressure_step_is_bounded_and_this_one_inside_a_load_is_refused() {
+    let sc = Scratch::new("st-pressure-step");
+    let model = |loads: &str| {
+        format!(
+            "(import \"std\")\n(def part (box 20 20 10))\n(study s (shape part) (elastic (E 200000MPa) (nu 0.3))\n (fix base (+ z 4.5))\n{loads}\n (res 1))\n\
+             (require d (max-displacement s < 1))\n(require st (max-stress s < 1000MPa))\n"
+        )
+    };
+    // Both load the part's surface above z = 4.5 (its top face and the sides' top 0.5 mm), 10 MPa
+    // where x < 0 and 1 MPa where x > 0: as two loads split at x = 0, and as one stepped field.
+    let split = sc.model("split.ink", &model(" (load a (pressure 10MPa) (region (max (- 4.5 z) x)))\n (load b (pressure 1MPa) (region (max (- 4.5 z) (- x))))"));
+    for a in fresh(&sc, ["require", &split]).any()["requirements"].as_array().unwrap() {
+        assert!(a["status"] == "holds" && has(&a["estimate"], "its grid error") && !has(&a["estimate"], "nothing bounds it"), "{}", pretty(a));
+    }
+    let stepped = sc.model("stepped.ink", &model(" (load p (pressure (select x 10MPa 1MPa)) (region (- 4.5 z)))"));
+    for a in fresh(&sc, ["require", &stepped]).any()["requirements"].as_array().unwrap() {
+        assert!(a["status"] == "unknown" && has(&a["unavailable"], "pressure load 'p'") && has(&a["unavailable"], "Refine"), "{}", pretty(a));
+    }
+}
+
 #[test]
 fn whole_part_physical_supports_are_not_symmetry_cuts() {
     let sc = Scratch::new("st-physical-support");
-    // (Its claim a displacement: the peak stress lies at a hold's edge, where
-    // it grows as the cells shrink (0.1029, 0.1031, 0.1035 MPa on cells of 4,
-    // 2 and 1 mm), and is not settled; the floor is what is tested. A seat
-    // held along its normal takes in the top face's edge at the corner,
-    // where `top` moves it along z: it holds its own face's normal there.)
     let base = r#"(import "std")
 (def c (move (box 4 4 20) 2 2 10))
 (study s (shape c) (elastic (E 2000MPa) (nu 0) (yield 200MPa))
@@ -769,7 +745,6 @@ fn whole_part_physical_supports_are_not_symmetry_cuts() {
         assert!(a["status"] == "holds" || name == "seat" && a["status"] == "unknown", "{name}: {}", pretty(&a));
         assert!(!pretty(&a).contains("symmetry cut"));
     }
-    // A seat held along its normal that does not say it is a support may be a cut: not settled, saying so.
     let unsaid = first(
         &fresh(&sc, ["require", &sc.model("seat-unsaid.ink", &base.replace("(fix floor (- y 0.01) (dofs y) (support))", "(fix floor (max (- y 0.01) (- z 19.5)) (dofs normal))"))])
             .any(),
@@ -790,8 +765,6 @@ fn whole_part_reflection_checks_loads_and_free_turns() {
     let sol = fresh(&sc, ["solve", &model]).ok();
     assert_eq!(sol["results"]["buckling"]["sectors_solved"], 8, "{}", pretty(&sol));
     assert_eq!(first(&fresh(&sc, ["require", &model]).any())["status"], "holds");
-    // With zero load the newly freed turns have neither restoring energy
-    // nor coupling to any elastic displacement. The full search is valid.
     let unloaded = sc.model("unloaded.ink", &octant.replace("(pressure -1MPa)", "(pressure 0)"));
     assert_eq!(first(&fresh(&sc, ["require", &unloaded]).any())["status"], "holds");
     for (name, case, reason) in [
@@ -821,8 +794,6 @@ fn whole_part_a_pinned_end_keeps_the_rotation_in_its_mirror_plane() {
 (require margin (min-buckling-factor s > 3))"#,
     );
     let a = first(&fresh(&sc, ["require", &f]).any());
-    // The full 4 x 4 column carries 1000 N. Euler's pinned-end
-    // solution is pi^2 E I / L^2, or 4.21 times this load.
     assert_eq!(a["status"], "holds", "{a}");
     assert!((n(&a["value"]) / 4.211 - 1.0).abs() < 0.05, "{a}");
     let sol = fresh(&sc, ["solve", &f]).ok();
@@ -843,16 +814,12 @@ fn whole_part_a_floor_roller_beside_a_hinge_carries_the_pull() {
         let f = sc.model("hinge.ink", &model);
         let a = first(&fresh(&sc, ["require", &f]).any());
         assert_eq!(a["status"], "holds", "{a}");
-        // One MPa in a 10 GPa bar extends its free 19 mm by 0.0019 mm. (The hinge's block is rigid: held by its
-        // mean motion, the block turned about the pin at its corner, 1.5e-4 rad, and the bar read 0.00224.)
         assert!((n(&a["value"]) - 0.0019).abs() < 0.0001, "{a}");
     }
 }
 
 #[test]
 fn a_load_region_no_sample_lies_in_says_so_not_that_it_holds_no_material() {
-    // A 0.1 mm cube of a block loaded, on 2 mm cells set so no sample of
-    // theirs falls in it: it was refused as holding no material.
     let sc = Scratch::new("st-unsampled-load");
     let f = sc.model(
         "cube.ink",
@@ -860,7 +827,7 @@ fn a_load_region_no_sample_lies_in_says_so_not_that_it_holds_no_material() {
 (def part (move (max (move (box 16 16 8) 0 0 4) (- x) (- y)) 0.8284 1.4642 0.4722))
 (study s (shape part) (elastic (E 200000MPa) (nu 0.3))
   (fix base (move (- z 0.5) 0.8284 1.4642 0.4722)) (mirror left x 0.8284) (mirror front y 1.4642)
-  (load tip (force 0 0 -100N) (region (move (max (- x 0.1) (- y 0.1) (- 7.9 z)) 0.8284 1.4642 0.4722)))
+  (load tip (force 0 0 -100N) (region (move (max (- x 0.1) (- y 0.1) (- x) (- y) (- 7.9 z)) 0.8284 1.4642 0.4722)))
   (res 2))"#,
     );
     let e = sc.ink(["solve", &f]).err();
@@ -870,8 +837,6 @@ fn a_load_region_no_sample_lies_in_says_so_not_that_it_holds_no_material() {
 
 #[test]
 fn a_probe_says_it_is_one_read_and_a_cut_cells_scatters() {
-    // A pressurised quarter ring's bore (Lamé 51.05 MPa): its cut cells' own reads scatter 40 to 54 at every
-    // cell size, and a probe there printed one with nothing said of how far off it may be.
     let d = ink(["solve", &fixture("stress-reads/vessel.ink"), "--points", "[[34.7,34.7,20],[35.6,35.6,20]]"]);
     let probes = records(&d["probes"]);
     assert!(probes.iter().any(|p| n(&p["cell_material_fraction"]) < 1.0), "{}", pretty(&d["probes"]));
@@ -883,9 +848,6 @@ fn a_probe_says_it_is_one_read_and_a_cut_cells_scatters() {
 
 #[test]
 fn a_bar_held_at_its_end_takes_its_hold_where_it_is() {
-    // Held at x < 0.1, a 6 mm bar pulled to a strain of 0.01 moves 0.059 at its tip; on 0.1 mm cells it read
-    // 0.05801 +- 4.3e-4, and `> 0.0585` failed: its end face's nodes, at x = 6.000000000000001 beside cells
-    // 0.99999999999999 full, were read as outside the part, and its peak taken a cell short. It reads 0.059043.
     let sc = Scratch::new("st-hold-reach");
     let f = sc.model(
         "bar.ink",
@@ -902,8 +864,6 @@ fn a_bar_held_at_its_end_takes_its_hold_where_it_is() {
 
 #[test]
 fn a_bar_whose_grids_converge_faster_than_they_can_is_not_given_their_last_difference() {
-    // Held at x < 1 and pulled to a strain of 0.01, the bar's tip moves 0.19; on 0.3 mm cells it read
-    // 0.18616 +- 0.00046 ("faster than their elements can"), 0.075 mm cells 0.18904, and `> 0.187` failed.
     let sc = Scratch::new("st-faster");
     let f = sc.model(
         "bar.ink",
@@ -919,10 +879,6 @@ fn a_bar_whose_grids_converge_faster_than_they_can_is_not_given_their_last_diffe
 
 #[test]
 fn a_displacement_its_grids_move_away_from_is_not_settled() {
-    // 100 N on a 0.1 mm patch: its displacement read 1.022e-4, 3.262e-4
-    // and 7.736e-4 mm on cells of 4, 2 and 1 mm, and 3.556e-3 and 6.336e-3
-    // on 0.25 and 0.125. Three times the last difference allowed 2.12e-3,
-    // and `< 0.0022` held.
     let sc = Scratch::new("st-patch-load");
     let f = sc.model(
         "patch.ink",
@@ -942,11 +898,6 @@ fn a_displacement_its_grids_move_away_from_is_not_settled() {
 
 #[test]
 fn a_displacement_carried_whole_by_a_held_move_is_not_settled_by_the_offset() {
-    // The patch above, carried down 1000 mm whole by its base: its deflection
-    // still grows as the cells shrink (1000.0003426, 1000.0007679, 1000.0016142
-    // on cells of 4, 2 and 1 mm), but against 3.2e-5 of 1000 mm the three
-    // grids read alike (1000.0016 +- 0.032), and `< 1000.1` held, false. What
-    // the solves resolve is a share of what the deflection varies by.
     let sc = Scratch::new("st-patch-carried");
     let f = sc.model(
         "patch-carried.ink",
@@ -966,8 +917,7 @@ fn a_displacement_carried_whole_by_a_held_move_is_not_settled_by_the_offset() {
 
 #[test]
 fn a_held_temperature_varies_over_its_face() {
-    // ANSYS VM108: a cylinder's side held at 80 cos(theta) degF; at x 10 ft on its axis the exact
-    // temperature is 40 degF, 4.4444 degC. Its held value read as a constant, the model did not load.
+    // ANSYS VM108: exact T(10 ft) = 40 degF (4.4444 degC).
     let f = format!("{ROOT}/benchmarks/standard/ansys-vm108.ink");
     let d = Ink::new(["solve", &f, "--study", "s", "--points", "[[3048,0,0]]"]).run().json();
     let t = d["probes"]["rows"][0][1].as_f64().unwrap_or_else(|| panic!("{}", pretty(&d)));
@@ -976,12 +926,6 @@ fn a_held_temperature_varies_over_its_face() {
 
 #[test]
 fn a_temperature_rise_on_a_hot_part_is_not_settled_by_its_kelvins() {
-    // The same block held at 1000 degC on its base, 0.01 W into the 0.1 mm
-    // patch: its rise grows as the cells shrink (0.041, 0.082 on cells of 2
-    // and 1 mm, 0.160 and 0.254 on 0.5 and 0.25), but against 3.2e-5 of 1273
-    // K the grids read alike within what the solves resolve (1000.082 +-
-    // 0.124), and `< 1000.3degC` held. Held at 0 degC, the same rise moved
-    // apart. A temperature carries its 273 K whole, as a held move its offset.
     let sc = Scratch::new("st-patch-hot");
     let f = sc.model(
         "patch-hot.ink",
@@ -999,8 +943,6 @@ fn a_temperature_rise_on_a_hot_part_is_not_settled_by_its_kelvins() {
     assert!(a["status"] == "unknown" && has(&a["undecided"], "three grids moving apart"), "{}", pretty(a));
 }
 
-// The mesh's rim is chords on the arcs and ends off the cuts: 0.26% short before the face past its
-// edges was pressed (face_strips), 0.002% after.
 #[test]
 fn quarter_tube_receives_its_share_of_axial_pressure() {
     let sc = Scratch::new("st-tube-pressure");
@@ -1069,12 +1011,6 @@ fn whole_part_elastic_and_modal_claims_count_an_unheld_piece() {
 
 #[test]
 fn a_supported_modal_claim_counts_the_motions_its_supports_leave_free() {
-    // A steel bar its supports should hold: its lowest mode is never its
-    // free modes' 1285 Hz, read as if it were held. Cut from its clamp by a
-    // 2 mm gap it is dropped, not rung free; on one roller where two were
-    // meant (a hinge, and slides, at 0 Hz) the claim counts the 0 Hz modes;
-    // on two, it decides once it says it leaves its slides out; with no fix
-    // at all it is a free part, decided on its elastic modes.
     let sc = Scratch::new("st-modal-free-motions");
     let steel = "(elastic (E 200000MPa) (nu 0.3) (density 7.85g/cm3))";
     let left = "(fix left (+ x 99) (dofs z) (pivot (at -99.5 0 0) (axis 0 1 0)))";
@@ -1138,8 +1074,6 @@ fn whole_part_static_claims_count_the_buckle_a_mirror_hides() {
     assert_eq!(a["yield-alone"]["status"], "holds");
     assert!(any_has(&a["yield-alone"]["warnings"], "buckl"), "{}", pretty(&a["yield-alone"]));
 
-    // Same axes, stresses and load: the four searches on the quarter must
-    // recover the whole column's bending, including the winning shape.
     let mut whole: Option<(f64, f64)> = None;
     let mut common = (0.0_f64, f64::INFINITY);
     for (name, shape, cuts, sectors) in [
@@ -1153,7 +1087,6 @@ fn whole_part_static_claims_count_the_buckle_a_mirror_hides() {
         let (low, high) = (n(&b["low"]), n(&b["factor"]));
         common = (common.0.max(low), common.1.min(high));
         assert!(common.0 <= common.1, "no common factor after {name}: {b}");
-        // (to a rounding: a pressed facet's force is summed over its pieces within the cells)
         let (pressed, meant) = (n(&solve["loads"][0]["total"][0]), -320.0 / f64::from(sectors));
         assert!((pressed / meant - 1.0).abs() < 1e-12, "{name}: {pressed} for {meant}");
         if let Some((whole_low, whole_high)) = whole {
@@ -1178,7 +1111,6 @@ fn whole_part_static_claims_count_the_buckle_a_mirror_hides() {
         let rows = by(&fresh(&sc, ["require", &leftover]).any()["requirements"], "name");
         assert_eq!(rows["stress"]["status"], "unknown", "{restraint}: {}", rows["stress"]);
         assert!(has(&rows["stress"]["unavailable"], "Remove the leftover fix, or mark it (support)"));
-        // In words, each row with no value says why on its own row, though a row above said the same.
         if restraint.starts_with("(- z 0.01) (dofs z)") {
             let said = fresh(&sc, ["require", &leftover, "--plain"]).run().stdout;
             let unavailable: Vec<&str> = ["margin", "stress", "travel", "work"].into_iter().filter(|r| rows[*r]["unavailable"].is_string()).collect();
@@ -1193,8 +1125,6 @@ fn whole_part_static_claims_count_the_buckle_a_mirror_hides() {
     let rows = by(&fresh(&sc, ["require", &deep]).any()["requirements"], "name");
     assert_eq!(rows["travel"]["status"], "unknown", "{}", rows["travel"]);
     assert!(has(&rows["travel"]["undecided"], "symmetry cut"));
-    // Both the native half and the full column are unstable here. An
-    // exclusion cannot make the modeled half's own linear response valid.
     let overload = sc.model(
         "overload.ink",
         &source
@@ -1215,12 +1145,6 @@ fn whole_part_static_claims_count_the_buckle_a_mirror_hides() {
 
 #[test]
 fn a_bar_in_tension_reads_its_stress_beside_a_symmetry_plane() {
-    // A 4 x 4 bar under 160 N reads 10 MPa throughout, beside its symmetry
-    // plane too: a held layer 0.01 thick, whose free side carries the whole
-    // load (its edge held by Nitsche's method). Held at their first
-    // samples' centres instead (h/8 in), the cells beside it passed an
-    // eighth of the reaction to the next nodes and read 8.7 at every cell
-    // size; held over the layer's samples by a penalty, all but t/2h of it.
     let sc = Scratch::new("st-sym-bar");
     let bar = sc.model(
         "bar.ink",
@@ -1238,7 +1162,6 @@ fn a_bar_in_tension_reads_its_stress_beside_a_symmetry_plane() {
 
 #[test]
 fn a_moved_studys_compliance_has_no_value_saying_to_read_the_reaction() {
-    // A fix that moves its region leaves compliance no value, saying why.
     let sc = Scratch::new("st-moved");
     let col = sc.model(
         "pressed-column.ink",
@@ -1258,9 +1181,6 @@ fn a_moved_studys_compliance_has_no_value_saying_to_read_the_reaction() {
     );
 }
 
-// ---- queries ----
-
-/// A cube, a ball 30 off, and claims on fields of different slopes.
 const Q: &str = r#"(import "std")
 (body cube (shape (box 20 20 20)))
 (body ball (shape (move (sphere 5) 30 0 0)))
@@ -1301,8 +1221,6 @@ fn a_ray_gives_its_first_hit_and_many_rays_answer_in_one_call_or_as_a_table() {
 
 #[test]
 fn mass_gives_mass_centre_and_volume_and_the_inertia_only_when_keys_names_it() {
-    // A weight loop reads mass and centre: the tensor (3-4 KB a call for an
-    // assembly) is there only when --keys names it.
     let sc = Scratch::new("st-mass-keys");
     let q = sc.model("q.ink", Q);
     let t = sc.ink(["mass", &q, "--target", "cube", "--density", "1g/cm3"]).ok()["targets"][0].clone();
@@ -1329,8 +1247,6 @@ fn mass_gives_mass_centre_and_volume_and_the_inertia_only_when_keys_names_it() {
     );
 }
 
-/// A stepper: a motor of published mass, and a drive whose stator and steel
-/// rotor weigh its published 280 g.
 const STEPPER: &str = r#"(import "std")
 (body motor (shape (move (box 42 42 40) 0 0 -20)) (attr mass 280g) (frame mount (at)))
 (body stator (shape (subtract (move (box 42 42 40) 0 0 -20) (cylinder-z 3 100))) (frame mount (at)))
@@ -1341,11 +1257,6 @@ const STEPPER: &str = r#"(import "std")
 
 #[test]
 fn an_assemblys_mass_over_parts_carrying_theirs_keeps_theirs_and_shares_what_remains() {
-    // An assembly given its mass may place parts that carry theirs (a
-    // catalog root or drive, an assembly of its own): they keep it, and the
-    // rest share what remains (it failed to load: "already weighs as a share
-    // of assembly 'c.root''s published mass"). A part's moving pieces weigh
-    // its published mass (the drive had no mass: its stator had no density).
     let sc = Scratch::new("st-nest-mass");
     sc.model("stepper.ink", STEPPER);
     sc.model("circlip.ink", "(import \"std\")\n(body ring (shape (max (ring-2d 9.5 12) (slab-z 0 1.2))))\n(assembly root (attr mass 1.3g) (instance ring ring))\n");
@@ -1379,11 +1290,6 @@ fn an_assemblys_mass_over_parts_carrying_theirs_keeps_theirs_and_shares_what_rem
 
 #[test]
 fn a_published_mass_is_measured_only_where_a_mass_is_read() {
-    // Check names the derived densities and gives them no value (it
-    // measured them all, 4.4 s of a robot's 1.8 s load); eval measures one
-    // only where --keys names it, its default record naming it (it measured
-    // every target's and printed the name anyway); mass weighs it
-    // (unmeasured, its density is no number: never 0 g).
     let sc = Scratch::new("st-derived");
     let stepper = sc.model("stepper.ink", STEPPER);
     let c = sc.ink(["check", &stepper, "--load"]).ok();
@@ -1418,11 +1324,6 @@ fn a_published_mass_is_measured_only_where_a_mass_is_read() {
 
 #[test]
 fn a_published_mass_follows_its_param_and_a_part_sized_by_its_roots_arguments_weighs_its_files_mass_over_its_own_volume() {
-    // A mass the published one reads follows its value (162 g at --param
-    // M=172). A part sized by its root's arguments weighs its file's mass
-    // at its defaults over its own volume: a 3000 mm guide (2640 g) at
-    // 1000 mm weighs 880 g, and one following this file's travel, 3000 mm
-    // at travel 2940, 2640 g.
     let sc = Scratch::new("st-param-mass");
     let pm = sc.model("param-mass.ink", "(import \"std\")\n(param M 162)\n(body bar (shape (box 20 300 10)) (attr mass (* 1g M)))\n");
     let m = n(&sc.ink(["mass", &pm, "--param", "M=172"]).ok()["total"]["mass"]);
@@ -1441,9 +1342,6 @@ fn a_published_mass_follows_its_param_and_a_part_sized_by_its_roots_arguments_we
 
 #[test]
 fn a_body_built_with_arguments_weighs_its_definitions_density() {
-    // Measured at its defaults: a length passed as an argument scales the
-    // mass as a param does ((rod 300) weighed 100 g, as at its default
-    // 100). A mass that reads the argument is its own.
     let sc = Scratch::new("st-rod-mass");
     let rods = sc.model(
         "rod-mass.ink",
@@ -1457,15 +1355,10 @@ fn a_body_built_with_arguments_weighs_its_definitions_density() {
     assert!((t["root/a"] - 100.0).abs() < 1e-6 && (t["root/b"] / 300.0 - 1.0).abs() < 0.02 && (t["root/c"] - 300.0).abs() < 1e-6, "{t:?}");
 }
 
-/// A tube 100 long with 0.1 walls, and a plate 0.25 thick.
 const THIN: &str = "(import \"std\")\n(body tube (shape (subtract (cylinder-z 2 100) (cylinder-z 1.9 101))) (attr density 2.7g/cm3))\n(body plate (shape (box 200 200 0.25)) (attr density 2.7g/cm3))\n";
 
 #[test]
 fn mass_and_volume_are_measured_to_two_percent_by_halving_cells() {
-    // Walls thinner than any cell are proven: the tube (0.1 walls, 100
-    // long) and the plate (0.25 thick, 200 across) each settle within 2%,
-    // their proven bounds round the exact mass (the plate was unsettled:
-    // no cell fit inside it). Volume is mass's, with its bounds.
     let sc = Scratch::new("st-thin");
     let mat = sc.model("thin.ink", THIN);
     let exact = [("tube", std::f64::consts::PI * (4.0 - 1.9 * 1.9) * 100.0), ("plate", 200.0 * 200.0 * 0.25)];
@@ -1488,8 +1381,6 @@ fn mass_and_volume_are_measured_to_two_percent_by_halving_cells() {
 
 #[test]
 fn a_distance_is_bracketed_and_clearance_proofs_are_sound_for_scaled_fields() {
-    // A field 7 times steeper than a distance proves no more than one: c6
-    // fails as for the plain sphere.
     let sc = Scratch::new("st-distance");
     let q = sc.model("q.ink", Q);
     let d = sc.ink(["distance", &q, "--a", "cube", "--b", "ball"]).ok()["distance"].clone();
@@ -1501,12 +1392,6 @@ fn a_distance_is_bracketed_and_clearance_proofs_are_sound_for_scaled_fields() {
 
 #[test]
 fn a_stress_peak_at_the_edge_of_a_support_margin_says_whose_and_how_far() {
-    // Guide premise 2: max_von_mises_mpa leaves out the cells within the
-    // support margin, and its peak sat in the next cell, the clamp's
-    // singular stress past the margin, with nothing saying so. A
-    // cantilever's peak is at its root, beside the clamp's margin: the
-    // answer names the fix and the distance to its nearest left-out cell,
-    // and the stress claims carry the warning.
     let sc = Scratch::new("st-beside-fix");
     let m = sc.model(
         "beam.ink",
@@ -1525,9 +1410,6 @@ fn a_stress_peak_at_the_edge_of_a_support_margin_says_whose_and_how_far() {
             .find(|x| x["name"] == name)
             .is_some_and(|x| x["warnings"].as_array().is_some_and(|w| w.iter().any(|w| has(w, "at the edge of the excluded zone around fix 'clamp'"))))
     };
-    // What the stress claim leaves out says its number for what it is:
-    // the claim's value were the margin counted, never a bare `value`
-    // that reads as a second reading of the claim's.
     let strong = a["requirements"].as_array().unwrap().iter().find(|x| x["name"] == "strong").unwrap();
     let margin = strong["excludes"].as_array().and_then(|e| e.iter().find(|e| e["key"] == "support-margin")).unwrap_or_else(|| panic!("{}", pretty(strong)));
     assert!(margin.get("value").is_none() && n(&margin["value_if_counted"]) >= n(&strong["value"]), "{}", pretty(strong));
@@ -1543,8 +1425,6 @@ fn a_stress_peak_at_the_edge_of_a_support_margin_says_whose_and_how_far() {
         pretty(&a)
     );
 }
-
-// ---- bodies outside the window in their own frame; claims on numbers ----
 
 #[test]
 fn a_body_modelled_outside_the_window_is_analysed_where_it_is_placed() {
@@ -1574,15 +1454,8 @@ fn overlaps_and_value_claims_hold_and_fail_as_their_numbers_say() {
     assert_eq!(st, want);
 }
 
-// ---- study claims: param bounds, linear kinematics ----
-
 #[test]
 fn a_linear_study_warns_past_5_degrees_of_rotation_and_its_claims_bounds_are_param_expressions() {
-    // A PETG leaf (x -2..20, clamped at x < 0) bent by an end moment to
-    // `angle` degrees: M = E I theta / a, a = 19.75; tip travel ~ a theta /
-    // 2. Its claims carry the warning; their bounds read params. Bent
-    // through its thickness, about its weak axis, a leaf has no lateral
-    // buckle, so the claim leaves it out.
     let sc = Scratch::new("st-leaf");
     let o = sc.model(
         "leaf.ink",
@@ -1598,7 +1471,6 @@ fn a_linear_study_warns_past_5_degrees_of_rotation_and_its_claims_bounds_are_par
     let d = sc.ink(["solve", &o]).ok();
     let w: Vec<&Value> = d["warnings"].as_array().map_or(vec![], |w| w.iter().filter(|x| has(x, "large rotation")).collect());
     assert!(w.len() == 1 && (n(&d["results"]["max_rotation_deg"]["value"]) - 30.0).abs() < 1.5, "{}\n{}", pretty(&d["results"]["max_rotation_deg"]), pretty(&d["warnings"]));
-    // At 2 degrees, no warning.
     let d = sc.ink(["solve", &o, "--param", "angle=2"]).ok();
     assert!(
         d["warnings"].as_array().is_some_and(|w| w.is_empty()) && (n(&d["results"]["max_rotation_deg"]["value"]) - 2.0).abs() < 0.1,
@@ -1614,9 +1486,6 @@ fn a_linear_study_warns_past_5_degrees_of_rotation_and_its_claims_bounds_are_par
     assert_eq!(statuses(&sc.ink(["require", &o, "--param", "limit=1.9"]).ok()), want("fails estimate", "fails"));
 }
 
-// ---- for: generated defs, instances and loads; check's listing ----
-
-/// Defs, instances generated by `for`.
 const FOR: &str = r#"(import "std")
 (for r (vec 1 2 3) (def ball-$r (sphere r)))
 (body flange (shape (subtract (cylinder-z 30 6) (cylinder-z 10 10))))
@@ -1650,8 +1519,6 @@ fn for_generates_study_loads() {
     assert!(names == ["tab-0", "tab-1", "tab-2", "tab-3"] && n(&d["equilibrium_imbalance"]) < 1e-6, "{}", pretty(&d["loads"]));
 }
 
-/// A part importing big JSON data (the kernel's tests/fixtures/import-summary.ink beside
-/// its tables), and a design importing it; the design's path.
 fn import_summary(sc: &Scratch) -> String {
     let part = std::fs::read_to_string(kernel_fixture("import-summary.ink")).unwrap();
     sc.model("summary/part.ink", &part);
@@ -1662,7 +1529,6 @@ fn import_summary(sc: &Scratch) -> String {
 
 #[test]
 fn check_summarizes_a_big_imported_value_by_its_keys_and_size() {
-    // Imported data tables are summarized by keys and size, not expanded.
     let sc = Scratch::new("st-summary");
     let summary = import_summary(&sc);
     let imp = sc.model("imports-screw.ink", &format!("(import \"std\")\n(import \"{summary}/part.ink\" as screw)\n"));
@@ -1674,9 +1540,6 @@ fn check_summarizes_a_big_imported_value_by_its_keys_and_size() {
 
 #[test]
 fn check_lists_the_files_own_names_and_an_import_in_brief_and_eval_leaves_out_a_record_unless_asked() {
-    // A design importing a part reads its own names; the part is a line of
-    // imports: its bodies with their frames, and counts. Eval's attrs leave
-    // out a record (spec) unless --keys names it.
     let sc = Scratch::new("st-brief");
     let summary = import_summary(&sc);
     let imp = sc.model("imports-screw.ink", &format!("(import \"std\")\n(import \"{summary}/part.ink\" as screw)\n(def gap 2)\n(assembly root (instance s screw.part))\n"));
@@ -1714,10 +1577,6 @@ fn check_lists_a_def_holding_a_function_with_the_fns_by_its_params() {
 
 #[test]
 fn a_claim_is_cached_only_where_its_answer_came_from_the_cache() {
-    // `ink check` first cached the kernel answers a study claim reads, not
-    // the study's solve, which was not counted as recomputed: the assert
-    // after it solved for seconds and said cached. A claim computed with no
-    // cache at all (a param's value) said cached too.
     let s = Scratch::new("claim-cached");
     let m = s.model(
         "beam.ink",
@@ -1737,9 +1596,6 @@ fn a_claim_is_cached_only_where_its_answer_came_from_the_cache() {
 
 #[test]
 fn a_study_claim_on_a_toleranced_part_says_which_band_and_the_size_to_check_at() {
-    // A study solves one design: a tolerance on its shape leaves its claims
-    // unknown on a plain assert, the answer naming the param, its band, and
-    // the flags that check it at one end of it, which then decide it.
     let s = Scratch::new("st-toleranced");
     let m = s.model(
         "column.ink",
@@ -1760,18 +1616,11 @@ fn a_study_claim_on_a_toleranced_part_says_which_band_and_the_size_to_check_at()
     );
 }
 
-/// A sheet 0.189 mm thick lying on z = 0 off a block held at x < 1, at
-/// res 0.5: its cells split to 0.0625, and a mesh of the surface at half
-/// the grid's cells has its planes at z 0 and 0.25, none on the sheet.
 const SHEET: &str = "(import \"std\")\n(def part (min (move (box 4 6 6) 2 0 0) (move (box 20 4 0.189) 10 0 0.0945)))\n";
 
 #[test]
 #[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
 fn a_pressure_on_a_resolved_sheet_presses_all_of_it() {
-    // 0.001 MPa on every face above z 0.0945: the sheet's top (64 mm2)
-    // and the block's (24), 0.088 N down. On the grid's mesh the sheet had
-    // no facet: 0.024 N was applied, and the sheet's tip moved 1.3e-7 mm
-    // against q L^4 / 8 E I = 0.0728, so a claim under half that held.
     let sc = Scratch::new("st-press-sheet");
     let m = sc.model(
         "sheet.ink",
@@ -1782,26 +1631,14 @@ fn a_pressure_on_a_resolved_sheet_presses_all_of_it() {
     let d = sc.ink(["solve", &m]).ok();
     let total = &d["loads"][0]["total"];
     assert!((n(&total[2]) + 0.088).abs() < 1e-4 && n(&total[0]).abs() < 1e-3, "{}", pretty(&d["loads"]));
-    // The faces in the region, 149.1 mm2, as its facets covered them and
-    // as lines through the cells count them.
     let sm = &d["surface_measures"][0];
     assert!(n(&sm["shortfall_mm2"]) == 0.0 && (n(&sm["covered_mm2"]) - 149.1).abs() < 1.5 && (n(&sm["lines_mm2"]) - 149.1).abs() < 1.5, "{}", pretty(sm));
     let a = &sc.ink(["require", &m]).any()["requirements"][0];
-    // It fails, but each grid splits the sheet to the same cells: no three
-    // grids check it, so it is unknown.
     assert!(a["status"] == "unknown" && a["grid_error"].is_null() && (n(&a["value"]) - 0.0728).abs() < 0.1 * 0.0728, "{}", pretty(a));
 }
 
 #[test]
 fn a_film_on_a_resolved_sheet_cools_all_of_it() {
-    // The sheet as a heat fin: 0.01 W in at the block's back, 25 W/(m2 K)
-    // to 20 C over the 149.1 mm2 above z 0.0945. The surface's mean is 20
-    // + Q / (h A) = 22.68; the sheet's fin efficiency (0.82) puts the
-    // block at about 22.9. On the grid's mesh the film missed the sheet's
-    // top (85 mm2) and the block read 24.9. The claim's grid of 2 mm
-    // leaves the sheet thin and its film misses it (83 of 149 mm2, as the
-    // lines say), so that grid cannot check the claim: it holds, or is
-    // unknown, never fails.
     let sc = Scratch::new("st-film-sheet");
     let m = sc.model(
         "sheet.ink",
@@ -1828,10 +1665,6 @@ fn excess_pressure_area_cannot_certify_a_close_displacement_limit() {
  (load strip (pressure (* 1MPa pressure-value)) (region (max (- 0.9 z) (- 0.05 y) (- y 0.25) (- 1 x)))) (res 0.5))
 (require travel (max-displacement s > 0.000125))"#,
     );
-    // The top receives 0.001 * 39 * 0.2 = 0.0078 N. Sampled at four points a facet it took 0.00975 N
-    // and a spurious 0.000136 mm (left unknown by the excess area its rim check found); by the area each
-    // facet holds it takes the 0.0078 N, the displacement 0.000136 x 0.0078 / 0.00975 = 0.000109 mm,
-    // under the limit: no.
     let a = first(&fresh(&sc, ["require", &f]).any());
     assert!(a["status"] == "fails" && (n(&a["value"]) / 0.0001088 - 1.0).abs() < 0.01, "{a}");
     let unloaded = first(&fresh(&sc, ["require", &f, "--param", "pressure-value=0"]).any());
@@ -1840,15 +1673,6 @@ fn excess_pressure_area_cannot_certify_a_close_displacement_limit() {
 
 #[test]
 fn a_load_on_a_strip_narrower_than_the_lines_is_measured_and_unknown_only_where_a_grid_misses_it() {
-    // A 40 x 4 x 2 bar held at x < 1, 0.001 MPa on a top strip y in
-    // [b, b + w] along it, at res 0.5 (the lines a quarter of a mm apart).
-    // Counted at points, the lines read such a strip as no line (0) or a
-    // whole one (9.75 mm2), whatever its area, and a true claim on it went
-    // unknown; counted across the strip's rims on sixteen sub-lines, they
-    // measure its area, 39 w, to half a sub-line at each rim. The claim
-    // (true) holds, or is unknown where a grid's facets do take less than
-    // the strip (their four points a facet: 2.45 of 3.9 mm2 at b 0.1 w 0.1
-    // on cells of 0.5; 1.22 of 1.95 at w 0.05 on cells of 0.25), saying so.
     let sc = Scratch::new("st-strips");
     for (b, w) in [(0.1, 0.1), (0.1, 0.05), (0.1, 0.15), (0.05, 0.2), (0.0, 0.1)] {
         let m = sc.model(
@@ -1873,11 +1697,6 @@ fn a_load_on_a_strip_narrower_than_the_lines_is_measured_and_unknown_only_where_
 
 #[test]
 fn a_line_down_a_strip_s_middle_counts_the_strip_not_the_line() {
-    // A strip 0.05 wide across the bar's top, x 38.1 to 38.15, a line of
-    // the lines (a quarter of a mm apart) down its middle, with the root's
-    // top x 1 to 1.25 (1 mm2): 1.2 mm2. Its rims tie on that line, the
-    // region's gradient along the surface is none there, and the strip was
-    // counted as the line's whole cross-section, 1 mm2 (5 times over).
     let sc = Scratch::new("st-strip-middle");
     let m = sc.model(
         "middle.ink",
@@ -1889,15 +1708,6 @@ fn a_line_down_a_strip_s_middle_counts_the_strip_not_the_line() {
 
 #[test]
 fn a_load_or_film_its_facets_miss_on_contact_strips_never_holds_a_claim() {
-    // A 40 x 4 x 2 bar held at x < 1, loaded (0.001 MPa) or heated (a film
-    // to 100 C, h 5000) on nine strips 0.05 wide across its top, 4 apart,
-    // and the root's top x 1 to 1.25: at these phases the facets (four
-    // points each) miss every strip, and only the root's patch is loaded
-    // or heated. The tip moves 2.75e-5 mm (beam theory over the nine
-    // forces), the root's stress 0.0128 MPa, the far end about 47 C. Counted
-    // in proportion to the surface missed, the claims held on the root's
-    // patch alone (the missed loads' lever 1,500 times the count); a short
-    // integral leaves them unknown, or a finer grid fails them.
     let sc = Scratch::new("st-rollers");
     let strips = |phase: f64| {
         let one = |x0: f64| format!("(max (- 0.9 z) (- {x0} x) (- x {}))", x0 + 0.05);
@@ -1930,10 +1740,6 @@ fn a_load_or_film_its_facets_miss_on_contact_strips_never_holds_a_claim() {
 #[test]
 #[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
 fn a_fin_its_cells_cannot_see_decides_no_claim_either_way() {
-    // A fin 0.05 mm thick, left thinner than two of its finest cells (1 mm
-    // split to 0.125), is held too stiff: its tip reads 2.9e-10 mm, where
-    // beam theory gives 0.00156 (and cells of 0.125 mm, 0.00155). `<`
-    // held and `>` failed on that; each is unknown, saying why and to refine.
     let sc = Scratch::new("st-unseen-fin");
     let fin = sc.model(
         "fin.ink",
@@ -1950,12 +1756,6 @@ fn a_fin_its_cells_cannot_see_decides_no_claim_either_way() {
 #[test]
 #[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
 fn a_solve_that_may_not_fit_in_memory_says_so_and_answers_as_it_would() {
-    // Before a solve allocates, it estimates its memory from its cells
-    // (grid.memory_estimate_mb); where that is more than is available
-    // (INK_MEMORY sets it) it says so on stderr and goes on, answering
-    // as it would have. Here a plate too thin for coarser cells, whose
-    // claim's grids go finer. (A cached solve allocates nothing, so none
-    // is served here.)
     let s = Scratch::new("st-memory");
     let plate = s.model(
         "plate.ink",
@@ -1976,8 +1776,6 @@ fn a_solve_that_may_not_fit_in_memory_says_so_and_answers_as_it_would() {
     };
     let solved = run(&["solve", &plate, "--study", "s"], None).json();
     assert!(n(&solved["grid"]["memory_estimate_mb"]) > 0.0, "{}", pretty(&solved["grid"]));
-    // The same claims and values, warned of or not; the estimate's own
-    // sizes and a size that is none said so.
     let same = |a: &Value, b: &Value| {
         let (x, y) = (&a["requirements"], &b["requirements"]);
         x.as_array().unwrap().len() == y.as_array().unwrap().len()
@@ -2000,39 +1798,28 @@ fn a_solve_that_may_not_fit_in_memory_says_so_and_answers_as_it_would() {
     }
 }
 
-// ---- peak stress: claims against their references ----
-
-/// Each named claim of a model in tests/fixtures/stress-reads, and whether
-/// its reference (a closed form, or CalculiX converged) makes it true.
 const STRESS_REFERENCES: [(&str, &[(&str, bool)]); 7] = [
-    // CalculiX 327.12 MPa at a d10 hole, on cells of 1 and of 2 mm.
+    // CalculiX 327.12 MPa.
     ("hole-split-r1.ink", &[("lt-310", false), ("lt-320", false), ("lt-335", true), ("lt-345", true), ("lt-360", true), ("gt-310", true), ("gt-335", false)]),
     ("hole-split-r2.ink", &[("lt-310", false), ("lt-320", false), ("lt-335", true), ("lt-345", true), ("lt-360", true), ("gt-310", true), ("gt-335", false)]),
-    // CalculiX 23.8 to 24.7 MPa at a pocket's r1.5 fillets (yield 250).
+    // CalculiX 23.8-24.7 MPa.
     ("pocket.ink", &[("lt-22", false), ("lt-28", true), ("lt-33", true), ("gt-22", true), ("sf-gt-9", true), ("sf-gt-11", false), ("some", true), ("nonzero-safety", true)]),
-    // CalculiX 2.956 MPa at a 1 mm bore whose field is far from a distance's.
+    // CalculiX 2.956 MPa.
     (
         "bore-skewed.ink",
         &[("lt-2-8", false), ("lt-3-0", true), ("lt-3-05", true), ("lt-3-1", true), ("lt-3-2", true), ("lt-3-4", true), ("gt-2-8", true), ("gt-3-1", false), ("sf-gt-80", true)],
     ),
-    // Lame 51.05 MPa at a ring's bore, which its cut cells read high alike on every grid.
+    // Lame 51.05 MPa.
     ("vessel.ink", &[("vessel-peak-over-52", false), ("vessel-over-51-1", false), ("vessel-under-51-1", true)]),
-    // CalculiX 2.27 MPa and rising at a flexure's r0.75 root fillets, three cells across.
+    // CalculiX 2.27 MPa.
     ("flexure.ink", &[("root-stress-under-2-24", false)]),
-    // A rod's end at 1000 s, 44.19 C.
+    // Analytical 44.19 degC at 1000 s.
     ("transient-heat.ink", &[("true-lower", true)]),
 ];
 
 #[test]
 #[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
 fn a_peak_claim_near_its_reference_never_answers_against_it() {
-    // A read can sit off the true peak in ways a claim's three grids
-    // share, and each of these answered against its reference on some
-    // build of ink: a ring's bore its cut cells read 4% high on every grid
-    // (`> 52` held), a flexure's fillet read 14% low (`< 2.24` held), split
-    // holes and a pocket's fillets read high (true claims failed), a rod's
-    // transient end read low. No claim its reference makes true fails, and
-    // none it makes false holds; unknown may be either.
     for (file, truths) in STRESS_REFERENCES {
         let d = ink(["require", &fixture(&format!("stress-reads/{file}"))]);
         let a = by(&d["requirements"], "name");
@@ -2046,10 +1833,6 @@ fn a_peak_claim_near_its_reference_never_answers_against_it() {
 
 #[test]
 fn a_sharp_inside_corner_on_or_off_the_cells_planes_leaves_stress_claims_unknown() {
-    // An L plate's re-entrant edge on the cells' planes, and the same
-    // corner turned 17 degrees: singular, so every stress and
-    // safety-factor claim at it is false or true whatever a grid reads
-    // (a peak of 0.29 MPa read for `< 1`), and none is decided.
     for f in ["sharp-L.ink", "sharp-rotated.ink"] {
         let d = ink(["require", &fixture(&format!("stress-reads/{f}"))]);
         for a in d["requirements"].as_array().unwrap() {
@@ -2061,12 +1844,6 @@ fn a_sharp_inside_corner_on_or_off_the_cells_planes_leaves_stress_claims_unknown
 #[test]
 #[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
 fn a_sharp_inside_corner_is_what_leaves_its_claims_unknown_however_far_its_clamp() {
-    // The L of sharp-L.ink with 40 mm arms, clamped 19 mm from its corner,
-    // the corner on the cells' planes or turned and moved off them, on 1
-    // and 0.5 mm cells. A crease's peak was read with an unbounded
-    // allowance (its radius spans no cells): the support margin's stress,
-    // counted with it, answered every claim but `> 0.001` (unknown, but
-    // said for the clamp, not the corner).
     let sc = Scratch::new("st-crease-far");
     for (size, turn, dx, dy, res) in [(40, 0, 0.0, 0.0, 1.0), (40, 17, 0.37, 0.61, 1.0), (40, 30, 0.25, 0.5, 0.5), (20, 17, 0.25, 0.5, 0.5)] {
         let (a, reach) = (size / 2, size / 2 - 1);
@@ -2083,31 +1860,33 @@ fn a_sharp_inside_corner_is_what_leaves_its_claims_unknown_however_far_its_clamp
         );
         let d = sc.ink(["require", &m]).any();
         for a in d["requirements"].as_array().unwrap() {
-            assert!(a["status"] == "unknown" && has(&a["undecided"], "sharp inside corner"), "{m}: {}", pretty(a));
+            if ["gt1e-3", "sf-lt1e6"].contains(&a["name"].as_str().unwrap()) {
+                let grids = a["status"] == "unknown" && has(&a["undecided"], "grid") && !has(&a["undecided"], "sharp inside corner");
+                assert!(a["status"] == "holds" || grids, "{m}: {}", pretty(a));
+            } else {
+                assert!(a["status"] == "unknown" && has(&a["undecided"], "sharp inside corner"), "{m}: {}", pretty(a));
+            }
         }
     }
 }
 
 #[test]
 fn a_sharp_inside_corner_away_from_the_read_peak_holds_no_stress_bound() {
-    // A stepped shaft whose keyway's floor meets its walls in sharp inside
-    // corners: its elastic stress there is unbounded, so no `max-stress <`
-    // claim on it is true. Its peak is read at the shoulder fillet (160.7
-    // on 1 mm cells, CalculiX 151.9), where alone the surface was surveyed
-    // for a crease; the corners, some 67 mm along it, were not, and `< 1e6`
-    // held. Its whole read surface surveyed, the claim is unknown, naming
-    // a corner; leaving them out on purpose, it is on what the cells read.
     let d = ink(["require", &fixture("stress-reads/shaft.ink")]);
     let a = by(&d["requirements"], "name");
-    assert!(a["shoulder-peak-band"]["status"] == "unknown" && has(&a["shoulder-peak-band"]["undecided"], "leaves out a sharp inside corner"), "{}", pretty(&d["requirements"]));
+    assert!(
+        a["shoulder-peak-band"]["status"] == "unknown"
+            && has(&a["shoulder-peak-band"]["undecided"], "of a sharp inside corner")
+            && has(&a["shoulder-peak-band"]["undecided"], "that load passes"),
+        "{}",
+        pretty(&d["requirements"])
+    );
     assert!(a["shoulder-peak-over-155"]["status"] != "fails", "{}", pretty(&d["requirements"]));
     let sc = Scratch::new("st-shaft-corners");
     let own = std::fs::read_to_string(fixture("stress-reads/shaft.ink")).unwrap().replace("(max-stress drive < 1e6MPa)", "(max-stress drive < 1e6MPa (excluding sharp-corners))");
     let d = sc.ink(["require", &sc.model("shaft.ink", &own)]).any();
     let x = &by(&d["requirements"], "name")["shoulder-peak-band"];
     assert!(x["status"] == "holds" && pretty(x).contains("on purpose (excluding sharp-corners)"), "{}", pretty(x));
-    // What counting the corner would do, said as what it is: no number, an unbounded stress (a reader took
-    // `Including its value (0 at ...)` for a measured 0).
     assert!(
         pretty(x).contains("wherever load passes it the elastic stress there is unbounded") && pretty(x).contains("Counted, it is unbounded, and the verdict is fails"),
         "{}",
@@ -2117,12 +1896,114 @@ fn a_sharp_inside_corner_away_from_the_read_peak_holds_no_stress_bound() {
 }
 
 #[test]
+fn what_a_survey_of_sharp_corners_found_is_kept_with_its_solve_and_read_back() {
+    if no_cache() {
+        return;
+    }
+    let sc = Scratch::new("st-corners-kept");
+    let cache = sc.path("cache");
+    let corners = std::path::Path::new(&cache).join("ink/corners");
+    let require = |m: &str| sc.ink(["require", m]).env("XDG_CACHE_HOME", &cache).env_remove("INK_NO_CACHE").any()["requirements"].clone();
+    let answers = |r: &Value| {
+        let mut r = r.clone();
+        for a in r.as_array_mut().unwrap() {
+            let a = a.as_object_mut().unwrap();
+            a.remove("ms");
+            a.remove("cached");
+        }
+        r
+    };
+    let served = |r: &Value| r.as_array().unwrap().iter().all(|a| a["cached"] == true);
+    let entries = || std::fs::read_dir(&corners).map_or(Vec::new(), |d| d.map(|e| e.unwrap().path()).collect::<Vec<_>>());
+    let l = std::fs::read_to_string(fixture("stress-reads/sharp-L.ink")).unwrap();
+    let m = sc.model("sharp-L.ink", &l);
+    let surveyed = require(&m);
+    let kept = entries();
+    assert!(!kept.is_empty() && !served(&surveyed), "nothing kept: {}", pretty(&surveyed));
+    let again = require(&m);
+    assert!(answers(&again) == answers(&surveyed) && served(&again), "{}", pretty(&again));
+    kept.iter().for_each(|p| std::fs::write(p, b"no survey").unwrap());
+    let corrupt = require(&m);
+    assert!(answers(&corrupt) == answers(&surveyed) && !served(&corrupt), "{}", pretty(&corrupt));
+    assert!(served(&require(&m)), "not kept again");
+    let before = kept.len();
+    let thinner = l.replacen("(box 20 20 4)", "(box 20 20 3)", 1);
+    assert_ne!(thinner, l, "the L's plate is not where the test looks");
+    require(&sc.model("sharp-L.ink", &thinner));
+    assert!(entries().len() > before, "the changed L's survey is not its own");
+    let empty = sc.path("empty");
+    sc.ink(["require", &m]).env("XDG_CACHE_HOME", &empty).env("INK_NO_CACHE", "1").any();
+    assert!(!std::path::Path::new(&empty).exists(), "INK_NO_CACHE wrote {empty}");
+}
+
+#[test]
+fn a_solve_reads_the_same_whatever_surveyed_its_corners_before_it() {
+    if no_cache() {
+        return;
+    }
+    let sc = Scratch::new("st-corners-order");
+    let m = sc.model(
+        "bosses.ink",
+        r#"(import "std")
+(def part (min (move (box 40 4 4) 20 0 0) (move (box 6 4 8) 3 0 2) (move (box 4 4 6) 32 0 1)))
+(study s (shape part) (elastic (E 200000MPa) (nu 0.3) (yield (* 1MPa (select (- x 28) 250 1))))
+ (fix wall (- x 1))
+ (load end (force 0 0 -10N) (region (- 39 x))) (res 1))
+(require safe (min-safety-factor s > 1))
+"#,
+    );
+    let ink = |cmd: &str, cache: &str| sc.ink([cmd, &m]).env("XDG_CACHE_HOME", cache).env_remove("INK_NO_CACHE").any();
+    let results = |v: Value| {
+        let mut r = v["results"].clone();
+        r["buckling"].as_object_mut().unwrap().remove("solve_ms");
+        r
+    };
+    let alone = results(ink("solve", &sc.path("alone")));
+    let after = sc.path("after");
+    ink("require", &after);
+    let read = results(ink("solve", &after));
+    assert!(alone["von_mises_percentiles_mpa"]["p50"].is_number() && alone["max_von_mises_near_corners_mpa"]["value"].is_number(), "{}", pretty(&alone));
+    assert_eq!(read, alone, "after the claim:\n{}\nalone:\n{}", pretty(&read), pretty(&alone));
+}
+
+#[test]
+fn a_near_miss_round_ladder_agrees_cold_warm_and_with_no_cache() {
+    let sc = Scratch::new("st-corners-round-share");
+    let m = sc.model(
+        "round-joint.ink",
+        r#"(import "std")
+(def part (smooth-union (tube (vec (vec 0 0 0) (vec 20 0 0)) 3.5) (tube (vec (vec 8 0 0) (vec 8 0 18)) 3.5) 1.5))
+(study s (shape part) (elastic (E 200000MPa) (nu 0.3) (yield 250MPa))
+ (fix top (- 15 z))
+ (load tip (force 0 0 -50N) (region (- 17 x))) (res 1))
+(require strong (min-safety-factor s > 1))
+"#,
+    );
+    let strip = |r: &Value| {
+        let mut r = r["requirements"].clone();
+        for a in r.as_array_mut().unwrap() {
+            let a = a.as_object_mut().unwrap();
+            a.remove("ms");
+            a.remove("cached");
+        }
+        r
+    };
+    let no_cache_dir = sc.path("nocache");
+    let nc = sc.ink(["require", &m]).env("XDG_CACHE_HOME", &no_cache_dir).env("INK_NO_CACHE", "1").any();
+    assert!(!std::path::Path::new(&no_cache_dir).exists(), "INK_NO_CACHE wrote {no_cache_dir}");
+    if no_cache() {
+        return;
+    }
+    let cache = sc.path("cache");
+    let cold = sc.ink(["require", &m]).env("XDG_CACHE_HOME", &cache).env_remove("INK_NO_CACHE").any();
+    let warm = sc.ink(["require", &m]).env("XDG_CACHE_HOME", &cache).env_remove("INK_NO_CACHE").any();
+    assert_eq!(strip(&cold), strip(&nc), "cold vs INK_NO_CACHE:\n{}\nvs\n{}", pretty(&cold), pretty(&nc));
+    assert_eq!(strip(&warm), strip(&nc), "warm vs INK_NO_CACHE:\n{}\nvs\n{}", pretty(&warm), pretty(&nc));
+    assert!(warm["requirements"].as_array().unwrap().iter().all(|a| a["cached"] == true), "warm not cached: {}", pretty(&warm));
+}
+
+#[test]
 fn a_face_beside_a_thin_gap_holds_no_safety_factor_its_plates_do_not_have() {
-    // Two plates across a 0.125 mm gap, each bent about its own mid-plane:
-    // a safety factor of 31.25 exactly, not glued (their displacements are
-    // the closed form's). The cells beside the gap read the upper plate's
-    // edge 41% high, and the three grids converge away from the truth
-    // (22.15, 24.72, 28.71): `< 30.625` held and `> 30.625` failed.
     let d = ink(["require", &fixture("stress-reads/gap-face.ink")]);
     let a = by(&d["requirements"], "name");
     assert!(a["gap-sf-under-30-6"]["status"] != "holds" && a["gap-sf-over-30-6"]["status"] != "fails", "{}", pretty(&d["requirements"]));
@@ -2130,10 +2011,6 @@ fn a_face_beside_a_thin_gap_holds_no_safety_factor_its_plates_do_not_have() {
 
 #[test]
 fn a_heat_interface_turned_off_the_planes_holds_no_bound_its_bar_breaks() {
-    // The 1-D heat bar turned 2 degrees: 2539.855 C exactly, read 2530.91
-    // with a grid error of 6.55, so `< 2538.585` held, false, on the unsafe
-    // side, and `> 2538.585` failed, true. Its insulating face is a stair
-    // of cells on every grid: its claims are unknown, saying so.
     let d = ink(["require", &fixture("stress-reads/heat-turned.ink")]);
     let a = by(&d["requirements"], "name");
     for x in a.values() {
@@ -2143,10 +2020,6 @@ fn a_heat_interface_turned_off_the_planes_holds_no_bound_its_bar_breaks() {
 
 #[test]
 fn a_band_turned_off_the_planes_holds_no_stress_its_bar_does_not_have() {
-    // A soft band in a pulled bar turned 1 degree: 2.451 MPa everywhere, a
-    // safety factor of 102. Its stair of split cells read 88.3 MPa (grid
-    // error 11.4): `> 2.598` held and the factor's `> 95.88` failed. Its
-    // claims are unknown, saying its face is a stair of cells.
     let d = ink(["require", &fixture("stress-reads/band-turned.ink")]);
     let a = by(&d["requirements"], "name");
     for x in a.values() {
@@ -2154,14 +2027,59 @@ fn a_band_turned_off_the_planes_holds_no_stress_its_bar_does_not_have() {
     }
 }
 
+fn heat_bands(turn: f64, w: f64, bands: &[f64], body: Option<&str>) -> String {
+    let (c, s) = (turn.to_radians().cos(), turn.to_radians().sin());
+    let low: Vec<String> = bands.iter().map(|b| format!("(max (- {b} u) (- u {}))", b + 1.0)).collect();
+    let box_ = format!("(max (neg u) (- u 20) (- (abs v) {w}) (- (abs z) 1))");
+    format!(
+        "(def u (+ 10 (* {c} (- x 10)) (* {s} y)))
+(def v (- (* {c} y) (* {s} (- x 10))))
+(study hot (shape {}) (heat (k (* 1W/m/K (select (min {} 1e9) 0.2 2.2))))
+ (temperature cold (- u 0.01) 20degC)
+ (source chip (power 1W) (region (- 19 u))) (res 0.2))
+",
+        body.unwrap_or(&box_),
+        low.join(" ")
+    )
+}
+
+#[test]
+fn a_heat_interface_turned_under_a_degree_off_the_planes_holds_no_bound_its_bar_breaks() {
+    let s = Scratch::new("heat-turned-a-degree");
+    for (name, turn, w, bands, claim) in
+        [("four-quarter", 0.25, 1.0, &[4.1, 6.1, 8.1, 10.1][..], "< 6750"), ("four-one", 1.0, 1.0, &[4.1, 6.1, 8.1, 10.1][..], "< 6750"), ("thin", 1.0, 0.3, &[9.5][..], "< 11150")]
+    {
+        let src = format!("{}(require under (max-temperature hot {claim}degC))\n", heat_bands(turn, w, bands, None));
+        let d = s.ink(["require", &s.model(&format!("{name}.ink"), &src)]).any();
+        let x = &d["requirements"][0];
+        assert!(x["status"] == "unknown" && has(&x["undecided"], "not flat along the cells"), "{name}: {}", pretty(x));
+    }
+}
+
+#[test]
+fn a_heat_interface_flat_along_the_cells_in_a_turned_frame_is_decided() {
+    let s = Scratch::new("heat-flat-turned-frames");
+    let rod = "(max (neg u) (- u 20) (- (sqrt (+ (* v v) (* z z))) 1))";
+    for turn in [90.0, 180.0, 270.0] {
+        for (name, body, claim) in [("bar", None, "< 6900"), ("rod", Some(rod), "< 9000")] {
+            let src = format!("{}(require under (max-temperature hot {claim}degC))\n", heat_bands(turn, 1.0, &[4.1, 6.1, 8.1, 10.1], body));
+            let d = s.ink(["require", &s.model(&format!("{name}-{turn}.ink"), &src)]).any();
+            let x = &d["requirements"][0];
+            assert!(x["status"] == "holds", "{name} turned {turn}: {}", pretty(x));
+        }
+    }
+    let src = "(def part (max (neg x) (- x 20) (- (sqrt (+ (* y y) (* z z))) 1)))
+(study s (shape part) (elastic (E (* 1MPa (select (max (- 9.5 x) (- x 10.5)) 2000 200000))) (nu 0) (yield 250MPa))
+ (fix a (- x 0.001) (move 0 0 0))
+ (fix b (- 19.999 x) (move 0.01 0 0)) (res 0.25))
+(require far (max-stress s < 100MPa (excluding support-margin)))
+";
+    let d = s.ink(["require", &s.model("pulled-rod.ink", src)]).any();
+    assert!(d["requirements"][0]["status"] == "holds", "{}", pretty(&d["requirements"][0]));
+}
+
 #[test]
 fn a_safety_factor_beside_a_band_reads_the_bars() {
-    // A soft band in a pulled bar on 0.3 mm cells: a factor of 102 exactly.
-    // A full cell on its face took its centre's stiffness and a cut cell
-    // beside it, at the bar's surface, its samples' mean: the surface
-    // carried the load there, and the factor read 49.8, 61.7 and 86.4 on
-    // 0.3, 0.6 and 1.2 mm cells: `< 95.88` held and `> 99.96` failed. Each
-    // cell on the face its two materials in series, it reads 102.0.
     let d = ink(["require", &fixture("stress-reads/band-beside.ink")]);
     let a = by(&d["requirements"], "name");
     assert!(a["band-sf-under-95-9"]["status"] != "holds" && a["band-sf-over-100"]["status"] != "fails", "{}", pretty(&d["requirements"]));
@@ -2171,10 +2089,6 @@ fn a_safety_factor_beside_a_band_reads_the_bars() {
 #[test]
 fn study_material_limits_follow_the_values() {
     let s = Scratch::new("material-values");
-    // Pure tension, 0.625 MPa: its end extends 0.625 x (10.5 + 0.5) / E.
-    // A clamp one cell thick on the finest grid (a thicker one's penalty
-    // compresses its outer cells), so no cell is compressed and buckling
-    // is ruled out on every grid, whatever the E.
     let bar = "(study pull (shape (box 12 4 4)) (elastic (E modulus) (nu 0)) (fix wall (+ x 5.5)) (load tip (force 10N 0 0) (region (- 5 x))) (res 1))\n(require stiff (max-displacement pull < 0.000001))";
     let model = |param: &str| s.model("bar.ink", &format!("(import \"std\") (param modulus {param}) {bar}"));
     message_has(&s.ink(["require", &model("200e9")]).err()["error"]["message"], &["E takes a pressure or stress, and modulus is a bare number"]);
@@ -2277,9 +2191,6 @@ fn heat_checks_the_material_input_in_the_claims_scope() {
 
 #[test]
 fn a_study_loaded_from_the_model_is_read_at_the_models_steps_not_at_even_ones() {
-    // A lever whose reaction swings 64 times in the span loads a bar. Read
-    // at 64 even moments it was zero at every one (2.3e-14 mm, a yes); the
-    // model's own steps follow its loads, and the bar's worst is 0.575 mm.
     let sc = Scratch::new("study-alias");
     let src = r#"(import "std")
 (gravity 0 0 0)
@@ -2295,8 +2206,6 @@ fn a_study_loaded_from_the_model_is_read_at_the_models_steps_not_at_even_ones() 
     let d = sc.ink(["require", &sc.model("alias.ink", src)]).any();
     let a = &d["requirements"][0];
     assert!(verdict(a) == "fails estimate" && (0.5..0.65).contains(&a["value"].as_f64().unwrap_or(0.0)), "{}", pretty(&d));
-    // A hundred times faster the steps run out before they follow it: not
-    // settled, saying so, never a yes at the moments it did read.
     let d = sc.ink(["require", &sc.model("faster.ink", &src.replace("23040deg/s", "2304000deg/s"))]).any();
     let a = &d["requirements"][0];
     assert!(verdict(a) == "unknown" && pretty(a).contains("not settled between the moments read"), "{}", pretty(&d));
@@ -2305,9 +2214,6 @@ fn a_study_loaded_from_the_model_is_read_at_the_models_steps_not_at_even_ones() 
 
 #[test]
 fn an_estimates_condition_is_shown_over_the_clock_it_is_read_on() {
-    // A transient reads its power on its own clock, 0 to 1 s, and the
-    // estimate applies before 0.25 s only: whatever the model's moment, the
-    // study has no answer. It was a yes at t = 0 and unknown at t = 0.5.
     let sc = Scratch::new("study-estimate-clock");
     let src = r#"(import "std")
 (study heater (shape (box 8 8 2))
@@ -2322,14 +2228,11 @@ fn an_estimates_condition_is_shown_over_the_clock_it_is_read_on() {
         let d = sc.ink(["require", &model, "--t", t]).any();
         assert!(statuses(&d)["warm"] == "unknown" && pretty(&d).contains("startup only"), "t {t}: {}", pretty(&d));
     }
-    // One that applies over the whole clock is run, at a moment inside it.
     let model = sc.model("whole.ink", &src.replace("LIMIT", "2s"));
     let d = sc.ink(["require", &model, "--t", "0.5"]).any();
     assert_eq!(statuses(&d)["warm"], "holds estimate", "{}", pretty(&d));
 }
 
-/// A study answers for all of its shape, so a shape not proven bounded is refused: solved in the window
-/// alone, a solid no fix holds, 1000 mm off, was left out, and the held box answered yes for both.
 #[test]
 fn a_study_of_a_shape_not_proven_bounded_is_refused() {
     let s = Scratch::new("study-unbounded");
@@ -2347,10 +2250,6 @@ fn a_study_of_a_shape_not_proven_bounded_is_refused() {
     message_has(&s.ink(["solve", &f]).err()["error"]["message"], &["study 'beam'", "not proven bounded", "intersect it with a containing shape"]);
 }
 
-/// A hold along some directions only may be a physical support or a cut of symmetry, and only as a
-/// support does the part as cut hold every buckling mode. One that is a whole flat face is solved both
-/// ways; any other that does not say what it is leaves its static claims not settled, saying so, and
-/// `(support)` settles them.
 #[test]
 fn a_partial_hold_that_does_not_say_what_it_is_leaves_its_claim_unsettled() {
     let s = Scratch::new("study-unstated-hold");
@@ -2364,9 +2263,6 @@ fn a_partial_hold_that_does_not_say_what_it_is_leaves_its_claim_unsettled() {
     assert!(said["status"] == "holds" && !said.to_string().contains("does not say what it is"), "{}", pretty(&said));
 }
 
-/// A study's von Mises field is each cell's stress at its centre: it holds no peak on the surface, by a
-/// support or at a sharp corner. A claim that reads it for strength is not settled, and says which
-/// metrics measure those.
 #[test]
 fn a_claim_on_a_studys_stress_field_is_not_settled() {
     let s = Scratch::new("study-field-strength");
@@ -2380,24 +2276,18 @@ fn a_claim_on_a_studys_stress_field_is_not_settled() {
     assert!(a["status"] == "unknown" && a.to_string().contains("each cell's stress at its centre") && a.to_string().contains("max-stress"), "{}", pretty(&a));
 }
 
-/// A wall thinner than half a cell is read: its cells are split until it is two of them across, so its
-/// peak on coarse cells is the fine cells' within their own difference, not the block's beneath it.
-/// (A wall 0.8 mm thick on a block, pushed sideways at its top.)
 #[test]
 fn a_wall_thinner_than_half_a_cell_has_its_stress_read() {
     let s = Scratch::new("study-thin-wall");
     let wall = "(import \"std\")\n(def part (min (move (box 20 20 10) 0 0 5) (move (box 20 0.8 10) 0 0.3 15)))\n\
-                (study s (shape part) (elastic (E 2000MPa) (nu 0.3)) (fix base (- z 0.5)) (load push (force 0 2N 0) (region (- 19 z))) (res RES))\n\
+                (study s (shape part) (elastic (E 2000MPa) (nu 0.3)) (fix base (- z 0.5)) (load push (force 0 2N 0) (region (- 19 z))) (res RES) (support-margin 4))\n\
                 (require strong (max-stress s < 1000MPa (excluding sharp-corners)))";
     let peak = |res: &str| n(&s.ink(["require", &s.model(&format!("wall-{res}.ink"), &wall.replace("RES", res))]).any()["requirements"][0]["value"]);
     let (coarse, fine) = (peak("2"), peak("0.25"));
-    assert!((coarse - fine).abs() < 0.2 * fine && fine > 9.0, "{coarse} on 2 mm cells against {fine} on 0.25 mm");
+    let beam = 2.0 * 5.5 / (20.0 * 0.8 * 0.8 / 6.0);
+    assert!((coarse - fine).abs() < 0.1 * fine && (fine - beam).abs() < 0.05 * beam, "{coarse} on 2 mm cells against {fine} on 0.25 mm (beam {beam})");
 }
 
-/// A transient's power that passes through an undefined case at a moment it reads (the language takes
-/// a negative base to the power 0.5 as 0, from 0.5 s on) has no answer there: the study is refused,
-/// saying which source, what and when (it answered yes, at 1 W there). A square root of a negative is no such case: it is defined, the root of 0, and a power
-/// written so is that (the case this was filed with, `(sqrt -1)` from 0.25 s on, a power of 0 there).
 #[test]
 fn a_transient_refuses_a_power_with_no_value_at_a_moment_it_reads() {
     let sc = Scratch::new("study-nan-power");
@@ -2414,11 +2304,6 @@ fn a_transient_refuses_a_power_with_no_value_at_a_moment_it_reads() {
     assert!(said.contains("source 'heat'") && said.contains("a negative base to a power that is not a whole number at t = 0.75"), "{}", pretty(&d));
 }
 
-/// A pressure on a strip of a face narrower than its facets takes the strip's area: each facet's share
-/// is the area of it the region holds, its edge found by halving the facet, not the share of four
-/// points on it (a strip 0.1 mm wide on cells of 0.5 took 6.25% short, one 0.21 wide 4.2% over, and one
-/// 0.03 wide was refused). A 40 x 4 x 2 bar, 0.001 MPa on its top face where y lies in [b, b + w], along
-/// the 39 mm the region spans: 39 w x 0.001 N.
 #[test]
 fn a_pressure_on_a_strip_narrower_than_a_facet_takes_its_area() {
     let sc = Scratch::new("strip-load");
@@ -2438,13 +2323,6 @@ fn a_pressure_on_a_strip_narrower_than_a_facet_takes_its_area() {
     }
 }
 
-/// A shape is its sign: a bore written as the cube of a distance is the same part as the distance, and
-/// is solved as it. The cells place the surface by the field's value over its slope, a third of the depth
-/// for a cube, so samples in the bore's air took material; where the field's bounds over a sample's box
-/// prove it all air or all material it is so, and a chord through a field whose slope changes is taken
-/// along the surface's normal. It was split as thin to 0.125 mm on 1 mm cells and read 10% under the
-/// distance's stress; now it splits nothing and reads within 0.1% of it. (A bore written (1 - r)(1 + 0.95
-/// sin 25x) no longer reads a 0.215 mm gap it does not have.)
 #[test]
 fn a_bore_written_as_the_cube_of_a_distance_is_the_same_part() {
     let sc = Scratch::new("bore-cube");
@@ -2465,11 +2343,7 @@ fn a_bore_written_as_the_cube_of_a_distance_is_the_same_part() {
     assert!(skewed["grid"]["glued"].is_null() && !skewed.to_string().contains("glue shut"), "{}", pretty(&skewed["warnings"]));
 }
 
-/// A region drawn as a slab a micron under a face holds that face whole: the face's points are found to
-/// the rounding of their place, where they were 6e-5 of a cell off it either way. NAFEMS T4 (benchmarks/
-/// standard, its faces written so) reads 18.249 C at (600, 200, 0) against the exact 18.2538 (it read
-/// 82.4 with almost no cooling, and since facets take a region by area it was refused as touching none);
-/// a tube's end pressed through such a slab takes what its face takes (it took 35% short).
+// NAFEMS T4 exact: 18.2538 degC at (600, 200, 0).
 #[test]
 fn a_region_a_micron_under_a_face_holds_the_face() {
     let sc = Scratch::new("region-sliver");
@@ -2493,10 +2367,6 @@ fn a_region_a_micron_under_a_face_holds_the_face() {
 
 #[test]
 fn a_pinned_column_buckles_where_euler_says() {
-    // Steel, 204 x 7.2 x 4.8, under 100 N along it, pinned at both ends (`pivot` about y, the far end also
-    // `slide` along x) or clamped at one: Euler's factor with shear (Engesser's, Cowper's kappa), against Poisson's
-    // ratio. Each pin held its end face rigid but for its turn, and the bar could not spread there as it was
-    // squeezed: pinned-pinned read 31.256 at nu 0.3 (its band 31.108 to 31.278), 31.14 at 0.45; nu 0 read right.
     let sc = Scratch::new("st-pinned-column");
     let (e, l, b, t) = (200000.0, 204.0, 7.2, 4.8);
     let truth = |nu: f64, kl: f64| {
@@ -2521,9 +2391,7 @@ fn a_pinned_column_buckles_where_euler_says() {
         let a = d["requirements"].as_array().and_then(|r| r.iter().find(|r| r["name"] == name.as_str())).unwrap_or_else(|| panic!("{name}: {}", pretty(&d)));
         let (x, lo, hi) = (n(&a["value"]), n(&a["band"]["low"]), n(&a["band"]["high"]));
         eprintln!("{name}: {x} (band {lo} to {hi}) against {want}");
-        // (Within 0.1%, not inside its band: the beam's formula misses the solid's by up to 0.3% (benchmarks/holds
-        // solid.py); CalculiX's solid reads the pinned column at nu 0.45 31.4141, 0.03% under the beam's. Fixed-pinned
-        // at nu 0.45 within 0.5%: its clamped face, which cannot contract, makes the solid stiffer than the beam.)
+        // Engesser/Cowper shear-corrected Euler buckling; 0.5% fixed-pinned tol at nu=0.45 for clamped-face Poisson stiffening.
         let within = if name == "fp45" { 5e-3 } else { 1e-3 };
         assert!((x - want).abs() < within * want && lo < x && x < hi, "{name}: {x} (band {lo} to {hi}) against {want}: {}", pretty(a));
     }
@@ -2531,9 +2399,6 @@ fn a_pinned_column_buckles_where_euler_says() {
 
 #[test]
 fn a_pulse_ending_between_steps_is_not_read_low() {
-    // A 7.3 mm copper cube (Biot 0.009, lumped), 5 W for 3.3 s, cooled at 3000 W/m2/K to 20 C: its peak is
-    // 20 + P/(hA) (1 - exp(-3.3/tau)) = 24.720 C at 3.3 s, the 3-D peak no lower. On 23 steps (3.3 s inside the
-    // 8th) it read 24.52, its band 24.39 to 24.65 from 12 and 6 steps, and `< 24.68` held.
     let sc = Scratch::new("st-pulse-between-steps");
     let f = sc.model(
         "pulse.ink",
@@ -2553,9 +2418,6 @@ fn a_pulse_ending_between_steps_is_not_read_low() {
 #[test]
 fn a_study_grid_error_hint_names_res_inside_the_study_form() {
     let sc = Scratch::new("st-hint-study-res");
-    // A thin cantilever on coarse cells (res 4) whose displacement is close enough to its bound
-    // that the three-grid error leaves it undecided: its hint must tell the author to change
-    // `(res ...)` inside `(study hang ...)`, not run `ink require --res`.
     let f = sc.model(
         "hang.ink",
         r#"(import "std")
@@ -2566,7 +2428,6 @@ fn a_study_grid_error_hint_names_res_inside_the_study_form() {
     let a = first(&sc.ink(["require", &f]).any());
     assert_eq!(a["status"], "unknown", "{}", pretty(&a));
     assert!(has(&a["hint"], "(res ") && has(&a["hint"], "in (study hang ...)"), "{}", pretty(&a));
-    // Passing `--res` to `ink require` does not change the study's own cell size.
     let with_flag = first(&sc.ink(["require", &f, "--res", "1"]).any());
     assert_eq!(with_flag["status"], "unknown", "{}", pretty(&with_flag));
     assert_eq!(with_flag["value"], a["value"], "{}", pretty(&with_flag));
@@ -2600,7 +2461,6 @@ fn a_study_setup_failure_still_reports_independent_assertions() {
 #[test]
 fn an_elastic_study_balances_moments_as_well_as_forces() {
     let sc = Scratch::new("st-moment-balance");
-    // 1) Cantilever with an off-origin tip force: M = r x F about the origin.
     let bend = sc.model(
         "bend.ink",
         r#"(import "std")
@@ -2615,7 +2475,6 @@ fn an_elastic_study_balances_moments_as_well_as_forces() {
         "{}",
         pretty(&json!({"imbalance": d["equilibrium_imbalance"], "moment_imbalance": d["moment_imbalance"], "loads": d["loads"], "reactions": d["reactions"]}))
     );
-    // 2) Pure torque load: zero net force, non-zero net moment.
     let twist = sc.model(
         "twist.ink",
         r#"(import "std")
@@ -2631,7 +2490,6 @@ fn an_elastic_study_balances_moments_as_well_as_forces() {
         "{}",
         pretty(&json!({"imbalance": d["equilibrium_imbalance"], "moment_imbalance": d["moment_imbalance"], "loads": d["loads"], "reactions": d["reactions"]}))
     );
-    // 3) Symmetric axial tension through the origin: zero applied moment must not divide noise by noise.
     let pull = sc.model(
         "pull.ink",
         r#"(import "std")
@@ -2665,7 +2523,6 @@ fn a_cantilevers_balance_is_independent_of_its_distance_from_the_origin() {
         let (a, b) = (n(&near[key]), n(&far[key]));
         assert!((a - b).abs() < 0.02 * a.max(b) + 2e-12, "{key}: {a:e} at the origin, {b:e} at x = 1000");
     }
-    // Reported load moments still use the model's origin.
     let moment = |r: &Value| n(&r["loads"][0]["moment_nmm"][1]);
     assert!((moment(&far) - moment(&near) - 10_000.0).abs() < 1e-7);
 }

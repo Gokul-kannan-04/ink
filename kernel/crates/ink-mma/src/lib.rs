@@ -1,52 +1,26 @@
-//! The method of moving asymptotes (Svanberg 1987, with the defaults of his
-//! 2007 notes), for problems with exact gradients on variables scaled to
-//! [0, 1]: minimize f(x) subject to g_j(x) <= 0. Each iteration fits a
-//! separable convex approximation to every function at the iterate (terms
-//! p / (U - x) + q / (x - L), from the positive and negative parts of its
-//! gradient), within asymptotes L, U that widen while a variable moves
-//! steadily and close in where it oscillates, and steps to the
-//! approximation's minimum, found through its dual.
-//!
-//! Open to any package built on the kernel: no package depends on another
-//! (docs/CORE.md), so it is a crate of its own, plain numerics with no other
-//! dependency.
+//! The method of moving asymptotes (Svanberg 1987, defaults of his 2007 notes) on variables scaled to
+//! [0, 1]: minimize f(x) s.t. g_j(x) <= 0 via separable convex approximations p / (U - x) + q / (x - L).
 
-/// The method's state across iterations: the two previous iterates and the
-/// asymptotes.
 pub struct Mma {
-    /// Most a variable moves in one iteration.
     step: f64,
     x1: Vec<f64>,
     x2: Vec<f64>,
     low: Vec<f64>,
     upp: Vec<f64>,
-    /// Each variable's own move limit, at most `step` (`update`).
     moves: Vec<f64>,
     k: usize,
 }
 
 impl Mma {
-    /// A run whose variables each move at most `step` per iteration.
+    /// Each variable moves at most `step` per iteration.
     pub fn new(step: f64) -> Mma {
         Mma { step, x1: Vec::new(), x2: Vec::new(), low: Vec::new(), upp: Vec::new(), moves: Vec::new(), k: 0 }
     }
 
-    /// The next iterate from `x` (in [0, 1]), given the objective's
-    /// gradient `df` and each constraint's value and gradient
-    /// (`g_j(x) <= 0`). Gradients are best scaled to order one per
-    /// variable, as the approximations' regularisation (1e-5) assumes.
-    ///
-    /// Each constraint's multiplier is the smallest at which the
-    /// approximation's minimiser meets that constraint's approximation,
-    /// found one at a time by bisection (the dual is concave and its slope
-    /// along a multiplier falls as it grows), in sweeps until they settle.
-    /// `meet`, with one constraint: whether a design breaks the constraint
-    /// itself, met in place of its approximation (a volume budget met
-    /// exactly at every iterate, as optimality criteria do; the
-    /// approximation's lagged it as the projection sharpened).
+    /// Gradients are best scaled to order one per variable, as the regularisation (1e-5) assumes. `meet`, with
+    /// one constraint, returns `true` when the candidate violates it (tested in place of its approximation).
     pub fn update(&mut self, x: &[f64], df: &[f64], constraints: &[(f64, Vec<f64>)], meet: Option<&dyn Fn(&[f64]) -> bool>) -> Vec<f64> {
         let n = x.len();
-        // Asymptotes.
         let (init, incr, decr) = (0.5, 1.2, 0.7);
         if self.k < 2 {
             self.low = x.iter().map(|v| v - init).collect();
@@ -62,13 +36,8 @@ impl Mma {
                 } else {
                     1.0
                 };
-                // Adaptive move limits (Wujek and Renaud 1998): a variable
-                // whose steps alternate has its move limit shrunk, as its
-                // asymptotes are; one moving steadily has it grown back
-                // toward `step`. The asymptotes close in on an oscillation
-                // only to within 0.01, so without this a variable can cycle
-                // there for good (a density at a steep projection, where a
-                // design step of 0.003 moves it 0.03, never settled).
+                // Adaptive move limits (Wujek and Renaud 1998): asymptotes close in only to within 0.01, so an
+                // oscillating variable behind a steep projection would otherwise cycle for good.
                 self.moves[j] = if osc < 0.0 {
                     decr * self.moves[j]
                 } else if osc > 0.0 {
@@ -81,12 +50,10 @@ impl Mma {
             }
         }
         let (low, upp) = (&self.low, &self.upp);
-        // Move limits.
         let albefa = 0.1;
         let mv = |j: usize| self.moves.get(j).copied().unwrap_or(self.step);
         let alfa: Vec<f64> = (0..n).map(|j| (low[j] + albefa * (x[j] - low[j])).max(x[j] - mv(j)).max(0.0)).collect();
         let beta: Vec<f64> = (0..n).map(|j| (upp[j] - albefa * (upp[j] - x[j])).min(x[j] + mv(j)).min(1.0)).collect();
-        // p / (U - x) + q / (x - L) per variable for each function.
         let pq = |d: &[f64]| -> Vec<(f64, f64)> {
             (0..n)
                 .map(|j| {
@@ -98,7 +65,6 @@ impl Mma {
         };
         let obj = pq(df);
         let cons: Vec<Vec<(f64, f64)>> = constraints.iter().map(|(_, d)| pq(d)).collect();
-        // The minimiser of objective + sum lam_j constraint_j's approximations.
         let at = |lam: &[f64]| -> Vec<f64> {
             (0..n)
                 .map(|j| {
@@ -111,16 +77,15 @@ impl Mma {
                 })
                 .collect()
         };
-        // Constraint i's approximation at y, from its value at x.
         let approx = |i: usize, y: &[f64]| -> f64 {
             let c = &cons[i];
             constraints[i].0 + (0..n).map(|j| c[j].0 * (1.0 / (upp[j] - y[j]) - 1.0 / (upp[j] - x[j])) + c[j].1 * (1.0 / (y[j] - low[j]) - 1.0 / (x[j] - low[j]))).sum::<f64>()
         };
+        // Each multiplier is the least at which the minimiser meets its constraint, by bisection (the dual is concave).
         let m = constraints.len();
         let mut lam = vec![0.0; m];
-        for _sweep in 0..if m > 1 { 30 } else { 1 } {
+        for _ in 0..if m > 1 { 30 } else { 1 } {
             for i in 0..m {
-                // Whether the constraint is broken at multiplier l.
                 let mut broken = |l: f64| {
                     lam[i] = l;
                     let y = at(&lam);
@@ -163,8 +128,7 @@ mod tests {
 
     #[test]
     fn solves_a_constrained_problem_with_many_variables() {
-        // Minimize sum (x_i - 0.3)^2 over [0, 1]^20 subject to
-        // sum x_i <= 2: optimum x_i = 0.1.
+        // Minimize sum (x_i - 0.3)^2 over [0, 1]^20 s.t. sum x_i <= 2: optimum x_i = 0.1.
         let mut mma = Mma::new(0.3);
         let mut x = vec![0.5; 20];
         for _ in 0..60 {
@@ -177,11 +141,7 @@ mod tests {
 
     #[test]
     fn a_variable_behind_a_steep_projection_settles() {
-        // Minimize the sum of (p(x_i) - t_i)^2, p a Heaviside projection
-        // at its steepest (tanh, beta 16: slope 8 at 1/2), the targets
-        // where it is steep. The asymptotes close in on the oscillation
-        // only to within 0.01, which p turns into 0.08: the iterates cycled
-        // there; shrinking an oscillating variable's move limit settles it.
+        // A tanh Heaviside projection at beta 16 (slope 8 at 1/2), targets where it is steep.
         let (b, a) = (16.0f64, (8.0f64).tanh());
         let p = |x: f64| (a + (b * (x - 0.5)).tanh()) / (2.0 * a);
         let dp = |x: f64| b * (1.0 - (b * (x - 0.5)).tanh().powi(2)) / (2.0 * a);
@@ -200,8 +160,6 @@ mod tests {
 
     #[test]
     fn meets_a_constraint_itself_when_given_it() {
-        // A linear objective falling with every variable, a budget on
-        // their sum: met exactly at each iterate when the test is given.
         let mut mma = Mma::new(0.2);
         let mut x = vec![0.3; 10];
         for _ in 0..5 {
@@ -211,3 +169,6 @@ mod tests {
         }
     }
 }
+
+// Last: build.rs hashes the sources after the compiler has read the rest of the crate.
+include!(concat!(env!("OUT_DIR"), "/code.rs"));

@@ -6,9 +6,8 @@ fn orders(mask: u8) -> [usize; 3] {
     std::array::from_fn(|a| (mask >> a & 1) as usize + 2 * (mask >> (a + 3) & 1) as usize)
 }
 
-/// The cubic basis, or its derivative along this axis. A derivative
-/// lowers the degree and takes a forward difference of the controls.
-/// Apply that difference to the weights so each control is read once.
+/// A derivative lowers the degree and takes a forward difference of the
+/// controls: applied to the weights, so each control is read once.
 fn weights(t: f64, order: usize) -> [f64; 4] {
     let s = 1.0 - t;
     match order {
@@ -91,11 +90,9 @@ impl GridData {
         });
         let (lo, hi) = self.sample_bounds(std::array::from_fn(|a| (cells[a].0.saturating_sub(1), (cells[a].1 + 2).min(self.dims[a] - 1))));
         let spread = add_up(hi, -lo);
-        // Absolute error for the point code and the differences below.
-        // Each cubic weight takes at most seven rounded operations. Its
-        // absolute error is under 16 eps times the l1 norm of its stencil;
-        // the three weighted sums of four terms take under 8 eps per axis,
-        // all measured against the largest absolute control. The l1 norm
+        // Each cubic weight takes at most seven rounded operations, so its error is
+        // under 16 eps times its stencil's l1 norm; the three weighted sums of four
+        // terms take under 8 eps per axis, against the largest |control|. The l1 norm
         // of the difference stencils' tensor product is 2^order.
         let norm = (1 << order) as f64;
         let err = add_up(mul_up(256.0 * f64::EPSILON * norm, lo.abs().max(hi.abs())), f64::from_bits(1));
@@ -104,16 +101,16 @@ impl GridData {
         } else if (0..3).map(|a| cells[a].1 - cells[a].0 + 4 - d[a]).product::<usize>() <= 128 {
             self.spline_differences(cells, d)
         } else {
-            // A nonzero difference sums to zero, with equal positive and
-            // negative weight, so only half its norm acts on the spread.
+            // A nonzero difference sums to zero, with equal positive and negative weight,
+            // so only half its norm acts on the spread.
             let mag = mul_up(norm * 0.5, spread);
             (-mag, mag)
         };
         let mid = u.map(|(lo, hi)| lo + 0.5 * (hi - lo));
         let radius = (0..3).fold(0.0, |s, a| add_up(s, add_up(mid[a], -u[a].0).max(add_up(u[a].1, -mid[a]))));
         if radius < 1.0 && !d.contains(&3) {
-            // A tight bound as the box shrinks. Along each axis another
-            // difference has half its norm times the spread as its bound.
+            // Along each axis another difference has half its norm times the spread as its
+            // bound.
             let v = self.spline_local::<false>(mid, d).0;
             let change = mul_up(radius, mul_up(norm, spread));
             low = low.max(-add_up(change, -v));
@@ -126,7 +123,7 @@ impl GridData {
         let at = |i: usize, a: usize| i.saturating_sub(1).min(self.dims[a] - 1);
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
-        // Indices here are shifted up by one so the left ghost control is 0.
+        // Indices shifted up by one so the left ghost control is 0.
         for k in cells[2].0..=cells[2].1 + 3 - d[2] {
             for j in cells[1].0..=cells[1].1 + 3 - d[1] {
                 for i in cells[0].0..=cells[0].1 + 3 - d[0] {
@@ -168,9 +165,6 @@ mod tests {
         let dx = g.diff(f, Var::X);
         let dxx = g.diff(dx, Var::X);
         let ctx = Ctx::new(0.0, vec![]);
-        // Spike's right knot, one grid spacing from its centre. The two
-        // cubic pieces agree through order two, even though their cubic
-        // coefficients differ.
         for (f, want) in [(f, 1.0 / 6.0), (dx, -0.25), (dxx, 0.25)] {
             let tape = Tape::new(&g, f);
             for x in [6.0 - 1e-7, 6.0, 6.0 + 1e-7] {

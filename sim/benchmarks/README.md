@@ -37,7 +37,7 @@ with its own Heaviside filter (ink-ext/tests/topology.rs checks 3%).
 
 | # | benchmark | checked |
 |---|---|---|
-| 03 | lofted, twisted NACA blade under a tip load | tip deflection under 5 mm (FEA) |
+| 03 | lofted, twisted NACA blade under a tip load | tip deflection under 5 mm, safety factor above 1.5 (FEA) |
 | 05 | L bracket loaded and held by named faces | each face reference selects material; safety factor > 2 |
 | 08 | helical compression spring under 50 N | deflection within 10% of G d^4 / 8 D^3 n (end-corrected); p99 stress within 25% of Wahl |
 | 12 | Pratt truss bridge under a midspan load | chord stresses within 10%, deflection within 20% of the pin-jointed calc |

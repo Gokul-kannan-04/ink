@@ -1,19 +1,18 @@
-//! Where instances are: an instance's placement and joint, frames, and the
-//! relations and clauses of an assembly placed in the world.
-
 use super::*;
 
+struct JointLimit<'a> {
+    ends: [NodeId; 2],
+    written: [(Value, &'a Sexp); 2],
+    text: [String; 2],
+    accuracy: Option<&'a Sexp>,
+    tolerance: Option<f64>,
+    quantity: Option<Quantity>,
+}
+
 impl Doc {
-    /// An instance's placement from its clauses after the child: WHERE,
-    /// then optionally CFRAME (a frame the child declares, met face to face
-    /// with WHERE), MOTION and limits. Steps in order: without CFRAME
-    /// (MOTION, WHERE); with it (C^-1, FLIP, MOTION, WHERE), FLIP the exact
-    /// half-turn about x. Limits add the claim `limits:ASSEMBLY/NAME`.
     pub(super) fn instance_placement(&mut self, c: &Sexp, iname: &str, child: &str, rest: &[Sexp], facts: &mut Vec<Stated>) -> R<(Xf, Option<Joint>, Vec<String>, Option<String>)> {
         let Some((w, after)) = rest.split_first() else { return Ok((self.identity(), None, Vec::new(), None)) };
-        // `(fact ...)` is the language's clause unless the file defines a `fact` of its own (a function giving a frame).
         let fact_clause = |d: &Doc, x: &Sexp| x.head_args().is_some_and(|(head, _)| head == "fact") && d.scoped("fact").is_none();
-        // An instance that states a fact before any WHERE is placed as one with no clauses is.
         let (anchor, on, rest) = if fact_clause(self, w) {
             (self.identity(), Vec::new(), rest)
         } else {
@@ -21,19 +20,11 @@ impl Doc {
             let anchor = self.frame_value(w, &mut self.arg_env(), "WHERE")?;
             (anchor, std::mem::take(&mut self.building.as_mut().unwrap().read), after)
         };
-        // A `for` among the clauses repeats them, its list read at load time
-        // with the assembly's arguments: a clause one placement has and
-        // another lacks (an actuator's limits only at a supply its record
-        // publishes them for).
         let rest = &self.expand_for(rest)?;
         let rest = &self.optional_clauses(rest, &mut self.arg_env(), |p| p.joint_clauses(), INSTANCE, Some(iname))?;
         let (mut cframe, mut motion) = (None, None);
-        // (limits LO HI) and (speed-limits LO HI): bounds on the drive and
-        // on its rate, each with the accuracy it states, (accuracy x).
         const BOUNDS: [&str; 2] = ["limits", "speed-limits"];
-        let mut bounds: [Option<(NodeId, NodeId, String, String, Option<&Sexp>)>; 2] = [None, None];
-        let mut written: [Option<[(Value, &Sexp); 2]>; 2] = [None, None];
-        // Packages' joint clauses, read once the motion is known.
+        let mut bounds = [None, None];
         let mut owned: Vec<(&'static dyn ext::Package, &'static str, &Sexp)> = Vec::new();
         for x in rest {
             let head = x.list().and_then(|l| l.first()).and_then(|h| h.sym());
@@ -74,8 +65,14 @@ impl Doc {
                     {
                         return Err(self.err(x, format!("{k} {a} > {b}: write ({k} LO HI) with LO <= HI")));
                     }
-                    bounds[slot] = Some((l, h, lo.to_string(), hi.to_string(), tol.first()));
-                    written[slot] = Some([(vl, lo), (vh, hi)]);
+                    bounds[slot] = Some(JointLimit {
+                        ends: [l, h],
+                        written: [(vl, lo), (vh, hi)],
+                        text: [lo.to_string(), hi.to_string()],
+                        accuracy: tol.first(),
+                        tolerance: None,
+                        quantity: None,
+                    });
                 }
                 (None, Some(h), _) if let Some((package, h)) = self.registry.joint_clause(h) => {
                     if owned.iter().any(|o| o.1 == h) {
@@ -100,29 +97,17 @@ impl Doc {
                 return Err(self.err(x, format!("({h} ...) is a joint's: add (turn AXIS deg) or (slide AXIS mm)")));
             }
         }
-        // A slide's limits are lengths, its speed limits speeds; a turn's
-        // limits are angles (a bare number: degrees), its speed limits turning rates.
-        // Their accuracies are in their units.
-        let (mut tols, mut quantities) = ([None; 2], [None; 2]);
         if let Some((turn, ..)) = motion {
-            for (k, b) in written.iter_mut().enumerate() {
-                let q = match (k, turn) {
-                    (0, true) => Some(Quantity::Angle),
-                    (0, false) => Some(Quantity::Length),
-                    (_, true) => Some(Quantity::AngularSpeed),
-                    (_, false) => Some(Quantity::Speed),
-                };
-                quantities[k] = q;
-                for (end, (v, e)) in b.iter_mut().flatten().enumerate() {
-                    if let Some(q) = q {
-                        self.fits(v, e, q, BOUNDS[k])?;
-                        let read = self.as_field(v.clone(), e)?;
-                        let bound = bounds[k].as_mut().expect("written with its bounds");
-                        *(if end == 0 { &mut bound.0 } else { &mut bound.1 }) = read;
-                    }
+            let quantities = if turn { [Quantity::Angle, Quantity::AngularSpeed] } else { [Quantity::Length, Quantity::Speed] };
+            for ((bound, kind), q) in bounds.iter_mut().zip(BOUNDS).zip(quantities) {
+                let Some(b) = bound else { continue };
+                b.quantity = Some(q);
+                for (end, (v, e)) in b.ends.iter_mut().zip(&mut b.written) {
+                    self.fits(v, e, q, kind)?;
+                    *end = self.as_field(v.clone(), e)?;
                 }
-                if let Some(t) = bounds[k].as_ref().and_then(|b| b.4) {
-                    tols[k] = Some(self.accuracy_clause(t, q, &mut self.arg_env())?);
+                if let Some(t) = b.accuracy {
+                    b.tolerance = Some(self.accuracy_clause(t, Some(q), &mut self.arg_env())?);
                 }
             }
         }
@@ -151,38 +136,34 @@ impl Doc {
                     m
                 };
                 at = self.compose(&at, &m);
-                // Each bound is a value claim, LO <= v <= HI, on the drive
-                // or on its rate, stated where the motion is set: where
-                // the arguments were passed, else this clause.
                 let asm = self.building.as_ref().unwrap().asm.name.clone();
                 let (file, line, scope) = self.building.as_ref().unwrap().passed.clone().unwrap_or((self.file.clone(), c.line, self.scope));
-                // The rate as the drive reads so far: taken again once the
-                // file is read (rate_joints).
                 let rate = if turn {
                     let read = turn_sin_cos(&mut self.g, drive);
                     self.g.speed_read(drive, &read)
                 } else {
                     self.g.derivative(drive, Var::T)
                 };
-                let what = [("limits", drive, text.clone(), "drive"), ("speed-limits", rate, format!("(diff {text} t)"), "rate")];
-                for ((((lo, hi, lt, ht, _), tol), quantity), (kind, v, vt, term)) in
-                    bounds.iter().zip(tols).zip(quantities).zip(what).filter_map(|(((b, t), q), w)| Some((((b.as_ref()?, t), q), w)))
-                {
+                let what = [(drive, text.clone(), "drive"), (rate, format!("(diff {text} t)"), "rate")];
+                for ((bound, kind), (v, vt, term)) in bounds.iter().zip(BOUNDS).zip(what) {
+                    let Some(bound) = bound else { continue };
+                    let [lo, hi] = bound.ends;
+                    let [lt, ht] = &bound.text;
                     if kind == "speed-limits" {
-                        self.rated.push((self.asserts.len(), drive, *lo, *hi, turn));
+                        self.rated.push((self.asserts.len(), drive, lo, hi, turn));
                     }
-                    let (a, b) = (self.g.bin_real(BinOp::Sub, v, *lo), self.g.bin_real(BinOp::Sub, *hi, v));
+                    let (a, b) = (self.g.bin_real(BinOp::Sub, v, lo), self.g.bin_real(BinOp::Sub, hi, v));
                     let claim = Claim::Value(self.g.min(a, b), Cmp::Ge, 0.0);
                     let text = format!("{lt} <= {vt} <= {ht}, as value = min({vt} - {lt}, {ht} - {vt}) >= 0");
-                    let terms = vec![(term.into(), v), ("lo".into(), *lo), ("hi".into(), *hi)];
+                    let terms = vec![(term.into(), v), ("lo".into(), lo), ("hi".into(), hi)];
                     self.asserts.push(AssertDef {
                         name: format!("{kind}:{asm}/{iname}"),
                         claim,
                         text,
                         bound: None,
                         res: None,
-                        accuracy: tol,
-                        quantity,
+                        accuracy: bound.tolerance,
+                        quantity: bound.quantity,
                         file: file.clone(),
                         scope,
                         line,
@@ -197,7 +178,7 @@ impl Doc {
                     let reads = r.into_reads();
                     clauses.push(OwnedClause { package: package.name(), head, kept, reads, file: file.clone(), scope, line });
                 }
-                let [limits, speed_limits] = bounds.map(|b| b.map(|l| (l.0, l.1)));
+                let [limits, speed_limits] = bounds.map(|b| b.map(|l| (l.ends[0], l.ends[1])));
                 Some(Joint { turn, axis, anchor, below, motion: m, drive, text, limits, speed_limits, clauses })
             }
             None => None,
@@ -206,7 +187,6 @@ impl Doc {
         Ok((self.compose(&at, &anchor), joint, on, met))
     }
 
-    /// `(frame NAME F)` in a body or an assembly: F in its coordinates.
     pub(super) fn frame_clause(&mut self, c: &Sexp, frames: &[(String, Xf)]) -> R<(String, Xf)> {
         let [_, n, f] = c.list().unwrap_or(&[]) else { return Err(self.err(c, "usage: (frame name F), F a frame such as (at (move 0 0 5))")) };
         let n = self.name_of(n)?;
@@ -216,10 +196,6 @@ impl Doc {
         Ok((n, self.frame_value(f, &mut self.arg_env(), "F")?))
     }
 
-    /// `e` as a placement (`what` names the slot in the error): a frame
-    /// whose numbers read params, t and local names, not x, y or z, however
-    /// it was made. Every placement is read here: an instance's WHERE, a
-    /// frame clause, `place`.
     pub(super) fn frame_value(&mut self, e: &Sexp, env: &mut Env, what: &str) -> R<Xf> {
         let how = "a placement is a frame: (at STEP ...) with steps (move dx dy dz) (rot-x deg) (rot-y deg) (rot-z deg) (rot ax ay az deg), or (frame-of inst name)";
         match self.eval(e, env).map_err(|err| self.misplaced(err, e, how))? {
@@ -234,11 +210,6 @@ impl Doc {
         }
     }
 
-    /// `err` from evaluating `e`, written where a placement or a step of
-    /// one goes: a call of std's (a shape's move or turn) or of no function
-    /// that failed as written (`(move 0 0 5)`, `(rotate-z 90)`, `(rotz
-    /// 90)`), with no hint of its own, says how one is written (`how`). A
-    /// call of the model's own function keeps its error as it is.
     pub(super) fn misplaced(&self, mut err: InkError, e: &Sexp, how: &str) -> InkError {
         let Some(head) = e.list().and_then(|l| l.first()) else { return err };
         let call = head.sym().is_some_and(|h| match self.function(h) {
@@ -251,11 +222,6 @@ impl Doc {
         err
     }
 
-    /// `(frame-of PATH [NAME])`: the frame NAME declared by what PATH ends
-    /// at, placed; NAME omitted, the placement itself. In an assembly's
-    /// clauses a path starting at one of its instances is in its
-    /// coordinates; otherwise PATH is a body (its coordinates) or a path
-    /// from a top-level assembly (world coordinates).
     pub(super) fn frame_of(&mut self, path: &str, name: Option<&str>) -> Result<Xf, String> {
         let mut segs = path.split('/');
         let first = segs.next().unwrap_or_default();
@@ -264,8 +230,6 @@ impl Doc {
         let mut child = bound.cloned().unwrap_or_else(|| first.to_owned());
         let mut on = false;
         let mut visible = bound.is_some();
-        // Old files could read the caller's instance here. Both readings
-        // are meaningful, and choosing the file's frame can move a part.
         if bound.is_some()
             && let Some(b) = &self.building
             && self.local_assembly.as_deref() != Some(b.asm.name.as_str())
@@ -312,9 +276,6 @@ impl Doc {
             xf = self.compose(&at, &xf);
             child = c;
         }
-        // What the instance being built is placed on: the instance under
-        // PATH the frame is of (an assembly's frame of one of its own
-        // instances: a servo's output frame is its output's).
         let under: Vec<String> = name.and_then(|n| self.assembly(&child)?.frame_on.iter().find(|(f, ..)| f == n).map(|(_, on, _)| on.clone())).unwrap_or_default();
         if on {
             let read = &mut self.building.as_mut().unwrap().read;
@@ -331,7 +292,6 @@ impl Doc {
         }
     }
 
-    /// The frames a body or an assembly declares.
     pub(super) fn frames_of(&self, child: &str) -> Vec<(String, Xf)> {
         self.body(child).map(|b| b.frames.clone()).or(self.assembly(child).map(|a| a.frames.clone())).unwrap_or_default()
     }
@@ -344,7 +304,6 @@ impl Doc {
         format!("'{child}' has no frame '{name}'. Its frames: {}", names.join(", "))
     }
 
-    /// The inverse of a rigid placement: (R^T, -R^T t).
     pub fn inverse(&mut self, a: &Xf) -> Xf {
         let mut r = a.r;
         let mut t = a.t;
@@ -354,18 +313,13 @@ impl Doc {
             }
         }
         for i in 0..3 {
-            let mut acc = self.g.constant(0.0);
-            for k in 0..3 {
-                let p = self.g.frame_bin(BinOp::Mul, r[i][k], a.t[k]);
-                acc = self.g.frame_bin(BinOp::Add, acc, p);
-            }
-            t[i] = self.g.un(UnOp::Neg, acc);
+            let zero = self.g.constant(0.0);
+            let dot = crate::transform::frame_dot(&mut self.g, zero, r[i], a.t);
+            t[i] = self.g.un(UnOp::Neg, dot);
         }
         Xf { r, t }
     }
 
-    /// Contact ends are instance names, or paths into sub-assemblies
-    /// (`inst/sub-inst/...`), relative to the assembly being defined.
     pub(super) fn check_contact_path(&self, asm: &Assembly, path: &str) -> Result<(), String> {
         let mut segs = path.split('/');
         let first = segs.next().unwrap_or("");
@@ -386,11 +340,6 @@ impl Doc {
         Ok(())
     }
 
-    /// Every relation of what `target` places (Doc::target): those
-    /// declared in it and under it, and those an enclosing assembly
-    /// declares between parts of it. Its ends are full paths (matching
-    /// `Item::label`) and its zone in world coordinates: A's part placed
-    /// where A is, B's where B is.
     pub fn relations_under(&mut self, target: &str) -> Vec<PlacedRelation> {
         match self.target(target) {
             Some(t) => self.relations_of(&t),
@@ -398,11 +347,8 @@ impl Doc {
         }
     }
 
-    /// The relations of a resolved target (Doc::relations_under).
     pub fn relations_of(&mut self, t: &Target) -> Vec<PlacedRelation> {
         let mut out = Vec::new();
-        // An end is the target's where it is at or under it, or above it
-        // (an enclosing instance holds all of it).
         let within = |end: &str| end == t.path || end.starts_with(&format!("{}/", t.path)) || t.path.starts_with(&format!("{end}/"));
         for (path, asm, xf) in &t.above {
             let mut declared = Vec::new();
@@ -412,9 +358,6 @@ impl Doc {
         self.collect_relations(&t.def, &t.path, &t.at, &mut out);
         out
     }
-    /// Every clause `package` owns written in an assembly placed under
-    /// `target` (a top-level assembly, or a path into one), each with the
-    /// path of its assembly's instance and where that is placed in the world.
     pub fn clauses_under(&mut self, target: &str, package: &str) -> Vec<PlacedClause> {
         let mut out = Vec::new();
         let Some((xf, asm_name)) = self.placement(target) else { return out };
@@ -432,18 +375,10 @@ impl Doc {
         }
     }
 
-    /// Where an instance path (`asm/inst/...`) is placed in its top
-    /// assembly's coordinates, its instances composed from the top (as
-    /// `items` places what is under it), and what it places. A top-level
-    /// name: the identity and itself. None: no such path.
     pub fn placement(&mut self, path: &str) -> Option<(Xf, String)> {
         self.target(path).map(|t| (t.at, t.def))
     }
 
-    /// The body or assembly `path` names (a definition name, or an
-    /// instance path from a top-level assembly), where it is placed, the
-    /// file that defines it and the assemblies enclosing it. None: no
-    /// such body, assembly or path.
     pub fn target(&mut self, path: &str) -> Option<Target> {
         let mut segs = path.split('/');
         let mut def = segs.next().unwrap_or_default().to_string();
@@ -469,14 +404,10 @@ impl Doc {
         }
     }
 
-    /// The relations assembly `asm` itself declares, placed at `xf` under
-    /// path `prefix`.
     fn relations_here(&mut self, asm: &str, prefix: &str, xf: &Xf, out: &mut Vec<PlacedRelation>) {
         let Some(a) = self.assembly(asm) else { return };
         let relations: Vec<(String, String, Option<Zone>, Option<Rc<Kind>>)> = a.relations.iter().map(|r| (r.a.clone(), r.b.clone(), r.zone, r.kind.clone())).collect();
         for (pa, pb, zone, kind) in relations {
-            // A field in an end's coordinates, placed: its path's
-            // instances, in order.
             let placed = |doc: &mut Self, path: &str, f: NodeId| {
                 let (mut at, mut child) = (*xf, asm.to_string());
                 for seg in path.split('/') {

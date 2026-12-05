@@ -1,12 +1,4 @@
-//! The simulation benchmarks' key answers that are not claims of their
-//! files (moved from the kernel's crates/ink-cli/tests/cli/benchmarks.rs):
-//! probes of a solve against hand calculations, claims at other params,
-//! meshes. A benchmark's own claims are checked by the model rule
-//! (models.rs). One test per benchmark, named `bNN_...`; the slow ones
-//! (models.rs's SLOW) run with the slow set (`./cpu-test.sh --slow`), and those
-//! giving a known wrong answer only by name (`cargo test -- --ignored NAME`).
-//! Each file's header gives the hand calculation.
-
+use crate::any_has;
 use crate::common::*;
 use serde_json::Value;
 
@@ -18,27 +10,19 @@ fn num(v: &Value) -> f64 {
     v.as_f64().unwrap_or_else(|| panic!("not a number: {v}"))
 }
 
-/// `v` is within relative `tol` of `want`.
 #[track_caller]
 fn near(what: &str, v: f64, want: f64, tol: f64) {
     assert!((v - want).abs() <= tol * want.abs(), "{what}: {v}, want {want} within {}%", tol * 100.0);
 }
 
-/// Probe `i` of a solve (its probes a table): its field `key`.
 fn probe(d: &Value, i: usize, key: &str) -> Value {
     records(&d["probes"])[i][key].clone()
-}
-
-/// A number, or a result's `value` where it is given as one.
-fn value(v: &Value) -> f64 {
-    num(if v.is_object() { &v["value"] } else { v })
 }
 
 #[test]
 #[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
 fn b08_spring_p99_stress_is_wahls() {
-    // The deflection vs G d^4 / 8 D^3 n is the file's claims; the 99th
-    // percentile von Mises within 25% of Wahl's 200 MPa.
+    // Wahl stress formula: 200 MPa.
     let d = ink(["solve", &bench("08-helical-spring.ink")]);
     near("p99 von Mises", num(&d["results"]["von_mises_percentiles_mpa"]["p99"]), 200.0, 0.25);
 }
@@ -46,8 +30,7 @@ fn b08_spring_p99_stress_is_wahls() {
 #[test]
 #[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
 fn b12_truss_chords_and_midspan_match_the_pin_jointed_calc() {
-    // benchmarks/tools/truss.py: top chord -31.83 MPa, bottom chord +21.22 (10%), midspan
-    // deflection -0.0907 mm (20%: welded joints are stiffer).
+    // benchmarks/tools/truss.py; 20% dz tol since welded joints are stiffer than pin-jointed.
     let d = ink(["solve", &bench("12-truss-bridge.ink"), "--points", "[[150,0,60],[150,0,0],[180,0,0]]"]);
     near("top chord von Mises", num(&probe(&d, 0, "von_mises_mpa")), 31.83, 0.10);
     near("bottom chord von Mises", num(&probe(&d, 1, "von_mises_mpa")), 21.22, 0.10);
@@ -57,8 +40,7 @@ fn b12_truss_chords_and_midspan_match_the_pin_jointed_calc() {
 #[test]
 #[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
 fn b13_vessel_ring_grows_as_lame_says_by_sectors_and_by_pressure() {
-    // Lame: radial growth 0.03579 mm at mid-wall (5%), von Mises 49.5 MPa
-    // (10%), at 45 deg by both studies, and at 0 deg by the true pressure.
+    // Lamé thick-wall cylinder analytical solution.
     let pts = "[[35.355,35.355,20],[49.9,0.9,20]]";
     let radial = |d: &Value, i: usize| {
         let u = probe(d, i, "displacement_mm");
@@ -77,9 +59,6 @@ fn b13_vessel_ring_grows_as_lame_says_by_sectors_and_by_pressure() {
 #[test]
 #[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
 fn b15_topology_bracket_settles_and_is_stiffer_than_a_web_of_its_volume() {
-    // The layout settles; the solid web's tip moves -0.0928 mm, by hand (15%); the layout, verified, is stiffer
-    // (less compliant) than that web; its volume is within 20% of 30% of the envelope, 86 400 mm3; it meshes
-    // watertight, as one shell. (benchmarks/tools/top88_mbb.py is the layout's independent reference.)
     let f = bench("15-topology-bracket.ink");
     let layout = ink(["topology", &f, "--name", "layout"]);
     assert!(layout["results"]["settled"] == true, "{}", pretty(&layout["results"]));
@@ -96,18 +75,14 @@ fn b15_topology_bracket_settles_and_is_stiffer_than_a_web_of_its_volume() {
 #[test]
 #[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
 fn b16_heat_sink_convection_removes_the_chips_10_w() {
-    // Heat balance: the convection's reaction is the 10 W in, within 0.5%.
-    // (The temperature rise vs fin theory is a claim.)
     let d = ink(["solve", &bench("16-pin-fin-heatsink.ink")]);
-    // A heat load's total is a power, one number (it was [W, 0, 0]).
     near("chip", num(&d["loads"][0]["total"]), 10.0, 1e-9);
     near("convection", num(&d["reactions"][0]["total"]), -10.0, 0.005);
 }
 
 #[test]
 fn b17_block_passes_80_c_when_lumped_capacitance_says() {
-    // T = 80 C at -tau ln(1 - 55 / 83.33) = 496.2 s, within 3%: where the
-    // headline history crosses 80. (T(600 s) is a claim.)
+    // Lumped capacitance: -tau * ln(1 - 55/83.33) = 496.2 s.
     let d = ink(["solve", &bench("17-transient-heatup.ink")]);
     let h: Vec<(f64, f64)> = d["results"]["transient"]["history"].as_array().unwrap().iter().map(|p| (num(&p[0]), num(&p[1]))).collect();
     let cross = h.windows(2).find(|w| w[0].1 < 80.0 && 80.0 <= w[1].1).map(|w| w[0].0 + (80.0 - w[0].1) / (w[1].1 - w[0].1) * (w[1].0 - w[0].0));
@@ -116,7 +91,6 @@ fn b17_block_passes_80_c_when_lumped_capacitance_says() {
 
 #[test]
 fn b23_bonded_bar_stretches_in_series() {
-    // Springs in series 0.09757 mm (3%). (Mass and COM are claims.)
     let f = bench("23-multi-material.ink");
     let pull = ink(["solve", &f, "--study", "pull", "--points", "[[100,0,0]]"]);
     near("bar tip", num(&probe(&pull, 0, "displacement_mm")[0]), 0.09757, 0.03);
@@ -125,16 +99,13 @@ fn b23_bonded_bar_stretches_in_series() {
 #[test]
 #[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
 fn b24_snap_fit_bends_by_the_hand_force_and_takes_it_to_press() {
-    // Under P = 3 E I y / a^3 = 2.359 N (PETG's E, std's 1500 MPa: the
-    // 3.302 N this once asked was E 2100's, and read as a 28% fault) the
-    // flat moves 1.0 mm (5%); pressed down 1.0 mm by a fix's move the
-    // finger takes 2.359 N (5%; 2.378 on the file's 0.2 mm cells), and that
-    // study's compliance is unknown, saying to read the reaction. Both on
-    // 0.2 mm cells: the press study's own 0.05 resolves its root fillet's
-    // peak for the stress claims, 18 GB, and a deflection needs none of it.
+    // P = 3 E I y / a^3 = 2.359 N (std PETG E = 1500 MPa).
     let f = bench("24-snap-fit.ink");
-    let press = ink(["solve", &f, "--study", "press", "--res", "0.2", "--points", "[[15.75,0,2.8]]"]);
+    let press = ink(["solve", &f, "--study", "press", "--points", "[[15.75,0,2.8],[4,0,1.4]]"]);
     near("deflection under P", num(&probe(&press, 0, "displacement_mm")[2]), -1.0, 0.05);
+    near("bending stress", num(&probe(&press, 1, "stress_mpa")["xx"]), 8.12, 0.05);
+    assert_eq!(press["results"]["min_safety_factor"]["surface"]["cell_mm"], 0.03125);
+    assert_eq!(press["results"]["min_safety_factor"]["surface"]["resolved"], true);
     let pressed = ink(["solve", &f, "--study", "pressed"]);
     let finger = pressed["reactions"].as_array().unwrap().iter().find(|r| r["name"] == "finger").unwrap();
     near("force to press 1 mm", -num(&finger["total"][2]), 2.359, 0.05);
@@ -145,8 +116,6 @@ fn b24_snap_fit_bends_by_the_hand_force_and_takes_it_to_press() {
 #[test]
 #[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
 fn b25_plate_torsion_is_found_by_its_rotation() {
-    // Among the plate's six modes one moves mostly about x (torsion 1, 1491.6
-    // Hz by St-Venant). (Bending 1 vs Euler-Bernoulli is a claim.)
     let d = ink(["solve", &bench("25-modal-plate.ink"), "--study", "ring"]);
     let dominant: Vec<String> = d["results"]["modes"]
         .as_array()
@@ -160,21 +129,14 @@ fn b25_plate_torsion_is_found_by_its_rotation() {
 #[test]
 #[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
 fn b28_shaft_bending_torsion_shoulders_and_deflection_match_the_hand_calc() {
-    // The header's criteria. At (14, 0, 60): sigma = M r / I = 26.41,
-    // tau = T r / J = 17.61, von Mises 40.34 (5% each); the coupling
-    // stub's torsion at r = 9, z = 0: 57.3 (5%); the deflection at z = 100:
-    // 0.0493 mm (10%); the left shoulder's peak (the part's) 150 by Peterson,
-    // the right shoulder's (bending alone) 29.2, 25% each. The torque passes
-    // z = 60 whole only if the bearings leave the shaft free to spin: both
-    // are ball joints, so none of it leaks out through them.
+    // Beam/torsion hand calc and Peterson SCF (left 150 MPa, right 29.2 MPa; 25% fillet peak tol).
     let mut pts = vec![[14.0, 0.0, 60.0], [9.0, 0.0, 0.0], [0.0, -9.0, 0.0], [0.0, 0.0, 100.0]];
-    // The right shoulder's fillet (r 3, centre r 13, z 183), 0.1 mm into
-    // the material on the tension side.
     pts.extend((0..=9).map(|k| {
         let a = (10.0 * k as f64).to_radians();
         [-(13.0 - 3.1 * a.cos()), 0.0, 183.0 - 3.1 * a.sin()]
     }));
     let d = ink(["solve", &bench("28-stepped-shaft.ink"), "--points", &format!("{pts:?}")]);
+    assert!(!any_has(&d["warnings"], "samples missed"), "{}", pretty(&d["warnings"]));
     let stress = |i: usize, c: &str| num(&probe(&d, i, "stress_mpa")[c]);
     near("bending sigma_zz", -stress(0, "zz"), 26.41, 0.05);
     near("torsion tau_yz", stress(0, "yz"), 17.61, 0.05);
@@ -193,11 +155,6 @@ fn b28_shaft_bending_torsion_shoulders_and_deflection_match_the_hand_calc() {
 #[test]
 #[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
 fn b36_supports_match_beam_theory_and_mechanisms_are_named() {
-    // (a) pin and roller: midspan 0.10077 mm (3%), reactions 50 / 50 N
-    // (0.1%), no axial reaction, the ends turn 1.5e-3 rad each way (3%);
-    // (b) self-aligning bearings: 0.07945 mm (3%), 500 / 500 N; (c) the stop
-    // takes 1000 / 98.5 = 10.152 N (1e-4); free on its pin or a frictionless
-    // seat, the lever is a mechanism, named by its turn and the moment.
     let f = bench("36-pin-supports.ink");
     let a = ink(["solve", &f, "--study", "simply", "--points", "[[100,0,0]]"]);
     near("beam midspan", -num(&probe(&a, 0, "displacement_mm")[2]), 0.10077, 0.03);
@@ -222,21 +179,14 @@ fn b36_supports_match_beam_theory_and_mechanisms_are_named() {
 #[test]
 #[cfg_attr(not(feature = "slow"), ignore = "slow: ./cpu-test.sh --slow")]
 fn b21_gyroid_block_is_one_open_solid_of_sheet_stiffness() {
-    // One solid, no cavities (the labyrinths stay open at the sides); E*/Es
-    // = (100 N / 1296 mm2) / (dz / 32) / 1700 in [0.1, 0.35] (published
-    // sheet gyroids); the redistanced lattice's volume fraction within 5% of
-    // 3.0937 t / a = 0.3867 of its 36 x 36 x 32 region (an estimate: the
-    // claim, measured on the samples, takes 25 times as long).
+    // Published sheet-gyroid E*/Es in [0.1, 0.35]; volume fraction ~3.0937 t/a = 0.3867.
     let f = bench("21-gyroid-lattice.ink");
     let v = ink(["mass", &f, "--res", "0.3", "--target", "lattice-only"]);
     near("volume fraction", num(&v["targets"][0]["volume"]["estimate"]) / 41472.0, 0.3867, 0.05);
     let c = &ink(["components", &f, "--target", "block"])["targets"][0];
     assert!(c["solids"] == 1 && c["cavities"] == 0, "{}", pretty(c));
-    // Its sheets are set flush on the plates: the 0 between them is no
-    // surface, so the cells glue no gap there (576 cells read as glued when
-    // a box across the seam had to be proven solid by bounds alone).
     let d = ink(["solve", &f, "--points", "[[0,0,17]]"]);
-    assert!(!d["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("glued shut"))), "{}", pretty(&d["warnings"]));
+    assert!(!any_has(&d["warnings"], "glued shut") && !any_has(&d["warnings"], "samples missed"), "{}", pretty(&d["warnings"]));
     let dz = num(&probe(&d, 0, "displacement_mm")[2]);
     let ratio = (100.0 / 1296.0) / (-dz / 32.0) / 1700.0;
     assert!((0.1..=0.35).contains(&ratio), "E*/Es {ratio} (dz {dz})");
@@ -244,15 +194,17 @@ fn b21_gyroid_block_is_one_open_solid_of_sheet_stiffness() {
 
 #[test]
 fn b30_flexure_guide_is_as_stiff_and_stressed_as_beam_theory() {
-    // F / uy within 15% of k = 24 E I / L^3 = 0.28125 N/mm; the surface
-    // stress at (4, 9.5, 0) within 10% of 1.125 MPa; converged, in
-    // equilibrium, no warnings (no large rotation), peaks below yield.
-    // (The first mode is a claim.) The library's PETG, E 1500 MPa: held
-    // against the hand values at 2100, the stress read 27% low.
+    // k = 24 E I / L^3 = 0.28125 N/mm for std PETG (E = 1500 MPa).
     let d = ink(["solve", &bench("30-compliant-guide.ink"), "--study", "translate", "--points", "[[43,0,0],[4,9.5,0]]"]);
     near("k", 0.140625 / num(&probe(&d, 0, "displacement_mm")[1]), 0.28125, 0.15);
     near("sigma_xx", num(&probe(&d, 1, "stress_mpa")["xx"]).abs(), 1.125, 0.10);
-    let peak = ["max_von_mises_mpa", "max_von_mises_near_supports_mpa"].iter().map(|k| value(&d["results"][*k])).fold(0.0, f64::max);
+    let peak = ["max_von_mises_mpa", "max_von_mises_near_supports_mpa"]
+        .iter()
+        .map(|k| {
+            let v = &d["results"][*k];
+            num(if v.is_object() { &v["value"] } else { v })
+        })
+        .fold(0.0, f64::max);
     assert!(
         d["solver"]["converged"] == true && num(&d["equilibrium_imbalance"]) < 1e-5 && d["warnings"].as_array().is_none_or(|w| w.is_empty()) && peak < 45.0,
         "solver {}, imbalance {}, warnings {}, peak {peak}",

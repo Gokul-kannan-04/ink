@@ -3,13 +3,6 @@ use super::types::{Fail, Layout};
 use crate::model::springs::At;
 use crate::model::{Model, ROUNDING};
 
-/// The accelerations at a state, and what the step reads of it: the
-/// simulated coordinates' individual generalized inertias (a loop
-/// folding at a dead point makes it grow without bound), the inertia along
-/// the stepped components, the springs' stiffness along the stepped
-/// deviations (those without inertia condensed out), each spring line's
-/// tension, and each released joint's commanded value, rate and
-/// acceleration.
 #[derive(Clone)]
 pub(super) struct Eval {
     pub(super) acc: Vec<f64>,
@@ -19,22 +12,13 @@ pub(super) struct Eval {
     pub(super) two_sided: bool,
     pub(super) tensions: Vec<f64>,
     pub(super) drives: Vec<[f64; 3]>,
-    /// One plus the worst share the couplings lose of the power through
-    /// them (Moment::worst's sites): what a mass's change is widened by
-    /// through them, as an effort's band is.
     pub(super) lossy: f64,
 }
 
-/// The simulated coordinates' accelerations at moment t, positions `q` and
-/// speeds `v` (every released joint's deviation stepped after them), from
-/// `guess` (the last ones). Err: why not (Fail::said).
 pub fn accelerations(model: &Model, t: f64, q: &[f64], v: &[f64], guess: &[f64]) -> Result<Vec<f64>, String> {
     forces(model, &Layout::of(model), t, q, v, guess).map(|x| x.acc).map_err(|f| said(model, t, v, f))
 }
 
-/// What a failure says, at moment t and speeds v: at rest, no acceleration
-/// agreeing with its losses is static friction holding it; moving, a
-/// self-locking coupling driven back has a negative effective inertia.
 pub(super) fn said(model: &Model, t: f64, v: &[f64], f: Fail) -> String {
     let names = model.simulated.iter().map(|&(k, _)| model.coords[k].name.as_str()).collect::<Vec<_>>().join(", ");
     match f {
@@ -52,11 +36,6 @@ pub(super) fn said(model: &Model, t: f64, v: &[f64], f: Fail) -> String {
     }
 }
 
-/// The released joints carrying no inertia (`lay.y`) where the springs
-/// leave them, the others' deviations in `d`: the springs' pull along each
-/// balancing what it carries needs (`fr`: loads on it), by Newton's method
-/// on their pull, piecewise linear (a line slack or taut), until the lines
-/// taut stay so. Err: one nothing holds.
 fn held(model: &Model, st: &At, fr: &[f64], lay: &Layout, d: &mut [f64]) -> Result<(), String> {
     if lay.y.is_empty() {
         return Ok(());
@@ -85,8 +64,7 @@ fn held(model: &Model, st: &At, fr: &[f64], lay: &Layout, d: &mut [f64]) -> Resu
     Err("the springs' lines on the released joints carrying no inertia go slack and taut in turn: where they hold them is not found".into())
 }
 
-/// The springs' stiffness along the stepped deviations, those carrying no
-/// inertia following (Guyan): K_ww - K_wy K_yy^-1 K_yw.
+/// Guyan condensation: K_ww - K_wy K_yy^-1 K_yw.
 fn condensed(k: &[Vec<f64>], lay: &Layout) -> Vec<Vec<f64>> {
     let kww: Vec<Vec<f64>> = lay.w.iter().map(|&a| lay.w.iter().map(|&b| k[a][b]).collect()).collect();
     if lay.y.is_empty() {
@@ -99,8 +77,6 @@ fn condensed(k: &[Vec<f64>], lay: &Layout) -> Vec<Vec<f64>> {
     (0..lay.w.len()).map(|i| (0..lay.w.len()).map(|j| kww[i][j] - lay.y.iter().enumerate().map(|(c, &y)| k[lay.w[i]][y] * cols[j][c]).sum::<f64>()).collect()).collect()
 }
 
-/// The accelerations at a state (accelerations), and what the step reads of
-/// it (Eval).
 pub(super) fn forces(model: &Model, lay: &Layout, t: f64, q: &[f64], v: &[f64], guess: &[f64]) -> Result<Eval, Fail> {
     let (ns, n) = (lay.ns, lay.n());
     if q.iter().chain(v).any(|x| !x.is_finite()) {
@@ -108,19 +84,13 @@ pub(super) fn forces(model: &Model, lay: &Layout, t: f64, q: &[f64], v: &[f64], 
     }
     let nq = model.coords.len();
     let sims = &model.simulated;
-    // The rows the state's components read in the model's: a simulated
-    // coordinate's own, a released joint's after the coordinates.
     let rows: Vec<usize> = sims.iter().map(|s| s.0).chain(lay.w.iter().map(|&j| nq + j)).collect();
     let mut d = vec![0.0; lay.nr];
     for (j, &w) in lay.w.iter().enumerate() {
         d[w] = q[ns + j];
     }
-    // The residual at accelerations acc, each one's rounding, M, whether a
-    // coupling that self-locks is driven back there, and the springs'.
     type Springy = (Vec<Vec<f64>>, bool, Vec<f64>, Vec<[f64; 3]>, f64);
     let mut eval = |acc: &[f64]| -> Result<(Vec<f64>, Vec<f64>, Vec<Vec<f64>>, bool, Springy), Fail> {
-        // At rest a coupling's loss turns with the direction the motion
-        // starts in: read at the speed an instant later.
         let sim: Vec<[f64; 3]> = (0..ns).map(|i| [q[i], if v[i] == 0.0 { 1e-12 * acc[i] } else { v[i] }, acc[i]]).collect();
         let m = model.state_near(t, &model.beside(t, &sim).map_err(Fail::Refused)?);
         if let Some(why) = &m.unsolved {
@@ -129,17 +99,12 @@ pub(super) fn forces(model: &Model, lay: &Layout, t: f64, q: &[f64], v: &[f64], 
         if let Some(why) = model.forward_refusal(&m) {
             return Err(Fail::Refused(why));
         }
-        // A site whose back efficiency is at most 0 (a screw that
-        // self-locks) passing power back from what it drives.
-        let locked = m.sites.iter().any(|s| s.eff <= 0.0 && s.total * s.rate < 0.0);
-        // Each actuator's command, clamped to its limits at this state.
+        let locked = m.sites.iter().any(|s| s.eff <= 0.0 && crate::model::enters(s.total, s.rate));
         let mut tau = vec![0.0; model.actuators.len()];
         for (a, act) in model.actuators.iter().enumerate() {
             if !sims.iter().any(|&(k, _)| m.bm[a][k] != 0.0) {
                 continue;
             }
-            // One moving a written coordinate too would have to supply what
-            // that motion needs besides its command.
             if let Some(k) = (0..m.q.len()).find(|&k| m.bm[a][k] != 0.0 && model.coords[k].moves() && !sims.iter().any(|s| s.0 == k)) {
                 return Err(Fail::Refused(format!(
                     "{} moves the simulated coordinates and {}, whose motion is written: simulate it too, or drive it by another actuator",
@@ -167,8 +132,6 @@ pub(super) fn forces(model: &Model, lay: &Layout, t: f64, q: &[f64], v: &[f64], 
             r[i] = q - m.f[k];
             tol[i] = 16.0 * m.rounding(k) + 1e-14 * q.abs();
         }
-        // The springs' pull along each released joint carrying inertia,
-        // those carrying none held where the springs leave them.
         let lossy = 1.0 + m.sites.iter().map(|s| s.worst).fold(0.0, f64::max);
         let mut springy: Springy = (Vec::new(), true, Vec::new(), Vec::new(), lossy);
         if lay.nr > 0 {
@@ -182,8 +145,6 @@ pub(super) fn forces(model: &Model, lay: &Layout, t: f64, q: &[f64], v: &[f64], 
             let (tangent, two_sided) = st.tangent(&d);
             springy = (condensed(&tangent, lay), two_sided, st.tensions(&d), st.drive.clone(), lossy);
         }
-        // The deviations' accelerations move what they carry: no state of
-        // the model reads them, so their inertia enters by M.
         for a in 0..n {
             let terms: Vec<f64> = lay.w.iter().enumerate().map(|(j, &w)| m.gm[rows[a]][nq + w] * acc[ns + j]).collect();
             r[a] -= 1e-6 * terms.iter().sum::<f64>();
@@ -196,9 +157,6 @@ pub(super) fn forces(model: &Model, lay: &Layout, t: f64, q: &[f64], v: &[f64], 
             )));
         }
         let mut mss: Vec<Vec<f64>> = rows.iter().map(|&k| rows.iter().map(|&l| m.gm[k][l]).collect()).collect();
-        // One whose inertia is within rounding of its heft carries none
-        // (Moment::heft): read as 0, as one summing to 0 exactly is, not as
-        // a crumb above it whose acceleration is the effort over that crumb.
         for (a, &k) in rows.iter().enumerate() {
             if mss[a][a] <= ROUNDING * m.heft[k] {
                 (0..n).for_each(|b| (mss[a][b], mss[b][a]) = (0.0, 0.0));
@@ -210,12 +168,6 @@ pub(super) fn forces(model: &Model, lay: &Layout, t: f64, q: &[f64], v: &[f64], 
     let inertia: Vec<_> = (0..ns).map(|i| mss[i][i]).collect();
     let done = |acc: Vec<f64>| Eval { acc, inertia: inertia.clone(), mss: mss.clone(), keff: keff.clone(), two_sided, tensions: tensions.clone(), drives: drives.clone(), lossy };
     let mut acc = guess.to_vec();
-    // M's step, taken from any guess (one within the rounding kept as it is
-    // would make the accelerations stick to the last state's, which the
-    // integrator's Newton iterations and differences read as no change):
-    // exact where the effort is affine in the accelerations.
-    // Nothing with mass along them and nothing pushing them: their
-    // accelerations are not determined, and they keep their speed.
     let pushed = !r.iter().zip(&tol0).all(|(x, e)| x.abs() <= *e);
     let step = solve(&mss, &r.iter().map(|x| 1e6 * x).collect::<Vec<_>>()).or_else(|| (!pushed).then(|| vec![0.0; n])).ok_or_else(|| {
         let names: Vec<&str> = sims.iter().map(|&(k, _)| model.coords[k].name.as_str()).chain(lay.w.iter().map(|&w| model.released()[w].0)).collect();
@@ -229,14 +181,10 @@ pub(super) fn forces(model: &Model, lay: &Layout, t: f64, q: &[f64], v: &[f64], 
     for i in 0..n {
         acc[i] += step[i];
     }
-    // With no simulated coordinate, no state of the model reads the
-    // accelerations (the deviations' enter by M alone): the step is exact.
     if ns == 0 {
         return Ok(done(acc));
     }
     let mut last = step;
-    // Whether a self-locking coupling was driven back on the way: where no
-    // root is found, that is why.
     let mut ever = locked;
     for _ in 0..30 {
         let (r1, tol, _, l, _) = eval(&acc)?;
@@ -245,8 +193,6 @@ pub(super) fn forces(model: &Model, lay: &Layout, t: f64, q: &[f64], v: &[f64], 
         if r.iter().zip(&tol).all(|(x, e)| x.abs() <= *e) {
             return if locked { Err(Fail::Unbalanced { locked, why: String::new() }) } else { Ok(done(acc)) };
         }
-        // r's own Jacobian, by differences (exact on a branch of a loss
-        // that turns with the power's direction), and Newton's step.
         let mut jac = vec![vec![0.0; n]; n];
         for j in 0..n {
             let d = 1e-4 * acc[j].abs().max(last[j].abs()).max(1.0);

@@ -1,13 +1,9 @@
 //! Reading `(study ...)`.
 use super::*;
 
-/// (study name (shape f) (elastic (E v) (nu v) [(density v)] [(yield v)]) | (heat (k v))
-///   (fix name region [(dofs x y z)] [(pivot ...)] [(slide ...)]) | (temperature name region value)
-///   (load name (force fx fy fz) (region r)) | (source name (power w) (region r))
-///   [(gravity gx gy gz)] [(res h)])
 pub(crate) fn read_study(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<Study> {
     let usage = "usage: (study name (shape f) (elastic (E v) (nu v) [(density v)] [(yield v)]) \
-                 [(mirror name axis coordinate)] (fix name region [(support)] [(dofs x y z)] [(move dx dy dz)] [(pivot (at x y z) [(axis dx dy dz)])] [(slide dx dy dz)]) (load name (force fx fy fz) | (pressure MPa) (region r)) [(gravity gx gy gz)] [(res h)] [(support-margin mm)] \
+                 [(mirror name axis coordinate)] (fix name region [(support)] [(dofs x y z)] [(move dx dy dz)] [(pivot (at x y z) [(axis dx dy dz)])] [(slide dx dy dz)]) (load name (force fx fy fz) | (pressure MPa) (region r)) [(gravity gx gy gz)] [(res h)] [(refine region h) ...] [(support-margin mm)] \
 ); \
                  or with (heat (k v)), (temperature name region value), (source name (power w) (region r))";
     let Some((name, clauses)) = args.split_first() else { return Err(r.err_hint(form, "bad study", Some(usage.into()))) };
@@ -15,14 +11,12 @@ pub(crate) fn read_study(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<Study>
     r.new_result_name(name, &n)?;
     let (mut shape, mut physics, mut gravity, mut res, mut margin, mut modes) = (None, None, None, None, None, None);
     let mut property_sites = std::collections::HashMap::new();
-    // (each material property and where it came from: as written, or the material named)
     let mut material_from: Vec<(String, String)> = Vec::new();
     let mut transient = None;
-    // (the first held temperature that reads t: a transient's alone)
     let mut timed_held: Option<Sexp> = None;
     let (mut fixes, mut loads) = (Vec::new(), Vec::new());
+    let mut refinements = Vec::new();
     let mut any_move = false;
-    // (key value) pairs inside a clause, e.g. (E 2100) (nu 0.35).
     let pairs = |d: &mut Reader, items: &[Sexp]| -> R<Vec<(String, Sexp)>> {
         items
             .iter()
@@ -67,8 +61,7 @@ pub(crate) fn read_study(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<Study>
                     }
                 }
                 let e = e.ok_or_else(|| r.err(c, "elastic needs (E modulus-in-MPa)"))?;
-                // No value stands in for it: a part held sideways answers by it (a strip clamped along its
-                // edges is 1 / (1 - nu^2) stiffer), and a claim would rest on a number its file never gave.
+                // No default nu: a strip clamped along its edges is 1 / (1 - nu^2) stiffer, so claims would rest on an unwritten number.
                 let nu =
                     nu.ok_or_else(|| r.err(c, "elastic needs (nu ratio), Poisson's ratio (most metals 0.27 to 0.34, plastics 0.35 to 0.42), or a (material name) that has it"))?;
                 physics = Some(StudyPhysics::Elastic { e, nu, density, yield_strength: ys });
@@ -170,7 +163,6 @@ pub(crate) fn read_study(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<Study>
                                  it holds, except the rigid motions of its region that pivot (turning about the axis, or about the point) \
                                  and slide leave free. With pivot or slide it holds its region's mean motion, the region free to deform; \
                                  (rigid) holds the region rigid but for its free motions";
-                // Three numbers, a direction or a point (lengths).
                 let vec3 = |r: &mut Reader, xs: &[Sexp], at: &Sexp, what: &str| -> R<V3> {
                     let n = |r: &mut Reader, e: &Sexp| if what == "at" { r.number_of(e, Quantity::Length, what) } else { r.number(e) };
                     match xs {
@@ -204,7 +196,7 @@ pub(crate) fn read_study(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<Study>
                                 }
                             }
                             let at = at.ok_or_else(|| r.err_hint(d, "pivot needs (at x y z)", Some(fix_usage.into())))?;
-                            // No axis: a ball joint, free to turn about every axis through the point.
+                            // No axis: a ball joint.
                             match axis {
                                 Some(a) => free.push(crate::Motion::turn(at, a)),
                                 None => free.extend((0..3).map(|k| crate::Motion::turn(at, std::array::from_fn(|j| (j == k) as u8 as f64)))),
@@ -257,7 +249,6 @@ pub(crate) fn read_study(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<Study>
                         dofs = [true; 3];
                     }
                 }
-                // A move along an axis the fix leaves free would do nothing.
                 if let Some((v, at)) = moved
                     && !normal
                     && let Some(k) = (0..3).find(|&k| !dofs[k] && r.graph().as_const(v[k]) != Some(0.0))
@@ -272,23 +263,11 @@ pub(crate) fn read_study(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<Study>
                 fixes.push(StudyFix { name: r.name(fname)?, region: Region::read(r, region)?, dofs, value, film: None, normal, free, rigid, boundary });
             }
             ("temperature", [fname, region, value]) => {
-                // A held temperature may vary over the face (x y z and params), and in a transient in time.
                 let v = r.field_of(value, Quantity::Temperature, "temperature")?;
                 if timed_held.is_none() && r.graph().depends_on(v, |x| x == Var::T) {
                     timed_held = Some(value.clone());
                 }
-                let zero = r.graph().constant(0.0);
-                fixes.push(StudyFix {
-                    name: r.name(fname)?,
-                    region: Region::read(r, region)?,
-                    dofs: [true, false, false],
-                    value: [v, zero, zero],
-                    film: None,
-                    boundary: crate::Boundary::Support,
-                    normal: false,
-                    free: Vec::new(),
-                    rigid: false,
-                });
+                fixes.push(thermal_fix(r, fname, region, v, None)?);
             }
             ("convection", [fname, region, rest @ ..]) => {
                 let (mut film, mut ambient) = (None, None);
@@ -304,18 +283,8 @@ pub(crate) fn read_study(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<Study>
                     return Err(r.err(c, "the convection coefficient must be positive"));
                 }
                 let value = ambient.ok_or_else(|| r.err(c, "convection needs (ambient temperature)"))?;
-                let (v, zero) = (r.graph().constant(value), r.graph().constant(0.0));
-                fixes.push(StudyFix {
-                    name: r.name(fname)?,
-                    region: Region::read(r, region)?,
-                    dofs: [true, false, false],
-                    value: [v, zero, zero],
-                    film: Some(film),
-                    boundary: crate::Boundary::Support,
-                    normal: false,
-                    free: Vec::new(),
-                    rigid: false,
-                });
+                let v = r.graph().constant(value);
+                fixes.push(thermal_fix(r, fname, region, v, Some(film))?);
             }
             ("load" | "source", [lname, rest @ ..]) => loads.push(read_load(r, c, head, lname, rest, usage)?),
             ("gravity", [a, b, cc]) => {
@@ -323,6 +292,10 @@ pub(crate) fn read_study(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<Study>
                 gravity = Some([n(a)?, n(b)?, n(cc)?])
             }
             ("res", [h]) => res = Some(r.cell_size(h)?),
+            ("refine", [region, h]) => {
+                let f = r.field(region)?;
+                refinements.push((f, r.cell_size(h)?));
+            }
             ("support-margin", [d]) => margin = Some(r.number_of(d, Quantity::Length, "support-margin")?),
             ("modes", [k]) => {
                 let k = r.number(k)?;
@@ -366,7 +339,7 @@ pub(crate) fn read_study(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<Study>
     if heat && (any_move || fixes.iter().any(|f| f.normal || !f.free.is_empty())) {
         return Err(r.err(form, "(dofs normal), move, pivot and slide apply to elastic studies"));
     }
-    // (A modal study's part may be free: its rigid motions are no modes.)
+    // A modal study's part may be free.
     if fixes.is_empty() && (heat || modes.is_none()) {
         let what = if heat { "(temperature name region value)" } else { "(fix name region)" };
         return Err(r.err(form, format!("study needs at least one {what}, or the part is free to float")));
@@ -395,17 +368,30 @@ pub(crate) fn read_study(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<Study>
     if moves && modes.is_some() {
         return Err(r.err(form, "a fix's (move ...) applies to static elastic studies (a modal study takes no loads)"));
     }
-    Ok(Study { name: n, shape, physics, fixes, loads, gravity, res, support_margin: margin, modes, transient, moved: moves, material_from })
+    Ok(Study { name: n, shape, physics, fixes, loads, gravity, res, refinements, support_margin: margin, modes, transient, moved: moves, material_from })
 }
 
-/// The properties `keys` a `(material m)` gives (`m` its data), each said to
-/// come from it as written in `kv`.
+/// Held temperature (`film` None) or convection.
+fn thermal_fix(r: &mut Reader, fname: &Sexp, region: &Sexp, v: NodeId, film: Option<f64>) -> R<StudyFix> {
+    let zero = r.graph().constant(0.0);
+    Ok(StudyFix {
+        name: r.name(fname)?,
+        region: Region::read(r, region)?,
+        dofs: [true, false, false],
+        value: [v, zero, zero],
+        film,
+        boundary: crate::Boundary::Support,
+        normal: false,
+        free: Vec::new(),
+        rigid: false,
+    })
+}
+
 fn from_material<const N: usize>(m: &serde_json::Value, keys: [&str; N], kv: &[(String, Sexp)]) -> Vec<(String, String)> {
     let written = kv.iter().find(|(k, _)| k == "material").map_or_else(String::new, |(_, v)| format!("(material {v})"));
     keys.iter().filter(|k| m.get(**k).is_some_and(|v| v.is_number())).map(|k| (k.to_string(), written.clone())).collect()
 }
 
-/// A property written in the study: from there, as written.
 fn said(from: &mut Vec<(String, String)>, key: &str, v: &Sexp) {
     if key == "material" {
         return;

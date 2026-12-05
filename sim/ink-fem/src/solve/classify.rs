@@ -1,40 +1,35 @@
-//! The solve's cells: classified on the grid (`classify`), then split where
-//! they hold thin features (`refine`).
+//! Cells classified on the grid, then split where a feature (material, air, or a property step)
+//! is thinner than THIN cells across, to MAX_DEPTH; one still left decides no claim.
+//! An oblique or curved material interface errs independent of cell size, so its claims stay unknown.
 
-use crate::cells::{AIR, ALL, K, MATERIAL, MAX_DEPTH, MIN_FRACTION, PROPERTY, THIN, place, sample_chords};
+use crate::cells::{AIR, ALL, K, MATERIAL, MAX_DEPTH, MIN_FRACTION, PROPERTY, THIN, cell_box, place, sample_chords};
 use crate::element::sample_xi;
-use crate::eval::{eval_interval, eval_points};
+use crate::eval::{Ctx, eval_interval, eval_points};
 use crate::occupancy::{Classified, SECANT_STEPS, at_xi, center};
 use crate::octree::{Cell, descend};
+use crate::report::{NamedMessage, Subject};
 use crate::tape::Tape;
-use crate::{Boundary, RegionSel};
+use crate::{Boundary, Refinement, RegionSel};
 use crate::{memory, slivers};
 use ink_core::{V3, eval, interval, v3};
 use ink_kernel::mesh::find;
 use rayon::prelude::*;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::SolveError;
 use super::study::Study;
 
-/// The grid's cells classified: full blocks from the octree expanded into
-/// unit cells, cut cells sampled into their pieces, sorted (`Study::order`);
-/// whether the memory warning was said, and material the samples missed
-/// that changes how the part connects (`slivers`).
-#[allow(clippy::type_complexity)]
-pub(super) fn classify(st: &Study) -> (Vec<Classified>, bool, Option<([i64; 3], V3, String)>) {
+/// The cells, sorted; whether the memory warning was said; missed material that changes how
+/// the part connects (`slivers`); else where the walk took missed material as the part's own.
+pub(super) fn classify(st: &Study) -> (Vec<Classified>, bool, Option<(V3, String)>, CellMisses) {
     let Study { s, ctx, h, ref grid, root, .. } = *st;
-    // 1. Classify cells: full blocks from the octree, cut cells sampled.
     enum Out {
         Block(Cell),
-        /// A cut cell's pieces.
         Cut(Vec<Classified>),
     }
-    // Material between the samples (`slivers`): each cell with a sample
-    // that sees none has its planes through them walked once every cell's
-    // samples are known (beside a seen sample, material within its plane is
-    // its face), and where it found some.
-    let to_walk: std::sync::Mutex<Vec<([i64; 3], V3, Arc<Tape>)>> = std::sync::Mutex::new(Vec::new());
+    let to_walk: std::sync::Mutex<Vec<([i64; 3], V3, [interval::I; 3], Arc<Tape>)>> = std::sync::Mutex::new(Vec::new());
+    let absent = std::sync::Mutex::new(Vec::new());
     let masks: std::sync::Mutex<std::collections::HashMap<[i64; 3], u64>> = std::sync::Mutex::new(std::collections::HashMap::new());
     let out: Vec<Out> = descend(
         &s.shape,
@@ -48,31 +43,26 @@ pub(super) fn classify(st: &Study) -> (Vec<Classified>, bool, Option<([i64; 3], 
             }
             let ctr = center(grid, c.i);
             let (pts, occ, material) = st.sampled(t, ctr, h);
-            // (a cell all of whose samples see material has no box to walk)
-            if material != u64::MAX {
-                to_walk.lock().unwrap().push((c.i, ctr, t.clone()));
+            if let Some(p) = slivers::ThinBranch::missed_in(&st.thin_branches, &s.shape, t, ctx, ctr, h, &pts, &st.xis, &occ) {
+                absent.lock().unwrap().push(((c.i, 0, [0; 3]), p));
+            }
+            if material != u64::MAX || occ.iter().any(|o| o.0 < 1.0) {
+                to_walk.lock().unwrap().push((c.i, ctr, grid.cell_box(c), t.clone()));
             }
             if material == 0 {
                 return None;
             }
             masks.lock().unwrap().insert(c.i, material);
-            // Every sample whole: a full cell. Intervals cannot prove one
-            // whose side lies on the part's face full (the field reaches 0
-            // there), and as a cut cell its samples' moments would only
-            // approximate the full cell's exact ones.
+            // Every sample whole is a full cell: intervals cannot prove one whose side lies on the
+            // face (the field reaches 0 there), and cut-cell moments would only approximate it.
             if occ.iter().all(|&(o, _, _)| o == 1.0) {
                 return Some(Out::Block(c));
             }
-            let mut kept = st.pieces_of(t, c.i, 0, [0; 3], h, &pts, &occ, material);
-            let (thin, resolved) = st.property(ctr, h, 0);
-            kept.iter_mut().for_each(|k| (k.thin, k.resolved) = (k.thin | thin, k.resolved | resolved));
-            Some(Out::Cut(kept))
+            Some(Out::Cut(with_property(st, st.pieces_of(t, c.i, 0, [0; 3], h, &pts, &occ, material), ctr, h, 0)))
         },
         &|_: &Arc<Tape>, c| Some(Out::Block(c)),
     );
 
-    // (a cell the samples see material in: one with a sample inside the
-    // part, or in a full block)
     let masks = masks.into_inner().unwrap();
     let full: std::collections::HashMap<[i64; 3], i64> = out.iter().filter_map(|o| if let Out::Block(b) = o { Some((b.i, b.size)) } else { None }).collect();
     let sizes: Vec<i64> = full.values().copied().collect::<std::collections::BTreeSet<_>>().into_iter().collect();
@@ -80,10 +70,20 @@ pub(super) fn classify(st: &Study) -> (Vec<Classified>, bool, Option<([i64; 3], 
     let seen = |i: [i64; 3]| masks.contains_key(&i) || in_full(i);
     let cell_bits = |c: [i64; 3]| masks.get(&c).copied().unwrap_or(if in_full(c) { u64::MAX } else { 0 });
     let lat = slivers::Lattice { o: center(grid, [0; 3]).map(|v| v - 0.5 * h), s: h / 4.0, cell: &cell_bits, shape: &s.shape, planes: slivers::Planes::new() };
-    let to_walk = to_walk.into_inner().unwrap();
-    let missed: Vec<([i64; 3], V3)> = to_walk.par_iter().filter_map(|(i, ctr, t)| slivers::missed_in_cell(t, ctx, *i, *ctr, h, &lat).map(|at| (*i, at))).collect();
-    let missed_at = slivers::changes_connection(missed, &seen);
-    // 2. Expand full blocks into unit cells.
+    // Grid order, not descent order: what is said is the same on any number of threads.
+    let mut to_walk = to_walk.into_inner().unwrap();
+    to_walk.sort_unstable_by_key(|w| w.0);
+    let walk = |(i, ctr, cell, t): &([i64; 3], V3, [interval::I; 3], Arc<Tape>), on: bool| slivers::missed_in_cell(t, ctx, *i, *ctr, *cell, h, &lat, on);
+    let walked: Vec<slivers::Missed> = to_walk.par_iter().map(|w| walk(w, false)).collect();
+    let missed: Vec<([i64; 3], V3)> = to_walk.iter().zip(&walked).filter_map(|(w, m)| m.found.first().map(|&at| (w.0, at))).collect();
+    let missed_at = slivers::changes_connection(missed, &seen).map(|(_, at, what)| (at, what));
+    // A find sorted as a tip ended its cell's walk, so that cell is walked again past all it finds.
+    let taken: Vec<V3> = if missed_at.is_some() {
+        Vec::new()
+    } else {
+        let all = |m: slivers::Missed| m.found.into_iter().chain(m.joined);
+        to_walk.par_iter().zip(walked).flat_map_iter(|(w, m)| if m.found.is_empty() { all(m) } else { all(walk(w, true)) }).collect()
+    };
     let mut classified: Vec<Classified> = Vec::new();
     let mut blocks = Vec::new();
     for o in out {
@@ -92,8 +92,6 @@ pub(super) fn classify(st: &Study) -> (Vec<Classified>, bool, Option<([i64; 3], 
             Out::Block(b) => blocks.push(b),
         }
     }
-    // Said on stderr where its cells may not fit in memory (`memory`):
-    // here, before full blocks become cells, or once cells are split.
     let cut = classified.iter().filter(|c| c.frac >= MIN_FRACTION).count() as f64;
     let said = memory::warn(s, h, memory::Cells { full: blocks.iter().map(|b| b.size.pow(3) as f64).sum(), cut, surface: cut }, false);
     let full: Vec<Classified> = blocks
@@ -105,103 +103,40 @@ pub(super) fn classify(st: &Study) -> (Vec<Classified>, bool, Option<([i64; 3], 
                     for x in 0..b.size {
                         let idx = [b.i[0] + x, b.i[1] + y, b.i[2] + z];
                         if st.in_grid(idx) {
-                            v.push(idx);
+                            v.push((idx, [0; 3], center(grid, idx)));
                         }
                     }
                 }
             }
-            let pts: Vec<V3> = v.iter().map(|&i| center(grid, i)).collect();
-            let coefs: Vec<f64> = match s.coef_const {
-                Some(c) => vec![c; v.len()],
-                None => st.coef_at(&pts),
-            };
-            let nus = st.nu_at(&pts);
-            let measured = st.full_cells(&pts, h);
-            v.into_iter()
-                .zip(coefs)
-                .zip(nus)
-                .zip(measured)
-                .zip(&pts)
-                .map(|((((idx, coef), nu), (thin, resolved, thinnest)), &ctr)| {
-                    let (pt, pr) = st.property(ctr, h, 0);
-                    (idx, coef, nu, thin | pt, resolved | pr, thinnest)
-                })
-                .map(|(idx, coef, nu, thin, resolved, thinnest)| Classified {
-                    idx,
-                    frac: 1.0,
-                    coef,
-                    nu,
-                    moments: None,
-                    tape: None,
-                    mask: ALL,
-                    thin,
-                    resolved,
-                    level: 0,
-                    sub: [0; 3],
-                    thinnest,
-                    lam: None,
-                })
-                .collect::<Vec<_>>()
+            whole_cells(st, &v, h, 0)
         })
         .collect();
     classified.extend(full);
     classified.par_sort_unstable_by_key(|c| st.order(c));
-    (classified, said, missed_at)
+    (classified, said, missed_at, CellMisses { taken, branches: absent.into_inner().unwrap().into_iter().collect() })
 }
 
-/// A cell's key: its grid cell, level and place among its level's children.
-pub(super) fn key(c: &Classified) -> ([i64; 3], u8, [u16; 3]) {
-    (c.idx, c.level, c.sub)
+/// Cut pieces carry the cell's property flags; an unconfirmed piece never counts its property resolved.
+fn with_property(st: &Study, mut kept: Vec<Classified>, ctr: V3, size: f64, level: u8) -> Vec<Classified> {
+    let (thin, resolved) = st.property(ctr, size, level);
+    for k in &mut kept {
+        k.thin |= thin;
+        k.resolved |= if k.unconfirmed_material { resolved & !PROPERTY } else { resolved };
+    }
+    kept
 }
 
-// 3. Cells split where they hold thin features, and nodes (`number`).
-// A cell holding material or air thinner than THIN cells across
-// (`THIN`: a fin, a web, a ligament, a sheet; a slit, a clearance) is
-// split into 8 children, sampled again on their own, and a child still
-// holding one again, to MAX_DEPTH or the children's budget: an octree,
-// fine only where the feature is thin (a taper's edge splits along the
-// edge alone). Nodes are shared where the cells' samples touch, and a
-// corner inside a face or an edge of a larger cell it touches hangs on
-// that face's (or edge's) corners. A thin feature left at the end is
-// reported.
-/// The cells once split, and whether splitting stopped short of the
-/// floor, by the budget. Refused where a fix holds a slab thinner than the
-/// cells resolve.
-pub(super) fn refine(st: &Study, classified: Vec<Classified>) -> Result<(Vec<Classified>, bool), SolveError> {
-    let Study { s, ctx, h, judge, ref grid, .. } = *st;
-    // A cell's children, one level finer, each judged over its own box.
-    let children = |pieces: &[Classified]| -> Vec<Classified> {
-        let b = &pieces[0];
-        let level = b.level + 1;
-        let size = h / f64::from(1u32 << level);
-        let lo = grid.pos(b.idx);
-        let (mut out, mut whole) = (Vec::new(), Vec::new());
-        for i in 0..8usize {
-            let sub: [u16; 3] = std::array::from_fn(|a| 2 * b.sub[a] + ((i >> a) & 1) as u16);
-            let ctr: V3 = std::array::from_fn(|a| lo[a] + size * (sub[a] as f64 + 0.5));
-            let Some(t) = &b.tape else {
-                whole.push((sub, ctr));
-                continue;
-            };
-            let (pts, occ, material) = st.sampled(t, ctr, size);
-            if material == 0 {
-                continue;
-            }
-            if occ.iter().all(|&(o, _, _)| o == 1.0) {
-                whole.push((sub, ctr));
-                continue;
-            }
-            let mut kept = st.pieces_of(t, b.idx, level, sub, size, &pts, &occ, material);
-            let (thin, resolved) = st.property(ctr, size, level);
-            kept.iter_mut().for_each(|k| (k.thin, k.resolved) = (k.thin | thin, k.resolved | resolved));
-            out.extend(kept);
-        }
-        let pts: Vec<V3> = whole.iter().map(|w| w.1).collect();
-        let measured = st.full_cells(&pts, size);
-        for (((sub, ctr), (coef, nu)), (thin, resolved, thinnest)) in whole.iter().zip(st.coef_at(&pts).into_iter().zip(st.nu_at(&pts))).zip(measured) {
+fn whole_cells(st: &Study, cells: &[([i64; 3], [u16; 3], V3)], size: f64, level: u8) -> Vec<Classified> {
+    let pts: Vec<V3> = cells.iter().map(|c| c.2).collect();
+    let measured = st.full_cells(&pts, size);
+    cells
+        .iter()
+        .zip(st.coef_at(&pts).into_iter().zip(st.nu_at(&pts)))
+        .zip(measured)
+        .map(|(((idx, sub, ctr), (coef, nu)), (thin, resolved, thinnest))| {
             let (pt, pr) = st.property(*ctr, size, level);
-            out.push(Classified {
-                idx: b.idx,
+            Classified {
+                idx: *idx,
                 frac: 1.0,
                 coef,
                 nu,
@@ -210,52 +145,104 @@ pub(super) fn refine(st: &Study, classified: Vec<Classified>) -> Result<(Vec<Cla
                 mask: ALL,
                 thin: thin | pt,
                 resolved: resolved | pr,
+                unconfirmed_material: false,
                 level,
                 sub: *sub,
                 thinnest,
                 lam: None,
-            });
+            }
+        })
+        .collect()
+}
+
+pub(super) fn key(c: &Classified) -> ([i64; 3], u8, [u16; 3]) {
+    (c.idx, c.level, c.sub)
+}
+
+type BranchMisses = BTreeMap<([i64; 3], u8, [u16; 3]), V3>;
+
+pub(super) struct CellMisses {
+    pub(super) taken: Vec<V3>,
+    pub(super) branches: BranchMisses,
+}
+
+/// The cells split into an octree where thin; whether the budget stopped splitting short;
+/// where a parent sample saw material its children miss, and any unrepresented branch.
+pub(super) fn refine(
+    st: &Study,
+    classified: Vec<Classified>,
+    refinements: &[Refinement],
+    mut absent: BranchMisses,
+) -> Result<(Vec<Classified>, bool, Vec<V3>, Option<(V3, String)>), SolveError> {
+    let Study { s, ctx, h, judge, ref grid, .. } = *st;
+    // Depth from the claim's own grid (`judge`), so comparison grids split alike.
+    let mut local = Vec::new();
+    for Refinement { region, res } in refinements {
+        if !res.is_finite() || *res <= 0.0 {
+            return Err("local refinement needs a finite positive cell size".into());
         }
-        out
+        let depth = (0..MAX_DEPTH).take_while(|&level| judge / f64::from(1u32 << level) > *res).count() as u8;
+        if depth > 0 {
+            local.push((region, depth));
+        }
+    }
+    let refine_here = |c: &Classified| {
+        local.iter().any(|&(region, depth)| {
+            if c.level >= depth {
+                return false;
+            }
+            let (center, size) = place(grid, c);
+            // A region can cross a cell even when no sample lies in it.
+            !(eval_interval(region, ctx, cell_box(center, size), None).lo >= 0.0)
+        })
     };
-    // The children a solve may add: its grid cells' number, at least 2^18
-    // (a solve of a few seconds). A cell is split where it holds a feature
-    // thinner than THIN cells of its size, or, for a claim's other grids,
-    // of the size the claim's own grid's cell there would be (`split_as`).
+    let children = |pieces: &[Classified]| {
+        let b = &pieces[0];
+        let level = b.level + 1;
+        let size = h / f64::from(1u32 << level);
+        let lo = grid.pos(b.idx);
+        let (mut out, mut whole, mut lost) = (Vec::new(), Vec::new(), Vec::new());
+        let mut absent = Vec::new();
+        let saw = pieces.iter().fold(0u64, |m, p| m | p.mask);
+        for i in 0..8usize {
+            let sub: [u16; 3] = std::array::from_fn(|a| 2 * b.sub[a] + ((i >> a) & 1) as u16);
+            let ctr: V3 = std::array::from_fn(|a| lo[a] + size * (sub[a] as f64 + 0.5));
+            let Some(t) = &b.tape else {
+                whole.push((b.idx, sub, ctr));
+                continue;
+            };
+            let (pts, occ, material) = st.sampled(t, ctr, size);
+            if let Some(p) = slivers::ThinBranch::missed_in(&st.thin_branches, &s.shape, t, ctx, ctr, size, &pts, &st.xis, &occ) {
+                absent.push(((b.idx, level, sub), p));
+            }
+            let corner: V3 = std::array::from_fn(|a| lo[a] + size * sub[a] as f64);
+            lost.extend(lost_in(t, ctx, saw, material, i, corner, size));
+            if material == 0 {
+                continue;
+            }
+            if occ.iter().all(|&(o, _, _)| o == 1.0) {
+                whole.push((b.idx, sub, ctr));
+                continue;
+            }
+            out.extend(with_property(st, st.pieces_of(t, b.idx, level, sub, size, &pts, &occ, material), ctr, size, level));
+        }
+        out.extend(whole_cells(st, &whole, size, level));
+        (out, lost, absent)
+    };
     let budget = classified.iter().filter(|c| c.frac >= MIN_FRACTION).count().max(1 << 18);
-    // A fix's held region thinner than THIN cells across, inside material:
-    // a thin feature as material or air is, split as one (`THIN`). The free
-    // material on its two sides shares the nodes of the cells across it and
-    // is held as one field (a bar held over a slab 0.366 mm thick at x =
-    // 5.0893, on 0.5 mm cells, read 0.007351 in a band to 0.007426 against
-    // 0.007458 on 0.125 mm cells). Thin at the floor, and its free material
-    // still parted by it in the cells round it, refused (`parted`). Its
-    // chord through the region from each held sample, as `sample_chords`
-    // reads material's.
+    // A held slab thinner than THIN cells is split like a thin feature: else the free material
+    // on both its sides shares the nodes across it and is held as one. Still parted at the floor: refused.
     let regions: Vec<(usize, &Arc<Tape>)> = s
         .fixes
         .iter()
         .enumerate()
-        // (the fixes that hold a region's volume, as `field` takes them below)
         .filter(|(_, f)| f.film.is_none() && !f.normal && !matches!(f.boundary, Boundary::Mirror { .. }))
         .filter_map(|(fi, f)| if let RegionSel::Field(t) = &f.region { Some((fi, t)) } else { None })
         .collect();
     let sample_at = sample_xi(K);
-    // Whether a fix's region parts the free material about `ctr` (a box of
-    // `n` samples of side `step` a side) into two pieces: two free samples
-    // beside each other joined where the region is proven absent between
-    // their centres (its bound over the segment), material samples where
-    // both hold material; a piece of material whose free samples fall in two
-    // joined sets is parted. (A bound that cannot prove absence parts what
-    // may be one: split for nothing, at worst refused at the floor.) And a
-    // strip of free material between a held sample and the part's face,
-    // thinner than the samples' centres see, is a free piece too: where the
-    // line from a held sample's centre to one outside the part beside it
-    // leaves the part, the region's field reads free. It joins the free
-    // samples beside its own and the strips beside it. (Unseen, a slab 0.08
-    // mm thick held 0.03 mm short of a bar's end face was solved on 0.5 mm
-    // cells, the lip and the bar one field across it: 0.5% short of the
-    // bar's stretch in a band of 0.14%, and 0.76% short with a lip of 0.001.)
+    // Whether the region parts the free material in an n^3 sample box into two pieces. Free samples
+    // join only where interval bounds prove the region absent between them (unproven: split for nothing).
+    // A free strip between a held sample and the face, thinner than the samples see, is a piece too.
     let parted = |fi: usize, ctr: V3, step: f64, n: usize| -> bool {
         let RegionSel::Field(rt) = &s.fixes[fi].region else { return false };
         let pts: Vec<V3> = (0..n * n * n).map(|k| std::array::from_fn(|a| ctr[a] + step * ([k % n, (k / n) % n, k / (n * n)][a] as f64 + 0.5 - 0.5 * n as f64))).collect();
@@ -263,7 +250,7 @@ pub(super) fn refine(st: &Study, classified: Vec<Classified>) -> Result<(Vec<Cla
         eval_points(rt, ctx, &pts, &mut v);
         eval_points(&s.shape, ctx, &pts, &mut m);
         let free = |k: usize| m[k] < 0.0 && v[k] > 0.0;
-        // The strips: (held sample, the axis and way to the sample outside the part).
+        // (held sample, axis, direction to the sample outside the part)
         let mut strips: Vec<(usize, usize, bool)> = Vec::new();
         for k in 0..pts.len() {
             for (d, at) in [1, n, n * n].into_iter().enumerate() {
@@ -275,7 +262,6 @@ pub(super) fn refine(st: &Study, classified: Vec<Classified>) -> Result<(Vec<Cla
                     if !(m[k] < 0.0 && v[k] < 0.0 && m[j] >= 0.0) {
                         continue;
                     }
-                    // Where the line leaves the part (false position on the shape's field).
                     let along = |t: f64| -> V3 { std::array::from_fn(|a| pts[k][a] + t * (pts[j][a] - pts[k][a])) };
                     let (mut lo, mut hi, mut flo, mut fhi) = (0.0, 1.0, m[k], m[j]);
                     for _ in 0..SECANT_STEPS {
@@ -287,8 +273,7 @@ pub(super) fn refine(st: &Study, classified: Vec<Classified>) -> Result<(Vec<Cla
                         if f < 0.0 { (lo, flo) = (t, f) } else { (hi, fhi) = (t, f) }
                     }
                     let face = if fhi > flo { (lo - flo * (hi - lo) / (fhi - flo)).clamp(lo, hi) } else { lo };
-                    // (thick enough to be a piece: under the floor of a cut
-                    // cell's material, it is held with the region below)
+                    // Under a cut cell's material floor it is held with the region.
                     if eval::eval_point(rt, ctx, along(face)) > MIN_FRACTION * K as f64 * step {
                         strips.push((k, d, up));
                     }
@@ -311,7 +296,6 @@ pub(super) fn refine(st: &Study, classified: Vec<Classified>) -> Result<(Vec<Cla
                 }
             }
         }
-        // (a strip with the free samples beside its own, and the strips beside it)
         for (i, &(k, d, up)) in strips.iter().enumerate() {
             for at in [1, n, n * n].into_iter().enumerate().filter(|x| x.0 != d).map(|x| x.1) {
                 for side in [true, false] {
@@ -346,19 +330,9 @@ pub(super) fn refine(st: &Study, classified: Vec<Classified>) -> Result<(Vec<Cla
             let mut v = Vec::new();
             eval_points(rt, ctx, &pts, &mut v);
             let held: Vec<V3> = pts.iter().zip(&v).filter(|x| *x.1 < 0.0).map(|x| *x.0).collect();
-            // (thin, or thinner than its samples, between their centres, and
-            // its free material parted by it, over this cell and half of each
-            // beside it, as a slab on their shared plane lies: a thin held
-            // band at a face, free on one side, is no such feature)
             let thin = held.is_empty() || sample_chords(rt, ctx, &held, size, THIN * size).iter().any(|ch| ch[0].is_some_and(|l| l < THIN * size));
-            // (or held at a sample's centre and free of the region, in the
-            // part, half a sample either way along its gradient: a slab
-            // within the sample, both its faces in it, of which its one
-            // tangent plane traces one: free material beside it a sliver
-            // with no sample centre, which `parted` cannot see. A bar held
-            // over x 0.03 to 0.11 beside a 0.03 sliver at its end, on
-            // samples of 0.125, traced the face toward the sliver alone and
-            // slipped: 0.20775, past the whole bar's stretch, for 0.1989.)
+            // A slab within one sample (free half a sample either way along the gradient) traces only
+            // one face, leaving a sliver no sample centre sees, which `parted` misses.
             let sub = size / K as f64;
             let hair = sub * f64::EPSILON.sqrt();
             let within = held.iter().any(|&p| {
@@ -372,9 +346,7 @@ pub(super) fn refine(st: &Study, classified: Vec<Classified>) -> Result<(Vec<Cla
                 if !(r[1] > 0.0 && r[2] > 0.0) {
                     return false;
                 }
-                // (the material between each face, where the field crosses
-                // 0 along the line, and its end: the part's face may lie
-                // on the end itself)
+                // Midway past each face, since the part's face may lie on the end itself.
                 let mid: Vec<V3> = (0..2)
                     .map(|e| {
                         let t = r[0] / (r[0] - r[1 + e]);
@@ -388,9 +360,8 @@ pub(super) fn refine(st: &Study, classified: Vec<Classified>) -> Result<(Vec<Cla
             ((thin && parted(fi, ctr, sub, 2 * K)) || within).then_some(fi)
         })
     };
-    let wants = |c: &Classified| c.level < MAX_DEPTH && (c.thin & PROPERTY != 0 || c.thinnest.is_some_and(|t| t < THIN * judge / f64::from(1u32 << c.level)));
+    let wants = |c: &Classified| c.thin & PROPERTY != 0 || c.thinnest.is_some_and(|t| t < THIN * judge / f64::from(1u32 << c.level));
     let mut cur = classified;
-    // A cell beside one of its size (26 neighbours, across grid cells).
     let beside = |c: &Classified| {
         let (level, n) = (c.level, 1i64 << c.level);
         let g: [i64; 3] = std::array::from_fn(|a| c.idx[a] * n + i64::from(c.sub[a]));
@@ -400,84 +371,133 @@ pub(super) fn refine(st: &Study, classified: Vec<Classified>) -> Result<(Vec<Cla
             (at.map(|v| v.div_euclid(n)), level, at.map(|v| v.rem_euclid(n) as u16))
         })
     };
-    // Every cell split so far for what it holds (`wants`).
-    let mut wanted: std::collections::HashSet<([i64; 3], u8, [u16; 3])> = std::collections::HashSet::new();
-    // Whether splitting stopped short of the floor, by the budget.
+    let mut missed: Vec<V3> = Vec::new();
+    let mut wanted = std::collections::HashSet::new();
     let short = loop {
-        // A material step an interface between resolved materials is
-        // split no further (`material_held`).
-        let held: Vec<usize> = (0..cur.len())
-            .into_par_iter()
-            .filter(|&i| {
-                let (c, size) = place(grid, &cur[i]);
-                cur[i].thin & PROPERTY != 0 && st.material_held(c, size, cur[i].level)
-            })
+        cur.par_iter_mut().for_each(|c| {
+            if c.thin & PROPERTY != 0 && !c.unconfirmed_material {
+                let (ctr, size) = place(grid, c);
+                if st.material_held(ctr, size, c.level) {
+                    c.thin &= !PROPERTY;
+                }
+            }
+        });
+        // A sliver splits beside a directly split cell, never beside a split sliver: a run would cascade.
+        let cells: Vec<&[Classified]> = cur.chunk_by(|a, b| key(a) == key(b)).collect();
+        let direct: Vec<bool> =
+            cells.par_iter().map(|cell| cell[0].level < MAX_DEPTH && (refine_here(&cell[0]) || cell.iter().any(wants) || cell.iter().any(|c| thin_hold(c).is_some()))).collect();
+        wanted.extend(cells.iter().zip(&direct).filter(|&(_, &d)| d).map(|(cell, _)| key(&cell[0])));
+        let split: Vec<bool> = cells
+            .iter()
+            .zip(direct)
+            .map(|(cell, d)| d || (cell[0].level < MAX_DEPTH && cell.iter().any(|c| c.frac < MIN_FRACTION) && beside(&cell[0]).any(|k| wanted.contains(&k))))
             .collect();
-        held.into_iter().for_each(|i| cur[i].thin &= !PROPERTY);
-        let parts: Vec<bool> = cur.par_iter().map(|c| c.level < MAX_DEPTH && thin_hold(c).is_some()).collect();
-        // The cells to split: each one's pieces (contiguous in `cur`).
-        let mut split: Vec<std::ops::Range<usize>> = Vec::new();
-        let mut i = 0;
-        while i < cur.len() {
-            let n = cur[i..].iter().take_while(|c| key(c) == key(&cur[i])).count();
-            if cur[i..i + n].iter().any(wants) || parts[i..i + n].iter().any(|p| *p) {
-                split.push(i..i + n);
-            }
-            i += n;
-        }
-        // A sliver is one at its own size: beside a cell of its size split
-        // for what it holds, it is split as that one is, its material
-        // judged by its children, as a grid of their size would judge it.
-        // (Not beside a sliver split so: a run of slivers would be split
-        // one more each round, though their children hold nothing.)
-        wanted.extend(split.iter().map(|r| key(&cur[r.start])));
-        let mut i = 0;
-        while i < cur.len() {
-            let n = cur[i..].iter().take_while(|c| key(c) == key(&cur[i])).count();
-            let cell = &cur[i..i + n];
-            if cell[0].level < MAX_DEPTH && cell.iter().any(|c| c.frac < MIN_FRACTION) && !cell.iter().any(wants) && beside(&cell[0]).any(|k| wanted.contains(&k)) {
-                split.push(i..i + n);
-            }
-            i += n;
-        }
-        split.sort_by_key(|r| r.start);
-        if split.is_empty() {
+        let n_split = split.iter().filter(|&&s| s).count();
+        if n_split == 0 {
             break false;
         }
-        if cur.iter().filter(|c| c.level > 0 && c.frac >= MIN_FRACTION).count() + 8 * split.len() > budget {
+        if cur.iter().filter(|c| c.level > 0 && c.frac >= MIN_FRACTION).count() + 8 * n_split > budget {
+            if cells.par_iter().any(|cell| refine_here(&cell[0])) {
+                return Err("local refinement exceeds the cells' splitting budget. Shrink its region or request larger local cells".into());
+            }
             break true;
         }
-        let made: Vec<Vec<Classified>> = split.par_iter().map(|r| children(&cur[r.clone()])).collect();
-        let gone: std::collections::HashSet<([i64; 3], u8, [u16; 3])> = split.iter().map(|r| key(&cur[r.start])).collect();
-        let mut all: Vec<Classified> = cur.into_iter().filter(|c| !gone.contains(&key(c))).collect();
-        all.extend(made.into_iter().flatten());
-        all.par_sort_unstable_by_key(|c| st.order(c));
-        cur = all;
+        let made: Vec<_> = cells.par_iter().zip(&split).filter(|&(_, &s)| s).map(|(cell, _)| children(cell)).collect();
+        for (cell, &split) in cells.iter().zip(&split) {
+            if split {
+                absent.remove(&key(&cell[0]));
+            }
+        }
+        let mut keep = cells.iter().zip(&split).flat_map(|(cell, &s)| std::iter::repeat_n(!s, cell.len())).collect::<Vec<_>>().into_iter();
+        cur.retain(|_| keep.next().unwrap());
+        for (made, lost, uncounted) in made {
+            cur.extend(made);
+            missed.extend(lost);
+            absent.extend(uncounted);
+        }
+        cur.par_sort_unstable_by_key(|c| st.order(c));
     };
     if let Some((c, fi)) = cur.par_iter().find_map_first(|c| thin_hold(c).map(|fi| (c, fi))) {
         let (ctr, size) = place(grid, c);
-        return Err(format!(
-            "fix '{}' holds a slab of the part thinner than its cells resolve near {:?} mm: its region leaves free material on both its sides within a cell of {} mm, {}. Write the hold at least two cells thick; where it leaves a sliver of the part free beyond it, extend the hold to the face; where it stands for a plane of symmetry, model one side and declare the cut (mirror name axis coordinate); or refine (res r)",
-            s.fixes[fi].name,
-            ctr.map(|v| (v * 1000.0).round() / 1000.0),
-            size,
-            if short { "where the cells' budget stopped their splitting" } else { "the finest they split to" }
-        )
-        .into());
+        return Err(SolveError::named(
+            s,
+            NamedMessage::with_subject(
+                "fix '",
+                Subject::Fix(fi),
+                format!(
+                    "' holds a slab of the part thinner than its cells resolve near {:?} mm: its region leaves free material on both its sides within a cell of {size} mm, {}. Write the hold at least two cells thick; where it leaves a sliver of the part free beyond it, extend the hold to the face; where it stands for a plane of symmetry, model one side and declare the cut (mirror name axis coordinate); or refine (res r)",
+                    ctr.map(|v| (v * 1000.0).round() / 1000.0),
+                    if short { "where the cells' budget stopped their splitting" } else { "the finest they split to" }
+                ),
+            ),
+        ));
     }
-    Ok((cur, short))
+    let uncounted = absent.into_values().next().map(|at| (at, "belonged to a union branch whose material the samples did not fully count".to_string()));
+    Ok((cur, short, missed, uncounted))
 }
 
-// Where a thin feature is left when splitting stops at the floor:
-// in cells THIN cells or more from any where its phase is
-// resolved. Within that it is a taper's edge (a wedge, or the air
-// in a notch's root, is thinner than any cells next to its edge),
-// inside the floor's own resolution of the resolved phase, its
-// error the grid's, which the claim's coarser grids measure; beyond
-// it, a member or a gap no cell this fine resolves. A material not
-// one across a cell (`PROPERTY`) still flagged (`material_held`)
-// holds one no cell this fine holds. Each such cell's centre, and
-// which (the phases left, `PROPERTY` for material).
+/// Material a parent's sample saw that none of child `i`'s samples see: it lies between them,
+/// thinner, and unfollowed would leave a ribbon untied with nothing said (`settle::tied`).
+fn lost_in(tape: &Tape, ctx: &Ctx, saw: u64, material: u64, i: usize, corner: V3, size: f64) -> Vec<V3> {
+    let k = K as u64;
+    let o: [u64; 3] = std::array::from_fn(|a| (i >> a & 1) as u64);
+    let bit = |j: [u64; 3]| j[0] + k * j[1] + k * k * j[2];
+    (0..8u64)
+        .filter_map(|q| {
+            let q: [u64; 3] = std::array::from_fn(|a| q >> a & 1);
+            let theirs: [u64; 3] = std::array::from_fn(|a| 2 * o[a] + q[a]);
+            if saw >> bit(theirs) & 1 == 0 || (0..8u64).any(|r| material >> bit(std::array::from_fn(|a| 2 * q[a] + (r >> a & 1))) & 1 == 1) {
+                return None;
+            }
+            let half = 0.5 * size;
+            let b: [interval::I; 3] = std::array::from_fn(|a| interval::I::new(corner[a] + q[a] as f64 * half, corner[a] + (q[a] + 1) as f64 * half));
+            material_in(tape, ctx, b, half / LOST_FLOOR)
+        })
+        .collect()
+}
+
+/// A 512th of a sample: the sliver walk's floor (`slivers`).
+pub(super) const LOST_FLOOR: f64 = 512.0;
+
+/// A point of material in `b`, halving to `floor` the box whose middle reads least first
+/// (depth-first took 12.7 s for a foil, best-first 0.05 s), pruned by interval and Lipschitz bounds.
+pub(super) fn material_in(tape: &Tape, ctx: &Ctx, b: [interval::I; 3], floor: f64) -> Option<V3> {
+    let mid = |b: &[interval::I; 3]| -> V3 { std::array::from_fn(|a| b[a].mid()) };
+    // f64 bits mapped to a u64 that orders as the values do.
+    let order = |v: f64| {
+        let b = v.to_bits();
+        if b >> 63 == 1 { !b } else { b | 1 << 63 }
+    };
+    let mut v = Vec::new();
+    eval_points(tape, ctx, &[mid(&b)], &mut v);
+    let mut boxes = vec![(b, v[0])];
+    let mut queue = std::collections::BinaryHeap::from([(std::cmp::Reverse(order(v[0])), 0usize)]);
+    while let Some((_, i)) = queue.pop() {
+        let (b, at) = boxes[i];
+        let c = mid(&b);
+        if at <= 0.0 {
+            return Some(c);
+        }
+        let w: V3 = std::array::from_fn(|a| b[a].hi - b[a].lo);
+        if w.iter().all(|&w| w <= floor)
+            || eval_interval(tape, ctx, b, None).lo > 0.0
+            || at >= interval::lipschitz(&eval::eval_interval_grad(tape, ctx, b)) * 0.5 * interval::norm(w)
+        {
+            continue;
+        }
+        let halves: Vec<[interval::I; 3]> =
+            (0..8usize).map(|o| std::array::from_fn(|a| if o >> a & 1 == 1 { interval::I::new(c[a], b[a].hi) } else { interval::I::new(b[a].lo, c[a]) })).collect();
+        eval_points(tape, ctx, &halves.iter().map(mid).collect::<Vec<V3>>(), &mut v);
+        for (h, &f) in halves.into_iter().zip(&v) {
+            queue.push((std::cmp::Reverse(order(f)), boxes.len()));
+            boxes.push((h, f));
+        }
+    }
+    None
+}
+
+/// Thin features left at the floor, with the phases left. Within THIN cells of where the phase is
+/// resolved it is a taper's edge, whose error the claim's coarser grids measure, so it is not left.
 pub(super) fn left_at_floor(st: &Study, cur: &[Classified]) -> Vec<(V3, u8)> {
     let Study { h, ref grid, .. } = *st;
     let at_lin = |l: usize| -> std::ops::Range<usize> {
@@ -503,4 +523,97 @@ pub(super) fn left_at_floor(st: &Study, cur: &[Classified]) -> Vec<(V3, u8)> {
             (left != 0).then_some((ctr, left))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Fix, Held, Physics, Setup};
+    use ink_core::graph::{BinOp, Graph, UnOp, Var};
+    use ink_core::tape::Tape;
+
+    #[test]
+    fn thin_hold_sliver_beside_wanted_cell_splits_once() {
+        let mut g = Graph::new();
+        let (x, y, z) = (g.var(Var::X), g.var(Var::Y), g.var(Var::Z));
+        // Box [0, 2] x [0, 2.01] x [0, 2] on h = 0.5: a sliver layer in y ∈ [2.0, 2.5].
+        let one = g.constant(1.0);
+        let y_mid = g.constant(1.005);
+        let y_half = g.constant(1.005);
+        let dx = {
+            let t = g.bin(BinOp::Sub, x, one);
+            let a = g.un(UnOp::Abs, t);
+            g.bin(BinOp::Sub, a, one)
+        };
+        let dy = {
+            let t = g.bin(BinOp::Sub, y, y_mid);
+            let a = g.un(UnOp::Abs, t);
+            g.bin(BinOp::Sub, a, y_half)
+        };
+        let dz = {
+            let t = g.bin(BinOp::Sub, z, one);
+            let a = g.un(UnOp::Abs, t);
+            g.bin(BinOp::Sub, a, one)
+        };
+        let dxy = g.bin(BinOp::Max, dx, dy);
+        let root = g.bin(BinOp::Max, dxy, dz);
+        // Held slab x ∈ [0.60, 0.90], thinner than THIN cells: `thin_hold` in the sliver and the cell below it.
+        let x0 = g.constant(0.75);
+        let half_w = g.constant(0.15);
+        let rx = g.bin(BinOp::Sub, x, x0);
+        let arx = g.un(UnOp::Abs, rx);
+        let fix = g.bin(BinOp::Sub, arx, half_w);
+
+        let setup = Setup {
+            physics: Physics::Heat,
+            shape: Arc::new(Tape::new(&g, root)),
+            coef: Arc::new(Tape::new(&g, one)),
+            coef_const: Some(1.0),
+            nu: None,
+            strength: None,
+            body: None,
+            fixes: vec![Fix {
+                boundary: Boundary::Support,
+                name: "slab".into(),
+                region: RegionSel::Field(Arc::new(Tape::new(&g, fix))),
+                dofs: [true, false, false],
+                value: [Held::Number(0.0), Held::Number(0.0), Held::Number(0.0)],
+                film: None,
+                normal: false,
+                free: vec![],
+                rigid: false,
+            }],
+            loads: vec![],
+            lo: [0.0, 0.0, 0.0],
+            hi: [2.0, 2.01, 2.0],
+            h: 0.5,
+            pressure_grid: 0.5,
+            tol: 1e-9,
+            support_margin: 0.0,
+            modes: 0,
+            density: None,
+            transient: None,
+            split_as: None,
+            both_ways: false,
+        };
+        let ctx = Ctx::new(0.0, vec![]);
+        let st = Study::new(&setup, &ctx).unwrap();
+        let (classified, _, _, missed) = classify(&st);
+        let has_sliver = classified.iter().any(|c| c.frac < MIN_FRACTION);
+        assert!(has_sliver, "setup should produce at least one sliver cell");
+
+        let (refined, _, _, _) = refine(&st, classified, &[], missed.branches).unwrap();
+        assert!(refined.iter().any(|c| c.idx == [2, 5, 1] && c.level > 0), "thin-hold sliver should split");
+        assert!(refined.iter().any(|c| c.idx == [3, 5, 1] && c.level > 0), "sliver beside wanted cell should split");
+        assert!(refined.iter().filter(|c| c.idx == [4, 5, 1]).all(|c| c.level == 0), "sliver beside only a sliver-split cell must not cascade");
+
+        // A cell's pieces partition its samples: double-queued children would overlap.
+        let mut seen = std::collections::HashMap::new();
+        for c in &refined {
+            let k = key(c);
+            let prev = seen.entry(k).or_insert(0u64);
+            assert_eq!(*prev & c.mask, 0, "duplicate/overlapping child piece at cell {k:?} (mask {:#018x}, already had {:#018x})", c.mask, *prev);
+            *prev |= c.mask;
+        }
+    }
 }

@@ -1,96 +1,111 @@
-//! A solved study: its results, its error in time, and the solve.
+//! A solved study, its error in time, and the solve.
 use super::*;
 
-/// A material property of a study: a field, or one value.
 #[derive(Clone)]
 pub(super) enum Stiffness {
     Field(std::sync::Arc<crate::tape::Tape>, Ctx),
     Value(f64),
 }
 
-/// A solved study: its results as fields, its metrics, and the shape
-/// derivative of its compliance.
 pub struct SolvedStudy {
     pub sol: crate::Solution,
     pub physics: StudyPhysics,
-    /// MPa, of an elastic study's material where it is one number.
+    /// MPa, where it is one number.
     pub yield_strength: Option<f64>,
-    /// The yield strength as a field (MPa), read at the stress's points.
     pub(super) yield_field: Option<(std::sync::Arc<crate::tape::Tape>, Ctx)>,
-    /// E (or k) and nu, each a field or one value (heat's nu 0): by which a
-    /// cell is of one material or not, and its stiffest (`mixed`).
+    /// E (or k) and nu (heat's 0), which tell a cell of one material (`mixed`).
     pub(super) stiffness: [Stiffness; 2],
-    /// A fix holds a plane of symmetry: a modal study's modes are those
-    /// symmetric about it only.
+    /// Fixes on a symmetry plane: a modal study's modes are only those symmetric about it.
     pub(super) symmetry: Vec<String>,
     pub(super) alternate_low: Option<f64>,
     pub(super) mode_field: bool,
-    /// The study's shape, and every other field it depends on (its
-    /// recorded inputs: materials, densities, regions, loads).
     pub(super) shape: NodeId,
-    /// The shape as its solve read it, where a peak's surface is measured
-    /// (`peak_surface`).
     pub(crate) shape_field: (std::sync::Arc<crate::tape::Tape>, Ctx),
-    /// Each peak's surface as measured (`peak_surface`): every claim on the
-    /// solve asks for the same peak.
-    pub(super) surfaces: std::sync::Mutex<Vec<(V3, Option<(f64, f64)>)>>,
-    /// A sharp inside corner on the surface its stress is read on, where
-    /// one is (`Solution::crease`), found when first asked.
-    pub(super) crease: std::sync::OnceLock<Option<V3>>,
-    /// The cells of the claim's own grid it was solved for (`split_as`),
-    /// else its own.
+    pub(super) reads: std::sync::Arc<Readings>,
+    /// The claim's own cell size (`split_as`), else its own.
     pub(super) judge: f64,
     pub(super) inputs: Vec<NodeId>,
-    /// A fix moves its region: the compliance, the loads' work, leaves out
-    /// the move's (a pressed part reads 0 however stiff), so it has no
-    /// value, and its shape derivative is not the boundary formula
-    /// (`adjoint`).
+    /// A fix moves its region: no compliance (MOVED_COMPLIANCE), and its
+    /// shape derivative is not the boundary formula (`adjoint`).
     pub moved: bool,
-    /// Its fixes' names, in the order the solution indexes them.
+    /// In the solution's fix order.
     pub fix_names: Vec<String>,
-    /// The support margin it was solved with (mm, at least 2 cells):
-    /// stress this close to a fix is reported apart.
+    /// The support margin solved with, mm (at least 2 cells).
     pub margin: f64,
 }
 
-/// Why a study a fix moves has no compliance.
-/// A transient's error in time: its peak against the same run on steps
-/// twice and four times as long (`Report::time_levels`), as the claims'
-/// grids are compared in space (`claims::grid_error`). Backward Euler is
-/// first order in its step, so each difference is first scaled to what
-/// it would be on twice the step (a count that halves unevenly, 25 to
-/// 13, steps less than twice as long). An estimate, not a bound; none where
-/// three counts do not converge (each difference not smaller than the
-/// last, the same way): steps that all smear a response faster
-/// than they are read (a pulse into a small region of a conductive part,
-/// shorter than every step) read it low alike, their peaks growing as the
-/// steps shrink, and no error can be read from them (unbounded: a claim on
-/// it is unknown, saying to take more steps).
+/// What studies have read of one solve, kept beside it (`crate::solve_kept`):
+/// every claim and ladder grid reruns the study and would read it all again.
+pub(crate) struct Readings {
+    /// Keyed by (judge, margin) bits: the cells and shape alone decide them.
+    corners: std::sync::Mutex<Vec<((u64, u64), std::sync::Arc<crate::Corners>)>>,
+    surfaces: std::sync::Mutex<Vec<((V3, f64), Option<(f64, f64)>)>>,
+    /// None for a `SolvedStudy::copy`, whose fields are set again.
+    measured: Option<std::sync::Mutex<Vec<(Asked, Option<Measured>)>>>,
+}
+
+/// A metric and all a study adds to its solve that measuring it reads: alike asked, alike measured.
+#[derive(PartialEq)]
+pub(super) struct Asked {
+    metric: String,
+    /// yield_strength, alternate_low, judge, margin.
+    numbers: [Option<u64>; 4],
+    mode_field: bool,
+    moved: bool,
+    cuts: usize,
+    /// A solve kept by content does not carry names.
+    names: [Vec<String>; 5],
+}
+
+impl Readings {
+    pub(crate) fn new() -> Readings {
+        Readings { corners: Default::default(), surfaces: Default::default(), measured: Some(Default::default()) }
+    }
+
+    /// `find` once per `key`. Found outside the lock: a survey runs on the
+    /// thread pool, where a thread blocked on the lock could be handed work
+    /// that needs it. Racing finders both run; the first is kept.
+    fn once<K: PartialEq, T: Clone>(kept: &std::sync::Mutex<Vec<(K, T)>>, key: K, find: impl FnOnce() -> T) -> T {
+        let held = |key: &K| kept.lock().expect("reads").iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        if let Some(v) = held(&key) {
+            return v;
+        }
+        let v = find();
+        let mut kept = kept.lock().expect("reads");
+        match kept.iter().find(|(k, _)| *k == key) {
+            Some((_, first)) => first.clone(),
+            None => {
+                kept.push((key, v.clone()));
+                v
+            }
+        }
+    }
+}
+
+/// A transient's error in time: its peak against runs on steps twice and four times as long,
+/// compared as claims compare grids (`claims::grid_error`). Backward Euler is first order, so each
+/// difference is scaled to an exact doubling (25 steps halve to 13). An estimate, not a bound;
+/// unbounded where the three do not converge (a pulse shorter than every step reads low alike).
 pub struct TimeError {
     pub error: f64,
-    /// How it was found (`grid_error`'s words, of step counts).
     pub how: String,
-    /// The run's own steps.
     pub steps: usize,
     pub basis: String,
 }
 
-/// `TimeError` of a transient's levels, None for no transient. One step
-/// (none to compare with) has an unbounded error.
+/// None for no transient; one step alone is unbounded.
 pub fn time_error(levels: &[(usize, f64, f64)], residual: f64) -> Option<TimeError> {
     let sig = crate::lang::claims::sig;
     let &(n, x, _) = levels.last()?;
-    // Each run's longest step: a peak at a jump is read by a step that long.
+    // Each run's longest step: a peak at a jump is read by it.
     let h = |k: usize| levels[k].2;
     let m = levels.len();
     let (error, how) = match m {
         1 => (f64::INFINITY, "one step, nothing to compare it with"),
         _ => {
-            // Scaled as first order: x2 the value on twice the step,
-            // x4 on four times.
             let x2 = x + (levels[m - 2].1 - x) * h(m - 1) / (h(m - 2) - h(m - 1));
             let x4 = (m > 2).then(|| x2 + (levels[0].1 - levels[1].1) * 2.0 * h(m - 1) / (h(0) - h(1)));
-            // Peaks apart by less than the solves resolve (their relative residual) are not apart.
+            // Peaks within the solves' residual are not apart.
             crate::lang::claims::grid_error(x, x2, x4, residual.max(f64::EPSILON) * x.abs())
         }
     };
@@ -104,57 +119,51 @@ pub fn time_error(levels: &[(usize, f64, f64)], residual: f64) -> Option<TimeErr
     Some(TimeError { error, how, steps: n, basis })
 }
 
+/// Why a study a fix moves has no compliance.
 pub const MOVED_COMPLIANCE: &str = "a fix moves its region: compliance, the loads' work, leaves out the move's (a part pressed by a move reads 0 however stiff it is); read the fix's reaction for the force the move takes";
 
-/// Above this rotation (5 degrees) a linear study's kinematics are off by
-/// more than the usual discretisation error: linear kinematics drop the
-/// motion that goes with a rotation theta (a bent beam's shortening, about
-/// theta / 3 of its deflection) and the stiffening that comes with it.
+/// Past 5 degrees, linear kinematics' dropped motion (a bent beam shortens about theta / 3 of
+/// its deflection) and stiffening outweigh the usual discretisation error.
 pub(super) const LINEAR_ROTATION_LIMIT: f64 = 5.0 * std::f64::consts::PI / 180.0;
 
-/// The fewest of its cells a concave surface's radius must span for a
-/// peak stress on it to be read: on fewer, its cut cells read the peak
-/// only in part, and three grids agree on the miss (a bore of radius 1 on
-/// 1 mm cells read 0.59 of its peak, its grids within 2%; past their
-/// error, 69% over). The loosest at which every reference with a known
-/// answer stays within the read's measured error (`stress_read`): its
-/// 11 reads at 1.0 cells missed by up to 69%, and every one at 1.5 and
-/// more (a 1.5 mm fillet on 1 mm cells first) by at most 3.4%; a hair
-/// under 1.5, so a radius of exactly 1.5 cells (a 3 mm fillet on 2 mm
-/// cells, read to 0.1%) passes as those references did.
-pub const RESOLVED_RADIUS_CELLS: f64 = 1.45;
+pub(crate) fn dropped_material(r: &crate::Report, physics: StudyPhysics) -> Option<String> {
+    (r.dropped_cells > 0).then(|| {
+        let at = r.dropped_at.map_or(String::new(), |p| format!(", including a cell near {p:?} mm"));
+        let action = if matches!(physics, StudyPhysics::Heat { .. }) {
+            "join it to the cooled part or give it a temperature fix or convection surface"
+        } else {
+            "hold it or join it to the supported part"
+        };
+        format!("{} mm^3 of material is not connected to any fix and was dropped{at}; {action}", ink_lang::command::measured(r.dropped_volume))
+    })
+}
 
 impl SolvedStudy {
-    /// A static elastic study's metric that is a size of its fields, which are linear in its loads
-    /// (`Study::linear_in_worst`): its value and where. None: `metric` is not one.
+    /// A metric linear in the loads (`Study::linear_in_worst`), else None.
     pub(super) fn linear_value(&self, metric: &str) -> Option<Result<(f64, Option<V3>), String>> {
         let peak = |e: Result<crate::Extreme, String>| e.map(|e| (e.value, Some(e.at)));
         Some(match metric {
             "max-displacement" => peak(self.sol.max_nodal()),
             "max-stress" => peak(self.sol.max_cell_scalar()),
-            // With no cell of one material away from the supports, no value:
-            // the bound alone (`bound_band`).
+            // No single-material cell away from supports: the bound alone (`bound_band`).
             "min-safety-factor" => peak(self.min_safety_factor()).or_else(|why| self.safety_factor_between_reads(false).map(|b| (b.value, Some(b.at))).ok_or(why)),
             _ => return None,
         })
     }
 
-    /// Itself again, to set its solution's fields to other loads' (`Study::of_sums`): what it
-    /// found of a peak's surface is found again.
-    pub(super) fn copy(&self) -> SolvedStudy {
+    pub(super) fn with_solution(&self, sol: crate::Solution, mode_field: bool, reads: std::sync::Arc<Readings>) -> SolvedStudy {
         SolvedStudy {
-            sol: self.sol.clone(),
+            sol,
             physics: self.physics,
             yield_strength: self.yield_strength,
             yield_field: self.yield_field.clone(),
             stiffness: self.stiffness.clone(),
             symmetry: self.symmetry.clone(),
             alternate_low: self.alternate_low,
-            mode_field: self.mode_field,
+            mode_field,
             shape: self.shape,
             shape_field: self.shape_field.clone(),
-            surfaces: Default::default(),
-            crease: self.crease.clone(),
+            reads,
             judge: self.judge,
             inputs: self.inputs.clone(),
             moved: self.moved,
@@ -163,18 +172,62 @@ impl SolvedStudy {
         }
     }
 
-    /// A partial solve can be inspected, but cannot answer for the whole part.
+    /// For `Study::of_sums`: keeps the cell and shape readings, no metric.
+    pub(super) fn copy(&self) -> SolvedStudy {
+        let reads = std::sync::Arc::new(Readings {
+            corners: std::sync::Mutex::new(self.reads.corners.lock().expect("reads").clone()),
+            surfaces: std::sync::Mutex::new(self.reads.surfaces.lock().expect("reads").clone()),
+            measured: None,
+        });
+        self.with_solution(self.sol.clone(), self.mode_field, reads)
+    }
+
+    /// Destructured in full so a new field must be classed as asked or the solve's own.
+    fn asked(&self, metric: &str) -> Asked {
+        let SolvedStudy {
+            sol,
+            // In `Setup::key`.
+            physics: _,
+            yield_field: _,
+            stiffness: _,
+            shape_field: _,
+            // Read by no metric.
+            shape: _,
+            inputs: _,
+            reads: _,
+            yield_strength,
+            symmetry,
+            alternate_low,
+            mode_field,
+            judge,
+            moved,
+            fix_names,
+            margin,
+        } = self;
+        let r = &sol.report;
+        Asked {
+            metric: metric.to_string(),
+            numbers: [*yield_strength, *alternate_low, Some(*judge), Some(*margin)].map(|x| x.map(f64::to_bits)),
+            mode_field: *mode_field,
+            moved: *moved,
+            cuts: r.possible_cuts.len(),
+            names: [
+                fix_names.clone(),
+                symmetry.clone(),
+                r.applied.iter().map(|e| e.0.clone()).collect(),
+                r.reactions.iter().map(|e| e.0.clone()).collect(),
+                r.free_motions.iter().map(|e| e.0.clone()).collect(),
+            ],
+        }
+    }
+
+    pub(super) fn measured(&self, metric: &str) -> Option<Measured> {
+        let Some(kept) = &self.reads.measured else { return self.measure(metric) };
+        Readings::once(kept, self.asked(metric), || self.measure(metric))
+    }
+
     pub(crate) fn dropped_material(&self) -> Option<String> {
-        let r = &self.sol.report;
-        (r.dropped_cells > 0).then(|| {
-            let at = r.dropped_at.map_or(String::new(), |p| format!(", including a cell near {p:?} mm"));
-            let action = if matches!(self.physics, StudyPhysics::Heat { .. }) {
-                "join it to the cooled part or give it a temperature fix or convection surface"
-            } else {
-                "hold it or join it to the supported part"
-            };
-            format!("{} mm^3 of material is not connected to any fix and was dropped{at}; {action}", ink_lang::command::measured(r.dropped_volume))
-        })
+        dropped_material(&self.sol.report, self.physics)
     }
 
     pub(super) fn mode_hint(&self) -> &'static str {
@@ -203,38 +256,25 @@ impl SolvedStudy {
         }
     }
 
-    /// Where a peak stress at `at` lies on a surface: that surface's
-    /// tightest concave radius within a cell and a half (0 at a crease), and
-    /// the size of the leaf cell the peak is read in, `(radius, cell)`
-    /// (`surface_radius`, its steps a quarter to a sixteenth of the cell).
-    /// None where it lies inside the material, beyond a cell and a half of
-    /// any surface (an interface's peak, a section's). A claim's other grid
-    /// (`split_as`) surveys what the claim's own would, cells there `judge`
-    /// over its own as big: a coarser grid looking further found a sharp
-    /// corner its claim's grid did not, and sent the claim to grids 64
-    /// times finer. Its radius is judged against its own cells.
+    /// `(radius, cell)`: the tightest concave radius within 1.5 cells of a peak at `at` (0 at a
+    /// crease) and the leaf cell size there; None deeper inside. Searched at the claim's `judge`
+    /// cells: a coarser grid searching further once found a corner the claim's did not, and sent
+    /// the claim to grids 64x finer.
     pub fn peak_surface(&self, at: V3) -> Option<(f64, f64)> {
-        if let Some(&(_, s)) = self.surfaces.lock().expect("surfaces").iter().find(|(p, _)| *p == at) {
-            return s;
-        }
-        let h = self.sol.cell_size_at(at).unwrap_or(self.sol.h);
-        let seen = h * (self.judge / self.sol.h).min(1.0);
-        let (t, ctx) = &self.shape_field;
-        let s = crate::surface_radius(t, ctx, at, 1.5 * seen, seen / 8.0).map(|(_, r)| (r, h));
-        self.surfaces.lock().expect("surfaces").push((at, s));
-        s
+        Readings::once(&self.reads.surfaces, (at, self.judge), || {
+            let h = self.sol.cell_size_at(at).unwrap_or(self.sol.h);
+            let seen = h * (self.judge / self.sol.h).min(1.0);
+            let (t, ctx) = &self.shape_field;
+            crate::surface_radius(t, ctx, at, 1.5 * seen, seen / 8.0).map(|(_, r)| (r, h))
+        })
     }
 
-    /// Solve study `name` (cached by content, see `sim::run_study`).
     pub fn run(doc: &mut Doc, ctx: &Ctx, name: &str, opts: &RunOpts) -> R<SolvedStudy> {
         let (mut setup, physics, ys) = crate::study_setup(doc, ctx, name, opts.res, opts.tol)?;
         (setup.split_as, setup.both_ways) = (opts.split_as, opts.both_ways);
-        let mut sol = crate::solve_setup(doc, ctx, name, &setup)?;
-        // There is no geometric test for the intent of a zero-displacement
-        // roller on a flat cut. Check all admissible interpretations of the
-        // legacy syntax. A physical layer has thickness, so each change to
-        // a plane trace needs its own prestress. Declared mirrors need only
-        // the one static solution. Parallel cuts do not define a finite part.
+        let (mut sol, reads) = crate::solve_kept(doc, ctx, name, (&setup).into())?;
+        // No geometric test tells a roller on a flat cut from a symmetry cut: buckle every
+        // admissible reading, each with its own prestress.
         let candidates = &sol.report.possible_cuts;
         let mut alternate_low: Option<f64> = None;
         if !candidates.is_empty() && candidates.len() <= 3 && sol.report.buckle.is_some() {
@@ -257,14 +297,12 @@ impl SolvedStudy {
                         crate::Boundary::Support
                     };
                 }
-                // Two parallel cuts cannot both generate a finite part.
-                // Either one alone can still be a cut with a physical roller
-                // at the other end. Check both of those interpretations.
+                // Two parallel cuts bound no finite part; each alone still can.
                 if parallel {
                     continue;
                 }
                 let factor = match crate::solve_cached_checked(&setup, ctx) {
-                    Err(crate::SolveError::InvalidMirror(_)) => continue,
+                    Err(e) if e.is_invalid_mirror() => continue,
                     Ok(s) if s.valid().is_ok() && s.report.incomplete.is_empty() && s.report.dropped_cells == 0 => s.report.buckle.and_then(|b| b.answer()),
                     _ => None,
                 };
@@ -288,10 +326,12 @@ impl SolvedStudy {
         });
         let st = doc.form::<Study>(name).expect("a solved study exists");
         let shape = st.shape;
-        let inputs: Vec<NodeId> = crate::study_inputs(doc, name).into_iter().filter(|&f| f != shape).collect();
+        let support_margin = st.support_margin.unwrap_or(crate::SUPPORT_MARGIN_MM);
+        let moved = st.moved;
         let fix_names: Vec<String> = st.fixes.iter().map(|f| f.name.clone()).collect();
-        let margin = st.support_margin.unwrap_or(crate::SUPPORT_MARGIN_MM).max(2.0 * sol.h);
+        let margin = support_margin.max(2.0 * sol.h);
         let symmetry = st.fixes.iter().filter(|f| matches!(f.boundary, crate::Boundary::Mirror { .. })).map(|f| f.name.clone()).collect();
+        let inputs: Vec<NodeId> = crate::study_inputs(doc, name).into_iter().filter(|&f| f != shape).collect();
         let stiffness = [
             setup.coef_const.map_or_else(|| Stiffness::Field(setup.coef.clone(), ctx.clone()), Stiffness::Value),
             match (&setup.nu, setup.physics) {
@@ -302,6 +342,18 @@ impl SolvedStudy {
         ];
         let shape_field = (setup.shape.clone(), ctx.clone());
         let judge = opts.split_as.unwrap_or(sol.h);
+        if matches!(physics, StudyPhysics::Elastic { .. }) && sol.report.modes.is_empty() && sol.valid().is_ok() {
+            let within = crate::crease_margin(support_margin, judge);
+            let key = (judge.to_bits(), within.to_bits());
+            let corners = Readings::once(&reads.corners, key, || {
+                // Unclipped: `study_setup`'s 2h pad differs across ladder grids (no sharing)
+                // and is narrower than `Survey::inside`'s 4.5 judge probes.
+                let f = doc.g.untagged(shape);
+                let corner_shape = std::sync::Arc::new(crate::tape::Tape::new(&doc.g, f));
+                std::sync::Arc::new(crate::Corners::new(corner_shape, ctx.clone(), setup.strength.clone(), judge, within))
+            });
+            sol.attach(corners);
+        }
         Ok(SolvedStudy {
             sol,
             physics,
@@ -313,13 +365,125 @@ impl SolvedStudy {
             mode_field: false,
             shape,
             shape_field,
-            surfaces: Default::default(),
-            crease: Default::default(),
+            reads,
             judge,
             inputs,
-            moved: st.moved,
+            moved,
             fix_names,
             margin,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One solve asked three ways: `named` renames, `weak` yields at 100 MPa.
+    const TWINS: &str = "(import \"std\")
+(def part (min (move (box 24 8 8) 12 0 0) (move (box 8 8 24) 4 0 8)))
+(study a (shape part) (elastic (E 200000MPa) (nu 0.3) (yield 250MPa)) (fix root (- 19 z)) (load tip (force 0 0 -50N) (region (- 23 x))) (res 2))
+(study named (shape part) (elastic (E 200000MPa) (nu 0.3) (yield 250MPa)) (fix clamp (- 19 z)) (load push (force 0 0 -50N) (region (- 23 x))) (res 2))
+(study weak (shape part) (elastic (E 200000MPa) (nu 0.3) (yield 100MPa)) (fix root (- 19 z)) (load tip (force 0 0 -50N) (region (- 23 x))) (res 2))";
+    const STUDIES: [&str; 3] = ["a", "named", "weak"];
+
+    const METRICS: [&str; 5] = ["max-stress", "min-safety-factor", "max-displacement", "compliance", "min-buckling-factor"];
+
+    fn load() -> (Doc, Ctx) {
+        static REGISTRY: ink_lang::Registry = ink_lang::Registry::new(&[&crate::Sim]);
+        let doc = ink_lang::Doc::load_str_in(&REGISTRY, TWINS, "twins", std::path::Path::new("."), &[]).unwrap();
+        let ctx = doc.ctx(&[], 0.0).unwrap();
+        (doc, ctx)
+    }
+
+    fn said(m: Option<Measured>) -> String {
+        format!("{m:?}")
+    }
+
+    #[test]
+    fn what_is_read_of_a_solve_is_read_once_and_each_study_s_own_stays_its_own() {
+        let alone = |study: &str, metric: &str, opts: &RunOpts| {
+            let (mut doc, ctx) = load();
+            said(SolvedStudy::run(&mut doc, &ctx, study, opts).unwrap().metric(metric))
+        };
+        for opts in [RunOpts::default(), RunOpts { res: Some(4.0), split_as: Some(2.0), ..RunOpts::default() }] {
+            let (mut doc, ctx) = load();
+            let mut readings = Vec::new();
+            for round in 0..2 {
+                for study in STUDIES {
+                    for metric in METRICS {
+                        let run = SolvedStudy::run(&mut doc, &ctx, study, &opts).unwrap();
+                        assert_eq!(said(run.metric(metric)), alone(study, metric, &opts), "{study} {metric}, round {round}");
+                        readings.push(run.reads.clone());
+                    }
+                }
+            }
+            assert!(readings.iter().all(|r| std::sync::Arc::ptr_eq(r, &readings[0])));
+            let kept = &readings[0];
+            assert_eq!(kept.measured.as_ref().unwrap().lock().unwrap().len(), STUDIES.len() * METRICS.len());
+            assert!(kept.surfaces.lock().unwrap().len() <= 2);
+        }
+        let d = RunOpts::default();
+        let of = |study: &str, metric: &str| {
+            let (mut doc, ctx) = load();
+            SolvedStudy::run(&mut doc, &ctx, study, &d).unwrap().metric(metric).unwrap()
+        };
+        let (a, named, weak) = (of("a", "min-safety-factor"), of("named", "min-safety-factor"), of("weak", "min-safety-factor"));
+        assert!((a.value.clone().unwrap() / weak.value.clone().unwrap() - 2.5).abs() < 1e-9, "{a:?} {weak:?}");
+        let margin = |m: &Measured| m.excluded.iter().find(|e| e.key == "support-margin").unwrap().what.clone();
+        assert!(margin(&a).contains("'root'") && margin(&named).contains("'clamp'"), "{} | {}", margin(&a), margin(&named));
+        let (mut doc, ctx) = load();
+        let run = SolvedStudy::run(&mut doc, &ctx, "a", &d).unwrap();
+        assert!(run.metric("max-temperature-of-nothing").is_none() && run.metric("max-temperature-of-nothing").is_none());
+    }
+
+    #[test]
+    fn a_sum_leaves_out_the_corners_each_of_its_loads_passes_and_reads_what_all_surveyed_would() {
+        // Regression: a sum's lazy corner survey once stopped at the first load's corners.
+        const BAR: &str = "(import \"std\")
+(def part (min (box 20 6 6) (box 80 4 4)))
+(study left (shape part) (elastic (E 200000MPa) (nu 0.3) (yield 250MPa)) (fix hold (- (abs x) 1)) (load tip (force 0 0 -100N) (region (+ 39 x))) (res 1))
+(study right (shape part) (elastic (E 200000MPa) (nu 0.3) (yield 250MPa)) (fix hold (- (abs x) 1)) (load tip (force 0 0 -100N) (region (- 39 x))) (res 1))";
+        static REGISTRY: ink_lang::Registry = ink_lang::Registry::new(&[&crate::Sim]);
+        let mut doc = ink_lang::Doc::load_str_in(&REGISTRY, BAR, "bar", std::path::Path::new("."), &[]).unwrap();
+        let ctx = doc.ctx(&[], 0.0).unwrap();
+        let opts = RunOpts::default();
+        let (left, right) = (SolvedStudy::run(&mut doc, &ctx, "left", &opts).unwrap(), SolvedStudy::run(&mut doc, &ctx, "right", &opts).unwrap());
+        let corner = |s: &SolvedStudy| s.metric("max-stress").unwrap().excluded.iter().find(|e| e.key == "sharp-corners").and_then(|e| e.at);
+        assert!(corner(&left).is_some_and(|p| p[0] < 0.0) && corner(&right).is_some_and(|p| p[0] > 0.0), "{:?} {:?}", corner(&left), corner(&right));
+        let mut sum = left.copy();
+        assert!(sum.sol.set_sum(&[(1.0, &left.sol), (1.0, &right.sol)]));
+        let settled = |s: &SolvedStudy| (s.sol.max_cell_scalar().unwrap(), s.min_safety_factor().unwrap());
+        let read = [settled(&left), settled(&right), settled(&sum)];
+        assert!(corner(&sum).is_some());
+        for (s, (stress, factor)) in [&left, &right, &sum].into_iter().zip(read) {
+            s.sol.survey_every_corner();
+            let (all, all_factor) = settled(s);
+            assert!(
+                stress.value == all.value && stress.at == all.at && factor.value == all_factor.value,
+                "{} at {:?} against {} at {:?}",
+                stress.value,
+                stress.at,
+                all.value,
+                all.at
+            );
+        }
+        let mm = sum.sol.crease_margin().unwrap();
+        let peak = sum.sol.max_cell_scalar().unwrap();
+        assert!((peak.at[0].abs() - 10.0).abs() >= mm - sum.sol.h, "{peak:?} within {mm} mm of a step");
+    }
+
+    #[test]
+    fn a_run_whose_fields_are_set_again_keeps_no_metric() {
+        let (mut doc, ctx) = load();
+        let run = SolvedStudy::run(&mut doc, &ctx, "a", &RunOpts::default()).unwrap();
+        let once = run.metric("max-stress").unwrap().value.unwrap();
+        let mut sum = run.copy();
+        assert!(sum.reads.measured.is_none());
+        for k in [1.0, 2.0, 3.0] {
+            assert!(sum.sol.set_sum(&[(k, &run.sol)]));
+            let x = sum.metric("max-stress").unwrap().value.unwrap();
+            assert!((x / once - k).abs() < 1e-12, "{k}: {x} for {once}");
+        }
     }
 }

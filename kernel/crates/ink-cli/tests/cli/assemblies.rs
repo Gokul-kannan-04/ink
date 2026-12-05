@@ -1,8 +1,4 @@
-//! Assemblies through the command line: `check`'s answer (hidden
-//! constructions, undefined cases), analysis over all of space (bounded by a search that cannot miss
-//! material, not clipped to the window), contacts and relations, and std's
-//! gear meshes and their claims.
-
+use crate::commands::num as f;
 use crate::common::*;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -23,10 +19,6 @@ fn msg(d: &Value) -> &str {
     d["error"]["message"].as_str().unwrap_or("")
 }
 
-fn f(v: &Value) -> f64 {
-    v.as_f64().unwrap_or_else(|| panic!("not a number: {v}"))
-}
-
 fn nums(v: &Value) -> Vec<f64> {
     v.as_array().map_or(vec![], |a| a.iter().map(f).collect())
 }
@@ -35,19 +27,16 @@ fn strs(v: &Value) -> Vec<String> {
     v.as_array().map_or(vec![], |a| a.iter().map(|x| x.as_str().unwrap_or("?").to_string()).collect())
 }
 
-/// An answer's warnings containing `needle`.
 fn warnings(d: &Value, needle: &str) -> Vec<String> {
     strs(&d["warnings"]).into_iter().filter(|w| w.contains(needle)).collect()
 }
 
-/// `ink require ARGS`: each claim's verdict by the last part of its name.
 fn short(s: &Scratch, args: &[&str]) -> BTreeMap<String, String> {
     let mut a = vec!["require"];
     a.extend_from_slice(args);
     statuses(&run(s, &a)).into_iter().map(|(k, v)| (k.rsplit('/').next().unwrap().to_string(), v)).collect()
 }
 
-/// The claims of `ink require ARGS` that do not hold, by short name.
 fn failed(s: &Scratch, args: &[&str]) -> Vec<String> {
     short(s, args).into_iter().filter(|(_, v)| v != "holds").map(|(k, _)| k).collect()
 }
@@ -56,18 +45,13 @@ fn map<const N: usize>(kv: [(&str, &str); N]) -> BTreeMap<String, String> {
     kv.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
 }
 
-/// Each pair of an interfere answer, `A~B` by the parts' last names, and
-/// its verdict.
 fn pairs(d: &Value) -> BTreeMap<String, String> {
     d["pairs"].as_array().unwrap().iter().map(|p| (strs(&p["pair"]).iter().map(|q| q.rsplit('/').next().unwrap().to_string()).collect::<Vec<_>>().join("~"), verdict(p))).collect()
 }
 
-/// Each pair of an interfere answer by its full paths.
 fn full_pairs(d: &Value) -> BTreeMap<String, String> {
     d["pairs"].as_array().unwrap().iter().map(|p| (strs(&p["pair"]).join("~"), verdict(p))).collect()
 }
-
-// ---------------------------------------------------------------- check
 
 #[test]
 fn check_flags_a_construction_hidden_inside_another_not_a_narrow_groove() {
@@ -88,10 +72,6 @@ fn check_flags_a_construction_hidden_inside_another_not_a_narrow_groove() {
     assert!(w.is_empty(), "{w:?}");
 }
 
-/// A name never seen forming surface is reported as undecided, saying where
-/// it was sought and claiming no width for what it may form: a cube cubed
-/// has faces 10 mm across, but no point reaches its surface (its slope is
-/// 0 there), so the search sees nothing.
 #[test]
 #[ignore = "slow: owed for a change to check's unseen-name search"]
 fn check_says_where_it_sought_a_name_it_did_not_see_and_bounds_nothing() {
@@ -101,10 +81,6 @@ fn check_says_where_it_sought_a_name_it_did_not_see_and_bounds_nothing() {
     assert!(w.len() == 1 && w[0].contains("'cube'") && w[0].contains("where it was sought") && w[0].contains("cells") && !w[0].contains("narrower"), "{w:?}");
 }
 
-/// A moving body's names are judged over its whole motion: one that shapes
-/// the surface only away from the span's start (a displacement swung by
-/// (sin (* 360deg/s t)), 0 at t = 0 and 1/2) is seen, and one hidden at every
-/// moment is still proven hidden.
 #[test]
 fn check_judges_a_moving_bodys_names_over_its_motion() {
     let s = sc("swung");
@@ -121,10 +97,6 @@ fn check_judges_a_moving_bodys_names_over_its_motion() {
     assert!(w.len() == 1 && w[0].contains("'buried'"), "{w:?}");
 }
 
-/// Check weighs no published mass it need not, and keeps what it knows of
-/// those it does: an inner assembly's, measured because an outer mass
-/// reads its density, says it did not settle (an egg crate's volume, its
-/// cells 0.16 mm across).
 #[test]
 fn check_says_how_a_density_it_measured_settled() {
     let s = sc("unsettled");
@@ -140,8 +112,6 @@ fn check_says_how_a_density_it_measured_settled() {
     assert_eq!(root["met"], true, "{}", pretty(&root));
 }
 
-/// A void count stops at the call's time limit, as every search does
-/// (crate::stop), and says that is what left it undecided.
 #[test]
 fn a_void_count_stops_at_the_calls_time_limit() {
     let s = sc("voids-deadline");
@@ -157,10 +127,6 @@ fn a_void_count_stops_at_the_calls_time_limit() {
     assert!(d["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("time limit passed")), "{}", pretty(&d));
 }
 
-/// A void count its budget stops says so, with the sizes of the cells it
-/// left, and that a finer res will not help (a hole flush with the void's
-/// ceiling, its height read as (z + 3 y) - 3 y: f = 0 across its mouth,
-/// which no res decides).
 #[test]
 #[ignore = "slow: owed for a change to the void count, its budget or its warnings"]
 fn a_void_count_its_budget_stops_says_so() {
@@ -176,16 +142,11 @@ fn a_void_count_its_budget_stops_says_so() {
 
 #[test]
 fn undefined_cases_are_reported_by_check_and_by_eval_by_row() {
-    // A ratio whose denominator is 0 wherever x <= 0 gives 0 there; only
-    // cases the value depends on count (a guarded or losing branch is not
-    // reported).
     let s = sc("undefined");
     let m = s.model("undefined.ink", "(import \"std\")\n(body b (shape (max (box 12 12 12) (+ (box 10 10 10) (tag ratio (/ y (max x 0)))))))\n");
     let w = warnings(&run(&s, &["check", &m]), "division by zero");
     assert!(w.len() == 1 && w[0].contains("'ratio'"), "{w:?}");
     let pts = "[[0,1,0],[1,1,0]]";
-    // Picked keys keep it: a value that passed through an undefined case
-    // says so however little is asked for, by row.
     let t = &run(&s, &["eval", &m, "--points", pts, "--keys", "value"])["targets"][0]["results"];
     let und = t["undefined"].as_array().cloned().unwrap_or_default();
     assert!(
@@ -201,7 +162,6 @@ fn undefined_cases_are_reported_by_check_and_by_eval_by_row() {
 
 #[test]
 fn a_rotation_axis_zero_within_a_tolerance_band_is_refused_and_warned_of() {
-    // The rule: crates/ink/tests/facade/geometry.rs a_direction_without_a_length_is_refused.
     let s = sc("zero-axis");
     let m = s.model(
         "zero-axis.ink",
@@ -212,8 +172,6 @@ fn a_rotation_axis_zero_within_a_tolerance_band_is_refused_and_warned_of() {
     let e = refused(&s, &["require", &m]);
     assert!(w.len() == 1 && msg(&e).contains("(assembly root ...)"), "{w:?}\n{}", pretty(&e));
 }
-
-// ------------------------------------------ joints, contacts, relations
 
 #[test]
 fn check_lists_a_joint_and_a_limits_witness_gives_the_drive_and_limits() {
@@ -236,7 +194,6 @@ fn check_lists_a_joint_and_a_limits_witness_gives_the_drive_and_limits() {
         "{}",
         pretty(j)
     );
-    // The witness says the drive and limits there, not the margin alone.
     let w = s.model("joint-t.ink", "(import \"std\")\n(body car (shape (box 2 4 6)))\n(assembly root (instance c car (at (move 0 0 0)) (turn z (* 40deg/s t)) (limits -10 30)))\n");
     let a = &run(&s, &["require", &w, "--t-span", "0:1"])["requirements"][0];
     let tm = &a["terms"];
@@ -249,8 +206,6 @@ fn check_lists_a_joint_and_a_limits_witness_gives_the_drive_and_limits() {
 
 #[test]
 fn an_imported_assemblys_params_are_listed_and_its_limits_are_the_driving_files_claims() {
-    // Listed with the values each was built with, and its joints' claims
-    // stated where it is driven.
     let s = sc("driven");
     s.model(
         "motor.ink",
@@ -275,8 +230,6 @@ fn an_imported_assemblys_params_are_listed_and_its_limits_are_the_driving_files_
 
 #[test]
 fn a_contact_zone_excuses_the_thread_not_the_head() {
-    // A contact zone excuses the thread in the nut, not the head's 5 mm
-    // clash with the plate.
     let s = sc("contact");
     let parts = "(import \"std\")\n(body screw (shape (min (tag thread (move (cylinder-z 5 30) 0 0 15)) (move (cylinder-z 8 5) 0 0 -2.5))))\n\
         (body nut (shape (subtract (box 16 16 8) (cylinder-z 4.2 20))))\n(body plate (shape (subtract (box 40 40 10) (cylinder-z 5.5 20))))\n\
@@ -288,10 +241,6 @@ fn a_contact_zone_excuses_the_thread_not_the_head() {
     assert!(st["s~n"] != "fails" && st["s~p"] == "fails" && d["overlapping_pairs"] == 1, "{st:?}");
 }
 
-/// Two blocks overlapping 3 mm, their contact declared by the assemblies
-/// placing them: `root` for `carried` (turned and moved), `mid` for `p`
-/// (tilted), and `root` again for `m/p` through `mid`'s placement. A zone
-/// placed anywhere but where its ends are misses the overlap.
 pub const ANCESTOR_CONTACT: &str = "(import \"std\")\n(body block (shape (box 10 10 10)))\n\
     (assembly pair (instance a block) (instance b block (at (move 7 0 0))))\n\
     (assembly mid (instance p pair (at (rot-x 10))) (instance q pair (at (move 0 50 0))) (contact p/a p/b (box 20 20 20)))\n\
@@ -300,9 +249,6 @@ pub const ANCESTOR_CONTACT: &str = "(import \"std\")\n(body block (shape (box 10
 
 #[test]
 fn a_contact_declared_above_a_target_holds_for_it() {
-    // Every pair is excused by the contact a parent declares, whichever
-    // assembly the target names: narrowing it narrows the pairs, not the
-    // contacts between them.
     let s = sc("ancestor-contact");
     let w = s.model("ancestor-contact.ink", ANCESTOR_CONTACT);
     let whole = run(&s, &["interfere", &w]);
@@ -311,21 +257,16 @@ fn a_contact_declared_above_a_target_holds_for_it() {
     for (target, n) in [("root/carried", 1), ("root/m", 2), ("root/m/p", 1), ("root/m/q", 1)] {
         let d = run(&s, &["interfere", &w, "--target", target]);
         assert!(d["overlapping_pairs"] == 0 && d["pairs"].as_array().unwrap().len() == n && zoned(&d), "{target}: {}", pretty(&d));
-        // The same pairs, by the same paths, as the whole root's.
         for (k, v) in full_pairs(&d) {
             assert_eq!(full_pairs(&whole).get(&k), Some(&v), "{target}: {k}");
         }
     }
-    // Asked by its definition's name, the pair has no parent: its clash is
-    // its own.
     let d = run(&s, &["interfere", &w, "--target", "pair"]);
     assert!(d["overlapping_pairs"] == 1, "{}", pretty(&d));
 }
 
 #[test]
 fn interfere_without_a_root_is_refused_once_an_assembly_places_a_body() {
-    // Unplaced, every body sits at its own origin: refused, own or imported.
-    // Bodies alone, or beside a library of frames, are checked as written.
     let s = sc("no-root");
     let bodies = "(import \"std\")\n(body a (shape (box 1 1 1)))\n(body b (shape (move (box 1 1 1) 5 0 0)))\n";
     let pair = s.model("pair.ink", &format!("{bodies}(assembly pair (instance a a) (instance b b))\n"));
@@ -341,8 +282,6 @@ fn interfere_without_a_root_is_refused_once_an_assembly_places_a_body() {
 
 #[test]
 fn checks_survey_plans_only_what_interfere_would_check() {
-    // What interfere asks at one moment: pair's, placed, not its bodies
-    // unplaced; fit's, not its template's at the defaults.
     let s = sc("no-root-survey");
     let bodies = "(import \"std\")\n(body a (shape (box 1 1 1)))\n(body b (shape (move (box 1 1 1) (/ t 1s) 0 0)))\n";
     for (asm, said) in [
@@ -356,16 +295,12 @@ fn checks_survey_plans_only_what_interfere_would_check() {
 
 #[test]
 fn a_contact_zone_not_proven_bounded_is_an_error() {
-    // It would hide every clash.
     let s = sc("contact-open");
     let parts = "(import \"std\")\n(body b (shape (box 1 1 1)))\n(assembly root (instance a b) (instance b b) (contact a b ";
     for (i, zone) in ["-1", "(- z 2)"].into_iter().enumerate() {
         let e = refused(&s, &["interfere", &s.model(&format!("open-{i}.ink"), &format!("{parts}{zone}))\n"))]);
         assert!(msg(&e).contains("not proven bounded"), "{zone}: {}", pretty(&e));
     }
-    // Bounded at the nominal values, but everything (or open in x) over part
-    // of a param band or time span (else it would prove two coincident boxes
-    // apart).
     let two = "(import \"std\")\n(param p 1 (tol -1 0))\n(body b (shape (box 1 1 1)))\n(assembly root (instance a b) (instance b b) (contact a b ";
     let cases: [(&str, &str, &[&str]); 4] = [
         ("param", "(select (- p .5) -1 (box 2 2 2))", &[][..]),
@@ -382,8 +317,6 @@ fn a_contact_zone_not_proven_bounded_is_an_error() {
     }
 }
 
-/// A pinion and wheel placed in mesh by mesh-turn and mesh-distance, the
-/// assembly left open for a relate clause.
 const GEARS: &str = "(import \"std\")\n(param gap 0)\n(param lift 0)\n(param tilt 0)\n(param hub 4)\n(param turn 0)\n(param phase 0)\n\
     (fn gear (n mo h) (subtract (extrude-z (involute-gear-2d n mo 20 0.1) 0 h) (cylinder-z 2 20)))\n\
     (body pinion (shape (min (gear 15 1 8) (cylinder-z hub 30))))\n(body wheel (shape (gear 45 1 8)))\n\
@@ -396,9 +329,6 @@ fn related() -> String {
 
 #[test]
 fn a_related_gear_pairs_teeth_are_checked_not_zoned() {
-    // std's gear-mesh has no zone (gears proven, not trusted), so the teeth
-    // are checked with the rest of the pair. The wheel is in phase at the
-    // moment checked; half a pitch off, its teeth clash.
     let s = sc("mesh");
     let m = s.model("mesh.ink", &related());
     let d = run(&s, &["interfere", &m, "--param", "turn=7"]);
@@ -414,13 +344,11 @@ fn a_related_gear_pairs_teeth_are_checked_not_zoned() {
         pretty(&d["pairs"])
     );
     for extra in [&["--param", "phase=4"][..], &["--param", "hub=9"]] {
-        // Out of phase the teeth clash; a hub clashing outside the mesh is still found.
         let mut a = vec!["interfere", m.as_str(), "--param", "turn=7"];
         a.extend_from_slice(extra);
         let d = run(&s, &a);
         assert!(d["overlapping_pairs"] == 1 && verdict(&d["pairs"][0]) == "fails", "{extra:?}: {}", pretty(&d["pairs"]));
     }
-    // mesh-turn phases the wheel: unrelated, the teeth hold, and half a pitch off they clash.
     let free = s.model("mesh-free.ink", &format!("{GEARS})\n"));
     let d: Vec<Value> = [&[][..], &["--param", "phase=4"]]
         .iter()
@@ -441,8 +369,6 @@ fn gear_mesh_claims_fail_too_close_tilted_or_past_tip_clearance() {
     assert!(r.len() == 3 && r.values().all(|v| v == "holds"), "{r:?}");
     assert_eq!(failed(&s, &[&m, "--param", "gap=-0.6"]), ["centre-distance"], "0.6 mm too close");
     assert_eq!(failed(&s, &[&m, "--param", "tilt=1"]), ["parallel-axes"], "tilted 1 degree, past what the backlash allows");
-    // With teeth and module alone the backlash is unknown: the gears are
-    // within the quarter module of tip clearance.
     let plain = s.model("mesh-plain.ink", &format!("{GEARS}\n  (relate p w (gear-mesh 15 45 1)))\n"));
     let r: Vec<String> = ["0", "0.2", "-0.2", "0.3"].iter().map(|g| short(&s, &[&plain, "--param", &format!("gap={g}")])["centre-distance"].clone()).collect();
     assert_eq!(r, ["holds", "holds", "holds", "fails"]);
@@ -450,14 +376,6 @@ fn gear_mesh_claims_fail_too_close_tilted_or_past_tip_clearance() {
 
 #[test]
 fn a_planetary_stage_is_related_by_gear_mesh_over_the_motion_ring_included() {
-    // Three planets on a carrier turning a full turn, the sun 4 times as
-    // fast, the ring (-36: an internal gear) fixed, each planet phased by
-    // mesh-turn. Each planet meshes with the sun and with the ring (its
-    // centre the difference, 12 mm), every claim proven over t. A planet
-    // whose orbit falls through the sun's axis (fall=2: at t = 0.5) has no
-    // direction across the axes there, and the load says when. The planet
-    // in its ring turns clear of it, and turned off where mesh-turn puts
-    // it, interfere finds the clash.
     let s = sc("planetary");
     let m = s.model(
         "planetary.ink",
@@ -473,8 +391,8 @@ fn a_planetary_stage_is_related_by_gear_mesh_over_the_motion_ring_included() {
          \x20   (relate p$i ring (gear-mesh 12 -36 1 20 0.1))))\n",
     );
     let d = run(&s, &["require", &m]);
-    let held: Vec<_> = d["requirements"].as_array().unwrap().iter().filter(|a| a["status"] == "holds" && a["name"].as_str().unwrap().starts_with("relate:root/")).collect();
-    assert!(d["all_proven"] == true && held.len() == 18, "{}", pretty(&d));
+    let held = d["requirements"].as_array().unwrap().iter().filter(|a| a["status"] == "holds" && a["name"].as_str().unwrap().starts_with("relate:root/")).count();
+    assert!(d["all_proven"] == true && held == 18, "{}", pretty(&d));
     let e = refused(&s, &["require", &m, "--param", "fall=2"]);
     assert!(msg(&e).contains("(unit across)") && msg(&e).contains("zero length at t = 0.5"), "{}", pretty(&e));
     let pr = s.model(
@@ -494,9 +412,6 @@ fn a_planetary_stage_is_related_by_gear_mesh_over_the_motion_ring_included() {
 
 #[test]
 fn assemblies_built_with_different_relations_are_built_apart() {
-    // An assembly taking a relation as its argument is built once per
-    // relation: one claiming 0 == 0 holds, one claiming 1 == 0 fails (the
-    // two are not one cached build).
     let s = sc("relation-cache");
     let m = s.model(
         "relation-cache.ink",
@@ -511,11 +426,6 @@ fn assemblies_built_with_different_relations_are_built_apart() {
 
 #[test]
 fn a_gear_mesh_holds_each_gear_to_the_numbers_its_body_declares() {
-    // 20:40 module 1 gears at their 30 mm centres, related as 10:20 module
-    // 2 (also 30 mm): bodies that declare their numbers fail where they
-    // differ, each with its value and the mesh's; related as built, all
-    // hold. Bodies declaring nothing are held to nothing but the
-    // placement (interfere's over the motion).
     let s = sc("mesh-declared");
     let m = |attrs: (&str, &str), kind: &str| {
         format!(
@@ -534,12 +444,7 @@ fn a_gear_mesh_holds_each_gear_to_the_numbers_its_body_declares() {
     assert!(f(&at["terms"]["a-teeth"]) == 20.0 && f(&at["terms"]["lo"]) == 10.0, "{}", pretty(&at));
     let right = s.model("right.ink", &m(declared, "(gear-mesh 20 40 1 20 0.2)"));
     assert_eq!(failed(&s, &[&right]), Vec::<String>::new());
-    // A param's value reads as a number does; the wheel's module 1.5 is
-    // not the mesh's.
     assert_eq!(failed(&s, &[&right, "--param", "mb=1.5"]), ["b-module"]);
-    // An end declares one gear, whole and exactly so; any other
-    // declaration is refused, never left unchecked: a cluster's list, a
-    // number by itself, a gear of another shape.
     for (attr, says) in [
         (" (attr gears (vec (vec 27 1 20) (vec 40 1 20)))", "'gears' is not how this end declares"),
         (" (attr centre-teeth 30)", "'centre-teeth' is not how this end declares"),
@@ -553,14 +458,10 @@ fn a_gear_mesh_holds_each_gear_to_the_numbers_its_body_declares() {
         let e = refused(&s, &["require", &s.model("odd.ink", &m((" (attr gear (vec 20 1 20))", attr), "(gear-mesh 20 40 1 20 0.2)"))]);
         assert!(msg(&e).contains(says), "{attr}: {}", pretty(&e));
     }
-    // No ring meshes another ring, nor a pinion as large as itself.
     for (kind, says) in [("(gear-mesh -36 -12 1 20 0.2)", "two rings do not mesh"), ("(gear-mesh 40 -20 1 20 0.2)", "a ring meshes only a pinion of fewer teeth")] {
         let e = refused(&s, &["require", &s.model("rings.ink", &m(("", ""), kind))]);
         assert!(msg(&e).contains(says), "{kind}: {}", pretty(&e));
     }
-    // An end is the gear's body: an assembly's attributes are no one
-    // shape's (its declared 20T could lie anywhere), so it is refused, and
-    // the mesh names its gear by its path, which holds.
     let compound = |end: &str| {
         format!(
             "(import \"std\")\n(fn gear (n z0) (extrude-z (involute-gear-2d n 1 20 0.1) z0 (+ z0 8)))\n\
@@ -576,9 +477,6 @@ fn a_gear_mesh_holds_each_gear_to_the_numbers_its_body_declares() {
     let bare = s.model("bare.ink", &m(("", ""), "(gear-mesh 10 20 2 20 0.2)"));
     let r = short(&s, &[&bare]);
     assert!(r.len() == 3 && r.values().all(|v| v == "holds"), "nothing declared, nothing checked of the teeth: {r:?}");
-    // A toleranced param read at load is one number there: a run ranging
-    // it refuses the claims; an attribute of x read as a number is an error, and one the kind does not read
-    // (a colour painted by x, a catalog part's) stops nothing.
     let ranged = s.model("ranged.ink", &m(declared, "(gear-mesh 20 40 1 20 0.2)").replace("(param mb 1)", "(param mb 1 (tol -0.1 0.1))"));
     let d = run(&s, &["require", &ranged]);
     let bm = claim(&d, "b-module").unwrap();
@@ -592,9 +490,6 @@ fn a_gear_mesh_holds_each_gear_to_the_numbers_its_body_declares() {
 
 #[test]
 fn a_gear_on_a_datum_turned_half_round_has_exactly_parallel_axes() {
-    // Met face to face with a datum turned (rot-x 180): its axis is the
-    // wheel's to rounding, so parallel-axes with no backlash holds (not
-    // 1.2e-16 off, sin(pi), failing).
     let s = sc("mesh-flipped");
     let m = s.model(
         "mesh-flipped.ink",
@@ -621,8 +516,6 @@ fn check_lists_a_relation_and_refuses_clauses_and_zones_it_cannot_take() {
         "{}",
         pretty(a)
     );
-    // A relation is a zone, claims and data: a point probe is an assert's
-    // (subset (probe ...) shape), not a clause of a kind.
     let e = refused(
         &s,
         &[
@@ -647,7 +540,6 @@ fn check_lists_a_relation_and_refuses_clauses_and_zones_it_cannot_take() {
         ],
     );
     assert!(msg(&e).contains("not proven bounded"), "a relation's zone, as a contact's: {}", pretty(&e));
-    // An empty assembly's shape is the empty shape.
     let d = run(
         &s,
         &[
@@ -664,8 +556,6 @@ fn check_lists_a_relation_and_refuses_clauses_and_zones_it_cannot_take() {
 
 #[test]
 fn a_zone_equal_to_another_items_field_leaves_that_items_pair_alone() {
-    // The pair moved by a joint takes each body from its own instance, not
-    // from a map by field (which proves a/c, apart by nothing, with the b/c zone).
     let s = sc("zone-alias");
     let d = run(
         &s,
@@ -682,14 +572,6 @@ fn a_zone_equal_to_another_items_field_leaves_that_items_pair_alone() {
     assert!(d["overlapping_pairs"] == 1 && verdict(&d["pairs"][0]) == "fails", "{}", pretty(&d["pairs"]));
 }
 
-// ----------------------------------------- analysis covers all of space
-//
-// A shape is bounded by a search that cannot miss material (query::extent),
-// and one that is not proven bounded is examined in the window, its results
-// that need all of it unknown. Clipping to the window would give false
-// proofs and false disproofs on these models.
-
-/// Spheres at the origin and 1000 mm out, in bodies and an instance.
 const FAR: &str = "(import \"std\")\n(body a (shape (min (sphere 1) (move (sphere 1) 1000 0 0))))\n\
     (body b (shape (min (move (sphere 1) 10 0 0) (move (sphere 1) 1003 0 0))))\n\
     (body unit (shape (sphere 1)))\n(assembly root (instance far unit (at (move 1000 0 0))))\n\
@@ -701,9 +583,6 @@ fn distance_finds_pieces_far_outside_the_window_and_a_press_fit_overlaps() {
     let far = s.model("beyond.ink", FAR);
     let d = &run(&s, &["distance", &far, "--a", "a", "--b", "b", "--res", "0.1"])["distance"];
     assert!(0.85 < f(&d["lower_proven"]) && f(&d["lower_proven"]) <= 1.0 + 1e-9 && f(&d["upper_witness"]) >= 1.0 - 1e-6, "gap 1: {}", pretty(d));
-    // A witness needs no accuracy: a 0.04 press fit (under the 0.05) has
-    // points inside both, so it overlaps; faces that only touch do not
-    // (no point is inside both: the bounds split at the face).
     let press = s.model(
         "press.ink",
         "(import \"std\")\n(body a (shape (box 2 2 2)))\n(body b (shape (move (box 2 2 2) 1.96 0 0)))\n\
@@ -713,11 +592,6 @@ fn distance_finds_pieces_far_outside_the_window_and_a_press_fit_overlaps() {
     assert_eq!(o, [Value::Bool(true), Value::Bool(false)]);
 }
 
-/// A robot arm's rear fork, six turn joints out (demos/assembly's arm at
-/// t 4.3125), against a wall: the distance's search halves a box to its
-/// finest undecided, and the seek that ends it there finds a closer pair,
-/// so the search goes on at the nearer distance. It panicked on halving
-/// that stuck box; now it answers, the box undecided.
 const STUCK: &str = r#"(import "std")
 (body fork (shape (min (move (extrude-z (rounded-rect-2d 45 10 2) -38 -35.2) 22.5 0 0) (emax (slab-x 33 45) (slab-y -5 5) (slab-z -38 9.2)))))
 (body wall (shape (move (box 6 150 52) 0 0 26)))
@@ -757,27 +631,21 @@ fn shapes_far_outside_the_window_have_bounds_volume_and_claims() {
     let ball = 4.0 * std::f64::consts::PI / 3.0;
     assert!((f(&v["estimate"]) / ball - 1.0).abs() < 0.02, "an instance placed far out: {}", pretty(v));
     assert_eq!(short(&s, &[&far]), map([("gone", "fails"), ("near", "fails")]));
-    // A sphere at x = 1000 has volume and overlaps itself; at a coarse
-    // --res too, not unknown.
     let clipped = s.model(
         "clipped.ink",
         "(import \"std\")\n(body far (shape (move (sphere 2) 1000 0 0)))\n\
         (require volume-positive (volume (shape-of far) > 32))\n(require self-overlap (overlaps (shape-of far) (shape-of far)))\n",
     );
-    // Its volume is proven over 32 by its bounds (33.5); on 2 mm cells they reach under 32, and it is
-    // not settled, not decided by its estimate.
     assert_eq!(short(&s, &[&clipped]), map([("self-overlap", "holds"), ("volume-positive", "holds")]));
     assert_eq!(short(&s, &[&clipped, "--res", "2"]), map([("self-overlap", "holds"), ("volume-positive", "unknown")]), "at --res 2");
     let d = &run(&s, &["bounds", &clipped])["targets"][0];
     assert!((f(&d["min"][0]) - 998.0).abs() < 0.2 && (f(&d["max"][0]) - 1002.0).abs() < 0.2, "were empty: {}", pretty(d));
-    // A witness and a volume inside the window stand.
     let wit = s.model("witness.ink", "(import \"std\")\n(def f (min (sphere 1) (move (sphere 1) 1000 0 0)))\n(require self (overlaps f f))\n(require lower (volume f > 0.01))\n");
     assert_eq!(short(&s, &[&wit, "--res", "0.5"]), map([("lower", "holds"), ("self", "holds")]));
 }
 
 #[test]
 fn a_part_moving_out_of_the_window_still_overlaps_itself() {
-    // It failed at t = 0.75.
     let s = sc("moving");
     let m = s.model(
         "time.ink",
@@ -790,8 +658,6 @@ fn a_part_moving_out_of_the_window_still_overlaps_itself() {
 
 #[test]
 fn interferes_boxes_hold_pieces_far_outside_the_window() {
-    // Both boxes include the shared sphere at x = 1000: the pair overlaps,
-    // and is not dismissed as apart by its bounding boxes.
     let s = sc("broad");
     let m = s.model(
         "broad.ink",
@@ -802,8 +668,6 @@ fn interferes_boxes_hold_pieces_far_outside_the_window() {
     assert!(d["overlapping_pairs"] == 1 && d["pairs_apart_by_bounding_boxes"] == 0, "{}", pretty(&d));
 }
 
-/// An overlap's depth is how deep the overlap goes, not how deep its first point found lies: two blocks
-/// overlapping 2.5 mm are 1.25 mm deep at its middle (read 0.94 when its first point was).
 #[test]
 fn an_overlaps_depth_is_its_middles() {
     let s = sc("overlap-depth");
@@ -828,8 +692,6 @@ fn a_body_modelled_outside_the_window_and_placed_in_it_is_analysed_without_warni
 
 #[test]
 fn instances_turned_by_t_are_analysed_once_in_the_bodys_frame() {
-    // Each query analyses the body once in its own frame and moves the
-    // answer, which still holds the true value.
     let s = sc("turned");
     let inst: String = (0..3).map(|k| format!(" (instance b{k} block (at (rot-z (* {} (/ t 1s))) (move {} 0 0)))", 37 * k + 11, 10 * k)).collect();
     let m = s.model("turned.ink", &format!("(import \"std\")\n(body block (shape (box 2 4 6)) (attr material \"steel\"))\n(assembly root{inst})\n"));
@@ -854,8 +716,6 @@ fn instances_turned_by_t_are_analysed_once_in_the_bodys_frame() {
     assert!(d["instances"] == 3 && d["distinct_meshes"] == 1, "one mesh: {} {}", d["instances"], d["distinct_meshes"]);
 }
 
-/// A tiny axis has the same direction as a unit axis. Mass and mesh
-/// are measured in both the instance and its explicit world field.
 #[test]
 fn an_axial_turn_preserves_mass_and_mesh_even_when_its_squared_axis_underflows() {
     let s = sc("tiny-axis");
@@ -879,7 +739,6 @@ fn an_axial_turn_preserves_mass_and_mesh_even_when_its_squared_axis_underflows()
 
 #[test]
 fn number_claims_are_not_shapes() {
-    // Each holds, -1 < 0 included: a number is no shape.
     let s = sc("scalar");
     let m = s.model("scalar.ink", "(require negative (value -1 < 0))\n(require zero (value 0 < 1))\n(require positive (value 1 < 2))\n");
     let r = short(&s, &[&m]);
@@ -888,7 +747,6 @@ fn number_claims_are_not_shapes() {
 
 #[test]
 fn an_unbounded_shape_is_examined_in_the_window_and_what_needs_all_of_it_is_unknown() {
-    // A half-space: witnesses stand, emptiness and volumes are unknown.
     let s = sc("half");
     let half = s.model(
         "half.ink",
@@ -902,11 +760,6 @@ fn an_unbounded_shape_is_examined_in_the_window_and_what_needs_all_of_it_is_unkn
     assert!(!w.is_empty(), "check warns about a body not proven bounded");
 }
 
-/// A bevel gear's teeth cut by their back face, turned off the origin in
-/// an assembly: far out their angle about an axis off the origin is
-/// settled only where that offset fades, beyond ink's range. Its box is not
-/// walked out past the range (useless to every answer, so the claim
-/// unknown): the claim is decided.
 #[test]
 fn a_shape_settled_far_out_only_beyond_inks_range_is_not_boxed_beyond_it() {
     let s = sc("bevel-far");
@@ -941,13 +794,9 @@ fn interfere_checks_an_unbounded_body_against_every_other() {
         "{}",
         pretty(&d)
     );
-    // Two half-spaces overlap without bound: no volume.
     let halves = s.model("halves.ink", "(body half (shape x))\n(assembly root (instance a half) (instance b half))\n");
     let p = &run(&s, &["interfere", &halves, "--res", "1"])["pairs"][0];
     assert!(verdict(p) == "fails" && p["overlap_volume"]["estimate"].is_null(), "{}", pretty(p));
-    // Two unbounded items whose intersection is bounded, or empty: settled.
-    // (Two models: a and b against rod and cap would be pairs whose
-    // unbounded overlap volumes are measured over the whole window.)
     let apart = s.model("apart.ink", "(body a (shape (+ x 1)))\n(body b (shape (- 1 x)))\n(assembly root (instance a a) (instance b b))\n");
     let capped = s.model(
         "capped.ink",
@@ -961,8 +810,6 @@ fn interfere_checks_an_unbounded_body_against_every_other() {
 
 #[test]
 fn interfere_asks_to_a_claims_accuracy_and_samples_overlap_volume_every_accuracy() {
-    // 0.05 mm, not 1/20,000 of the window (0.0002 in a 4 mm one, which this
-    // 0.025-deep overlap would fail).
     let s = sc("interfere-accuracy");
     let d = run(
         &s,
@@ -976,9 +823,6 @@ fn interfere_asks_to_a_claims_accuracy_and_samples_overlap_volume_every_accuracy
         ],
     );
     assert!(d["accuracy"] == 0.05 && verdict(&d["pairs"][0]) == "holds", "{}", pretty(&d));
-    // A failing pair's overlap volume is sampled every accuracy, not at the
-    // proof's cells: it stops where it finds a witness, here a 12.8 mm cell,
-    // whose samples read these plates' 0.3 mm overlap (750 mm3) as 5812.
     let p = run(
         &s,
         &[
@@ -993,8 +837,6 @@ fn interfere_asks_to_a_claims_accuracy_and_samples_overlap_volume_every_accuracy
         .clone();
     let v = &p["overlap_volume"];
     assert!(verdict(&p) == "fails" && (f(&v["estimate"]) - 750.0).abs() <= 15.0, "{}", pretty(&p));
-    // Asked in a shared frame (two bodies turned alike, one moved 4.7 mm
-    // along z): 40 x 40 x (5 - 4.7 cos 30 deg) mm.
     let p = run(
         &s,
         &[
@@ -1021,26 +863,16 @@ fn a_field_never_negative_is_empty_even_where_it_is_zero() {
 
 #[test]
 fn seated_faces_hold_to_the_accuracy_at_cells_its_size_sets() {
-    // A small cube seated on a part is proven to the accuracy (it overlaps
-    // nowhere deeper), at cells its own size sets; a finer --res is a size
-    // the search may reach, not cells it must use.
     let s = sc("seat");
     let seat = s.model("seat.ink", "(import \"std\")\n(def f (max (box 2 2 2) (move (box 0.03 0.03 0.03) 1.015 0 0)))\n(require seated (empty f) (accuracy 0.01))\n");
     let a = run(&s, &["require", &seat])["requirements"][0].clone();
     let b = run(&s, &["require", &seat, "--res", "2e-4"])["requirements"][0].clone();
     assert!(a["accuracy"] == 0.01 && b["res_given"] == 2e-4 && verdict(&a) == "holds" && verdict(&b) == "holds", "{}\n{}", pretty(&a), pretty(&b));
-    // Faces seated by design are proven to the model's accuracy (0.05 mm in
-    // the default window), at cells no finer than half of it.
     let flush = s.model("flush.ink", "(import \"std\")\n(def f (max (box 20 20 20) (move (box 10 10 10) 15 0 0)))\n(require seated (empty f))\n");
     let a = &run(&s, &["require", &flush])["requirements"][0];
     assert!(verdict(a) == "holds" && a["accuracy"] == 0.05 && f(&a["res"]) >= 0.025, "{}", pretty(a));
 }
 
-// ------------------------------------------------------------ gear meshes
-
-/// Two gears 0.08 mm apart (each tooth thinned 0.0851 at the pitch circle,
-/// the pair centred: 0.0851 cos 20 between the flanks); the assembly left
-/// open.
 const APART: &str = "(import \"std\")\n\
     (fn gear (n) (subtract (extrude-z (involute-gear-2d n 1 20 0.0851) 0 8) (cylinder-z 2 20)))\n\
     (body pinion (shape (gear 15)))\n(body wheel (shape (gear 45)))\n\
@@ -1048,14 +880,12 @@ const APART: &str = "(import \"std\")\n\
 
 #[test]
 fn a_mesh_holds_its_gears_whatever_their_backlash() {
-    // In mesh, the mesh's claims hold.
     let s = sc("mesh-apart");
     let held = s.model("mesh-held.ink", &format!("{APART}\n  (relate p w (gear-mesh 15 45 1 20 0.1702)))\n"));
     let r = short(&s, &[&held]);
     assert!(!r.is_empty() && r.values().all(|v| v == "holds"), "{r:?}");
 }
 
-/// A wheel whose axis is its x (converted CAD), turned onto the pinion's.
 const TURNED: &str = "(import \"std\")\n(fn gear (n) (subtract (extrude-z (involute-gear-2d n 1 20 0.1) 0 8) (cylinder-z 2 20)))\n\
     (body pinion (shape (gear 15)))\n(body wheel (shape (place (gear 45) (at (rot-y 90)))))\n\
     (assembly root (instance p pinion)\n\
@@ -1078,9 +908,6 @@ fn a_gear_whose_axis_is_not_its_z_is_related_at_a_frame_on_its_axis() {
 
 #[test]
 fn an_ends_frame_is_in_its_parts_own_coordinates() {
-    // The kind's zone at such an end is in the frame's coordinates, put
-    // back in the part's: a cube's corner 5 mm along its x, overlapping a
-    // block, zoned by a sphere about the frame's origin.
     let s = sc("end-frame");
     let d = run(
         &s,
@@ -1095,9 +922,6 @@ fn an_ends_frame_is_in_its_parts_own_coordinates() {
         ],
     );
     assert!(d["overlapping_pairs"] == 0 && verdict(&d["pairs"][0]) == "holds", "{}", pretty(&d["pairs"]));
-    // A frame the part declares, by name, is read where the part is;
-    // (frame-of PART ...) is in the assembly's coordinates, and would be
-    // applied twice (a belt 100 mm off), so it is refused, naming the way.
     let named = "(import \"std\")\n(body cube (shape (box 10 10 10)) (frame hub (at (move 5 0 0))))\n(body block (shape (box 2 2 2)))\n\
         (assembly root (instance a cube (at (move 100 0 0))) (instance b block (at (move 200 0 0)))\n\
         \x20 (relate (a END) b (lambda (fa fb sa sb) (relation at (claim x (nth (get fa \"origin\") 0) 105 105)))))\n";
@@ -1108,14 +932,6 @@ fn an_ends_frame_is_in_its_parts_own_coordinates() {
 
 #[test]
 fn a_bevel_pairs_claims_fail_pushed_aside_tilted_or_slid_and_its_teeth_are_checked() {
-    // Straight bevel gears at right angles, apexes at the origin: the
-    // pinion pushed toward its apex by d moves its apex d and closes their
-    // pitch cones by d sin of its pitch angle (0.1 mm: both within the
-    // 0.137 a 0.1 backlash allows; 1 mm: 0.316, past it); the wheel moved
-    // sideways, its axis misses the pinion's apex; tilted a degree, they are
-    // not square, and its pitch cone swings 0.5 mm through the pitch point;
-    // the pinion slid 30 mm along its pitch line keeps the cones touching
-    // and the axes square, its apex 30 mm off.
     let s = sc("bevel");
     let bevel = "(import \"std\")\n(param push 0)\n(param side 0)\n(param tilt 0)\n(param slide 0)\n\
         (fn bevel (n d) (max (straight-bevel-gear n 1.5 20 0 (rad->deg d) 25.576 35.576) (- (len3 x y z) 40)))\n\
@@ -1140,8 +956,6 @@ fn a_bevel_pairs_claims_fail_pushed_aside_tilted_or_slid_and_its_teeth_are_check
 
 #[test]
 fn a_pinion_on_std_s_rack_meshes_and_fails_lifted_past_the_end_or_beside() {
-    // Its axis its pitch radius above the rack's pitch line; lifted 0.3 mm,
-    // past the 0.137 a 0.1 backlash allows.
     let s = sc("rack");
     let rk = s.model(
         "rack.ink",
@@ -1155,12 +969,9 @@ fn a_pinion_on_std_s_rack_meshes_and_fails_lifted_past_the_end_or_beside() {
         [&[][..], &["--param", "lift=0.3"], &["--param", "slide=200"], &["--param", "across=10"]].iter().map(|p| failed(&s, &[&[rk.as_str()][..], *p].concat())).collect();
     let want: [&[&str]; 4] = [&[], &["pitch-line"], &["faces-meet"], &["faces-meet"]];
     assert!(r.iter().zip(want).all(|(x, y)| x == y), "{r:?}");
-    // They mesh without clashing; the rack's lead is pi m z a turn.
     let d = run(&s, &["interfere", &rk]);
     let a = &run(&s, &["check", &rk])["assemblies"][0]["relations"][0];
     assert!(verdict(&d["pairs"][0]) == "holds" && (f(&a["data"]["lead"]) - std::f64::consts::PI * 20.0).abs() < 1e-6, "{}\n{}", pretty(&d["pairs"]), pretty(a));
-    // A rack declares its module and pressure angle; one of 25 is not the
-    // mesh's 20.
     let text = std::fs::read_to_string(&rk).unwrap();
     let declared = |pa: &str| text.replace("(- -4 y))))", &format!("(- -4 y))) (attr rack (vec 1 {pa})))"));
     assert_eq!(failed(&s, &[&s.model("rack-20.ink", &declared("20"))]), Vec::<String>::new());
@@ -1175,9 +986,6 @@ fn a_pinion_on_std_s_rack_meshes_and_fails_lifted_past_the_end_or_beside() {
 
 #[test]
 fn a_mesh_whose_pinion_is_built_with_its_assemblys_argument_loads_and_holds() {
-    // An end built with an argument of an assembly built again (a pinion an
-    // option swaps) is read as the body it is: its name, pair/p, is no path
-    // (not "'root' is not an assembly").
     let s = sc("mesh-swapped");
     let m = s.model(
         "mesh-swapped.ink",
@@ -1192,15 +1000,11 @@ fn a_mesh_whose_pinion_is_built_with_its_assemblys_argument_loads_and_holds() {
 
 #[test]
 fn a_backlash_written_where_the_pressure_angle_goes_is_an_error_naming_the_order() {
-    // Pressure angle first, involute-gear-2d's order: backlash first reads
-    // it as a pressure angle no gear has, an error (as a warning it would
-    // let a wheel 50 mm off and tilted 30 degrees pass).
     let s = sc("mesh-old");
     let e = refused(&s, &["check", &s.model("mesh-old.ink", &format!("{APART}\n  (relate p w (gear-mesh 15 45 1 0.1702 20)))\n"))]);
     assert!(msg(&e).contains("pa [backlash [efficiency]]"), "{}", pretty(&e));
 }
 
-/// Spur gears in mesh, the wheel lifted along its axis by `lift`.
 const LIFTED: &str = "(import \"std\")\n(param lift 0)\n(fn gear (n) (subtract (extrude-z (involute-gear-2d n 1 20 0.1) 0 8) (cylinder-z 2 20)))\n\
     (body pinion (shape (gear 15)))\n(body wheel (shape (gear 45)))\n\
     (assembly root (instance p pinion)\n  (instance w wheel (at (rot-z (mesh-turn 15 45 0 0)) (move (mesh-distance 15 45 1) 0 lift)))\n\
@@ -1212,28 +1016,19 @@ fn faces_meet_is_read_off_both_shapes_where_the_mates_teeth_work() {
     let m = s.model("mesh-lift.ink", LIFTED);
     let d = run(&s, &["require", &m]);
     assert_eq!(statuses(&d).into_iter().map(|(k, v)| (k.rsplit('/').next().unwrap().to_string(), v)).collect::<BTreeMap<_, _>>(), all_hold());
-    // Its margin is the faces' overlap, 8 mm read within the boxes' slack.
     let fm = d["requirements"].as_array().unwrap().iter().find(|x| x["name"].as_str().unwrap().ends_with("faces-meet")).unwrap();
     let (v, hi) = (f(&fm["terms"]["faces-meet"]), f(&fm["terms"]["hi"]));
     assert!(7.9 < v && v < 8.4 && hi > 2.0 * v - 1e-6, "{}", pretty(fm));
-    // Spur gears 100 mm apart along the axis fail faces-meet.
     assert_eq!(short(&s, &[&m, "--param", "lift=100"]), map([("centre-distance", "holds"), ("faces-meet", "fails"), ("parallel-axes", "holds")]));
-    // A body with no material in the ring of its teeth (a disc for a
-    // 15-tooth pinion) is refused, saying so.
     let disc = s.model("mesh-disc.ink", &LIFTED.replace("(body pinion (shape (gear 15)))", "(body pinion (shape (extrude-z (circle-2d 5) 0 8)))"));
     let e = refused(&s, &["check", &disc]);
     assert!(msg(&e).contains("where its mate's teeth work"), "{}", pretty(&e));
-    // Not down to the root: a pinion cut on a 12.4 mm shaft (its root
-    // circle 12.5), the wheel slid onto the shaft, its tips 0.3 mm clear of
-    // it, does not mesh.
     let shafted = s.model("mesh-shaft.ink", &LIFTED.replace("(body pinion (shape (gear 15)))", "(body pinion (shape (min (gear 15) (move (cylinder-z 6.2 30) 0 0 23))))"));
     assert_eq!(short(&s, &[&shafted, "--param", "lift=20"])["faces-meet"], "fails");
 }
 
 #[test]
 fn a_mesh_of_a_param_module_loads_and_one_reading_a_toleranced_face_is_unknown_over_its_range() {
-    // Its numbers may read params: its claims' accuracies are numbers, 1e-6
-    // mm, not a module's fraction.
     let s = sc("mesh-params");
     let pmod = LIFTED
         .replace("(import \"std\")", "(import \"std\")\n(param module 1)")
@@ -1243,9 +1038,6 @@ fn a_mesh_of_a_param_module_loads_and_one_reading_a_toleranced_face_is_unknown_o
     let pm = s.model("mesh-pmod.ink", &pmod);
     assert_eq!(short(&s, &[&pm]), all_hold());
     assert_eq!(short(&s, &[&pm, "--param", "module=1.5"]), all_hold(), "at module 1.5");
-    // A ranged param the kind reads at load through a part's shape (the
-    // wheel's face) refuses that mesh's claims over its range, saying so,
-    // not the file: its other claims are checked.
     let tol = LIFTED
         .replace("(param lift 0)", "(param lift 0)\n(param w 8 (tol -0.1 0.1))")
         .replace("(body wheel (shape (gear 45)))", "(fn wide (n h) (subtract (extrude-z (involute-gear-2d n 1 20 0.1) 0 h) (cylinder-z 2 20)))\n(body wheel (shape (wide 45 w)))")
@@ -1261,8 +1053,6 @@ fn a_mesh_of_a_param_module_loads_and_one_reading_a_toleranced_face_is_unknown_o
     );
     let r = short(&s, &[&t, "--nominal"]);
     assert!(r.len() == 4 && r.values().all(|v| v == "holds"), "at its values: {r:?}");
-    // A box of a moving part holds over the whole motion, not at each
-    // moment: a kind reading one is refused.
     let moving = LIFTED
         .replace("(param lift 0)", "(param lift 0)\n(t-span 0 1s)")
         .replace("(body wheel (shape (gear 45)))", "(body wheel (shape (subtract (extrude-z (involute-gear-2d 45 1 20 0.1) 0 (+ 8 (/ t 1s))) (cylinder-z 2 20))))");
@@ -1272,8 +1062,6 @@ fn a_mesh_of_a_param_module_loads_and_one_reading_a_toleranced_face_is_unknown_o
 
 #[test]
 fn a_contact_zone_read_as_0_excuses_no_overlap() {
-    // The zone is a param, 0: no point is in it. Two boxes overlapping,
-    // still or moving together, are not apart outside it.
     let s = sc("zone-0");
     for at in ["", " (slide x (* 1mm/s t))"] {
         let m = s.model(

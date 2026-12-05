@@ -1,25 +1,16 @@
-//! Graph lowering, register allocation, and metadata computed from SSA.
-
 use super::{Ins, Op, Tape};
 use crate::graph::{BinOp, Fingerprint, Graph, Node, NodeId, UnOp, Var};
 
 static BUILT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// `n`'s operands in the order its tape visits them: a commutative
-/// operation's whose expressions differ only in their names
-/// (Graph::tied) by `named_shape`, so the tape, and the question's
-/// numbering of its params, do not depend on which the graph made first,
-/// nor on where the model declared them. Else as the node holds them.
+/// A commutative operation's operands alike up to names (Graph::tied) by
+/// `named_shape`, so the tape and its param numbering do not depend on which the
+/// graph made first, nor where the model declared them.
 fn ordered(g: &Graph, n: NodeId, memo: &mut std::collections::HashMap<NodeId, u128>) -> [NodeId; 3] {
     let (ch, _) = g.nodes[n as usize].children();
     if g.tied(n) && named_shape(g, ch[1], memo) < named_shape(g, ch[0], memo) { [ch[1], ch[0], 0] } else { ch }
 }
 
-/// A hash of `n`'s expression with the names in it (a param's
-/// `Graph::param_names`, or its number where it has none; a tag's), a
-/// commutative operation's operands taken in either order alike: found
-/// from the inside out, so it is the same however the graph was built.
-/// Memoised in `memo`.
 fn named_shape(g: &Graph, n: NodeId, memo: &mut std::collections::HashMap<NodeId, u128>) -> u128 {
     let mut stack = vec![(n, false)];
     while let Some((m, operands_done)) = stack.pop() {
@@ -57,22 +48,13 @@ fn named_shape(g: &Graph, n: NodeId, memo: &mut std::collections::HashMap<NodeId
 }
 
 impl Tape {
-    /// The tape of `root`: its instructions in one order, operands before
-    /// their consumers, depth first from the root, each node's operands in
-    /// turn (a commutative operation's alike up to names, by those names:
-    /// `ordered`); with the grids it reads (renumbered in that order) and the
-    /// names provenance stops at among its own. So the tape of an
-    /// expression is the same however the graph holding it was built, and
-    /// whatever else it holds (Tape::fingerprint).
+    /// So the tape of an expression is the same however the graph holding it was
+    /// built, and whatever else it holds.
     pub fn new(g: &Graph, root: NodeId) -> Tape {
         let mut idx: std::collections::HashMap<NodeId, u32> = std::collections::HashMap::new();
         let mut ids: Vec<NodeId> = Vec::new();
-        // Each tied operand's named_shape, found once.
         let mut memo: std::collections::HashMap<NodeId, u128> = std::collections::HashMap::new();
-        // Commutative operations whose operands are visited swapped.
         let mut swapped: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
-        // Per node on the stack: its operands in the order visited, and how
-        // many have been.
         let mut stack: Vec<(NodeId, [NodeId; 3], usize)> = vec![(root, ordered(g, root, &mut memo), 0)];
         while let Some((n, ch, k)) = stack.last_mut() {
             let count = g.nodes[*n as usize].children().1;
@@ -97,6 +79,12 @@ impl Tape {
         let mut ssa = Vec::with_capacity(ids.len());
         let mut forms: Vec<std::sync::Arc<Tape>> = Vec::new();
         let mut form_index: std::collections::HashMap<NodeId, u32> = std::collections::HashMap::new();
+        let mut form_of = |node: NodeId| {
+            *form_index.entry(node).or_insert_with(|| {
+                forms.push(std::sync::Arc::new(Tape::new(g, node)));
+                (forms.len() - 1) as u32
+            })
+        };
         let mut grids: Vec<u32> = Vec::new();
         let mut grid = |gi: u32| match grids.iter().position(|&x| x == gi) {
             Some(k) => k as u32,
@@ -113,7 +101,6 @@ impl Tape {
                 Node::Const(v) => Ins { op: Op::Const(v), out, a: 0, b: 0, c: 0 },
                 Node::Var(v) => Ins { op: Op::Var(v), out, a: 0, b: 0, c: 0 },
                 Node::Un(o, a) => Ins { op: Op::Un(o), out, a: m(a), b: 0, c: 0 },
-                // A commutative operation's operands in the order visited.
                 Node::Bin(o, a, b) if swapped.contains(&id) => Ins { op: Op::Bin(o), out, a: m(b), b: m(a), c: 0 },
                 Node::Bin(o, a, b) => Ins { op: Op::Bin(o), out, a: m(a), b: m(b), c: 0 },
                 Node::Select(c, a, b) => Ins { op: Op::Select, out, a: m(c), b: m(a), c: m(b) },
@@ -123,11 +110,7 @@ impl Tape {
                 }
                 Node::Grid(gi, mask, c) => Ins { op: Op::Grid(grid(gi), mask), out, a: m(c[0]), b: m(c[1]), c: m(c[2]) },
                 Node::Read(gi, path, a, at) => {
-                    let form = g.read_form_of(gi, path);
-                    let f = *form_index.entry(form).or_insert_with(|| {
-                        forms.push(std::sync::Arc::new(Tape::new(g, form)));
-                        (forms.len() - 1) as u32
-                    });
+                    let f = form_of(g.read_form_of(gi, path));
                     Ins { op: Op::Read, out, a: m(a), b: m(at), c: f }
                 }
                 Node::Lipschitz(a, k, f) => Ins { op: Op::Lipschitz, out, a: m(a), b: m(k), c: m(f) },
@@ -137,14 +120,7 @@ impl Tape {
                 Node::Within(l, h, v, id) => Ins { op: Op::Within(id), out, a: m(l), b: m(h), c: m(v) },
                 Node::CornerReach(ci, r, guard, at) => {
                     let (a, b) = g.corners[ci as usize];
-                    let mut form_of = |node: NodeId| {
-                        *form_index.entry(node).or_insert_with(|| {
-                            forms.push(std::sync::Arc::new(Tape::new(g, node)));
-                            (forms.len() - 1) as u32
-                        })
-                    };
-                    let fa = form_of(a);
-                    let fb = form_of(b);
+                    let (fa, fb) = (form_of(a), form_of(b));
                     Ins { op: Op::CornerReach(fa, fb), out, a: m(r), b: m(at), c: m(guard) }
                 }
             };
@@ -158,12 +134,8 @@ impl Tape {
         t
     }
 
-    /// What instruction i of `ssa` needs live: its arguments, and a read or
-    /// corner test its frame's coordinates too (Op::Read, Op::CornerReach).
-    ///
-    /// The array is built whole, from values: written a slice at a time,
-    /// then returned, it was read back wider than written, which stalled
-    /// (a tenth of the Falcon swerve check's time, in tape compilation).
+    /// Built whole from values: written a slice at a time it was read back wider
+    /// than written, which stalled (a tenth of the Falcon swerve check's time).
     #[inline(always)]
     pub fn reads(ssa: &[Ins], i: usize) -> ([u32; 6], usize) {
         // args() leaves 0 past its count, as the array's tail is.
@@ -177,23 +149,22 @@ impl Tape {
         }
     }
 
-    /// Of a min or max instruction `i`, whose operands are a and a + c or
-    /// a - c, through names (either way round): c, and whether the second
-    /// operand less the first is -c. Their order is c's sign, so bounds of
-    /// c decide it where bounds of the two, which each read a, cannot (a
-    /// smooth blend below the min of what it blends).
+    #[inline(always)]
+    pub(crate) fn strip_tags(ssa: &[Ins], mut j: u32) -> u32 {
+        while let Op::Tag(_) = ssa[j as usize].op {
+            j = ssa[j as usize].a;
+        }
+        j
+    }
+
+    /// Their order is c's sign, so bounds of c decide it where bounds of the two,
+    /// each reading a, cannot (a smooth blend below the min of what it blends).
     pub fn apart_of(ssa: &[Ins], i: usize) -> Option<(u32, bool)> {
         if !matches!(ssa[i].op, Op::Bin(BinOp::Min | BinOp::Max)) {
             return None;
         }
-        let strip = |mut j: u32| {
-            while let Op::Tag(_) = ssa[j as usize].op {
-                j = ssa[j as usize].a;
-            }
-            j
-        };
+        let strip = |j: u32| Self::strip_tags(ssa, j);
         let (a, b) = (strip(ssa[i].a), strip(ssa[i].b));
-        // y as x + c (false) or x - c (true): c and the sign.
         let off = |y: u32, x: u32| {
             let ins = ssa[y as usize];
             match ins.op {
@@ -209,17 +180,10 @@ impl Tape {
         off(b, a).or_else(|| off(a, b).map(|(c, neg)| (c, !neg)))
     }
 
-    /// Of a subtraction `i` that is a remainder, a - p floor(a / p) (std's
-    /// mod, through names): p. In real numbers its value lies between 0
-    /// and p, which bounds of it, reading a twice, lose where the floor
+    /// Its value lies in [0, p], which bounds reading a twice lose where the floor
     /// takes several values.
     pub fn remainder_of(ssa: &[Ins], i: usize) -> Option<u32> {
-        let strip = |mut j: u32| {
-            while let Op::Tag(_) = ssa[j as usize].op {
-                j = ssa[j as usize].a;
-            }
-            j
-        };
+        let strip = |j: u32| Self::strip_tags(ssa, j);
         let ins = ssa[i];
         let Op::Bin(BinOp::Sub) = ins.op else { return None };
         let m = ssa[strip(ins.b) as usize];
@@ -232,45 +196,23 @@ impl Tape {
         })
     }
 
-    /// Tapes built in this process (`Tape::new`, a cone, a simplified
-    /// tape): what a query's repeated derivations cost (`kept`).
     pub fn built() -> usize {
         BUILT.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// What instruction i of `ssa` reads as interval evaluation runs it:
-    /// `reads`, c of a min or max of a and a + c (Tape::apart), whose
-    /// bound reads c's slot to order the two, and p of a remainder
-    /// (Tape::remainder), whose bound reads p's.
-    pub(super) fn uses(ssa: &[Ins], i: usize) -> ([u32; 6], usize) {
-        let (mut u, k) = Self::reads(ssa, i);
-        match Self::apart_of(ssa, i).map(|(c, _)| c).or_else(|| Self::remainder_of(ssa, i)) {
-            Some(c) => {
-                u[k] = c;
-                (u, k + 1)
-            }
-            None => (u, k),
-        }
-    }
-
-    /// The tape of `ssa`: its slots, and what follows from its
-    /// instructions alone. What is fixed (`fixed`, `pmask`, `pread`,
-    /// `plist`) is the model's: the caller's to set (`fixed_of`, for a tape
-    /// of the model; a tape derived from another keeps the other's).
     pub(super) fn from_ssa(ssa: Vec<Ins>) -> Tape {
         BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let n = ssa.len();
-        // One walk finds each value's last use as `uses` reads it (each
-        // slot is kept until it), each min or max of a and a + c with its
-        // c and each remainder with its p (by instruction, their slots set
-        // once known), and the instructions that can jump: floors, atan2s
-        // and selects whose conditions read no x, y or z (those may switch
-        // at a moment of the scope, eval::moment, where scope_run forks
-        // them).
         let (mut last, mut space) = (vec![0u32; n], vec![false; n]);
+        let mut order_of = vec![u32::MAX; n];
         let (mut apart, mut remainders, mut jumps) = (Vec::new(), Vec::new(), Vec::new());
+        let mut work = [0usize; 3];
+        let mut spatial_minmax = 0u32;
         let mut derivs = false;
         for (i, ins) in ssa.iter().enumerate() {
+            work[0] += ins.op.work(super::Pass::Point);
+            work[1] += ins.op.work(super::Pass::Gradient);
+            work[2] += ins.op.work(super::Pass::Box);
             let (mut args, mut k) = Self::reads(&ssa, i);
             space[i] = matches!(ins.op, Op::Var(Var::X | Var::Y | Var::Z)) || args[..k].iter().any(|&a| space[a as usize]);
             match ins.op {
@@ -279,16 +221,21 @@ impl Tape {
                 Op::Deriv(d) => derivs |= d < 3,
                 _ => {}
             }
-            let order = match Self::apart_of(&ssa, i) {
-                Some((c, neg)) => {
+            let order = match ins.op {
+                Op::Bin(BinOp::Min | BinOp::Max) => Self::apart_of(&ssa, i).map(|(c, neg)| {
                     apart.push((i as u32, c, neg));
-                    Some(c)
-                }
-                None => Self::remainder_of(&ssa, i).inspect(|&p| remainders.push((i as u32, p))),
+                    c
+                }),
+                Op::Bin(BinOp::Sub) => Self::remainder_of(&ssa, i).inspect(|&p| remainders.push((i as u32, p))),
+                _ => None,
             };
+            if matches!(ins.op, Op::Bin(BinOp::Min | BinOp::Max)) && order.is_none() && space[ins.a as usize] && space[ins.b as usize] {
+                spatial_minmax += 1;
+            }
             if let Some(c) = order {
                 args[k] = c;
                 k += 1;
+                order_of[i] = c;
             }
             for &a in &args[..k] {
                 last[a as usize] = i as u32;
@@ -301,19 +248,12 @@ impl Tape {
         let mut nslots = 0u32;
         let mut code = Vec::with_capacity(n);
         for (i, ins) in ssa.iter().enumerate() {
-            let (_, k) = ins.args();
-            let mut c = *ins;
-            if k > 0 {
-                c.a = slot[ins.a as usize];
+            let mut c = ins.remap_args(|a| slot[a as usize]);
+            let (mut args, mut k) = Self::reads(&ssa, i);
+            if order_of[i] != u32::MAX {
+                args[k] = order_of[i];
+                k += 1;
             }
-            if k > 1 {
-                c.b = slot[ins.b as usize];
-            }
-            if k > 2 {
-                c.c = slot[ins.c as usize];
-            }
-            // Free argument slots whose last use is here; the output may reuse one.
-            let (args, k) = Self::uses(&ssa, i);
             for j in 0..k {
                 let a = args[j] as usize;
                 if last[a] == i as u32 && !args[..j].contains(&args[j]) {
@@ -366,14 +306,14 @@ impl Tape {
             promises: Default::default(),
             axes: Default::default(),
             levels: Default::default(),
+            seams: Default::default(),
             apart,
             remainders,
+            work,
+            spatial_minmax,
         }
     }
 
-    /// Of a tape of the model, `ssa`: per instruction, whether it is fixed
-    /// (Tape::fixed), the bits of the params it reads (`pmask`), and which
-    /// those are (`pread`, `plist`).
     fn fixed_of(ssa: &[Ins]) -> (Vec<bool>, Vec<u64>, Vec<(u32, u32, u32)>, Vec<u32>) {
         let n = ssa.len();
         let (mut fixed, mut pmask) = (vec![false; n], vec![0u64; n]);
@@ -390,8 +330,6 @@ impl Tape {
                 _ => 0,
             };
         }
-        // The params each fixed instruction reads: a param its own; else
-        // its arguments', an argument's list where that holds them all.
         let (mut range, mut plist) = (vec![(0u32, 0u32); n], Vec::new());
         for (i, ins) in ssa.iter().enumerate().filter(|&(i, _)| fixed[i] && pmask[i] != 0) {
             let (args, k) = ins.args();

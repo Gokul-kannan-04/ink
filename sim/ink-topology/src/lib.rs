@@ -1,13 +1,8 @@
-//! Topology optimization: the `(topology ...)` form, the stiffest layout of
-//! a static elastic study's shape within a volume budget (minimum
-//! compliance, SIMP). It names a study (ink-sim) and runs its loop through
-//! the finite element solver's redesign interface (`ink_fem::Assembly`):
-//! each iteration scales the cells' stiffness by their densities and
-//! solves, then moves the densities by the method of moving asymptotes
-//! (ink-mma). It depends on core, kernel, language, sim and mma, never on
-//! another package (../kernel/docs/CORE.md).
+//! The `(topology ...)` form: minimum-compliance SIMP layout of a static
+//! elastic study's shape within a volume budget, run through the solver's
+//! redesign interface (`ink_fem::Assembly`) with MMA updates (ink-mma).
+//! Depends on no other package (../kernel/docs/CORE.md).
 
-// The crates it builds on, at the paths the package's code uses.
 use ink_core::{V3, eval, graph, tape};
 use ink_kernel::cache;
 use ink_lang as lang;
@@ -24,22 +19,17 @@ use crate::tape::Tape;
 use rayon::prelude::*;
 use std::sync::Arc;
 
-/// A run settles only within its volume budget to this fraction of the
-/// domain.
+/// Fraction of the domain a settled run may exceed its volume budget by.
 const VOLUME_TOL: f64 = 1e-3;
 
 #[cfg(test)]
 thread_local! {
-    /// Per iteration: compliance, the cells' energies (times their
-    /// stiffness) summed, and the slope's sum over the design (its change
-    /// with a uniform change of every design variable).
+    /// Per iteration: compliance, sum of stiffness-weighted cell energies,
+    /// and the slope summed over the design.
     static PROBE: std::cell::RefCell<Vec<(f64, f64, f64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Minimum-compliance topology optimization (SIMP): a density per cell,
-/// stiffness density^penalty, a volume budget, a density filter and
-/// projection, updates by the method of moving asymptotes. Material in
-/// `keep` stays solid.
+/// Material in `keep` stays solid.
 #[derive(Clone)]
 pub struct Settings {
     pub volume_fraction: f64,
@@ -49,48 +39,32 @@ pub struct Settings {
     pub keep: Option<Arc<Tape>>,
 }
 
-/// What a run found, besides the solution at its design.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Record {
-    /// Density per cell (0..1), as `Assembly` numbers them.
+    /// Per cell (0..1), in `Assembly` order.
     pub density: Vec<f64>,
-    /// Per design solved (the first, then after each update), its number,
-    /// objective (the compliance), volume fraction, the largest change of a
-    /// cell's density from the one before, and the projection's steepness
-    /// it was solved at. The last row is the design returned.
+    /// Per design solved: (iteration, compliance, volume fraction, largest
+    /// density change, projection beta). The last row is the design returned.
     pub history: Vec<(usize, f64, f64, f64, f64)>,
-    /// Whether the design settled (no density moving by 0.01 at the
-    /// steepest projection, within the volume budget) before the iterations
-    /// ran out.
+    /// No density moved by 0.01 at beta 16, within budget, before the
+    /// iterations ran out.
     pub settled: bool,
-    /// The fraction of the domain held solid (by `keep`, or wholly held by
-    /// a fix), and the target
-    /// volume fraction. When the first reaches the second nothing is left
-    /// to optimize: free material vanishes.
+    /// (fraction of the domain held solid by `keep` or a fix, target volume
+    /// fraction). When the first reaches the second nothing is left to optimize.
     pub fixed: (f64, f64),
 }
 
-/// Runs the optimization on an assembled study, its iterations' solves to
-/// `tol` (looser, 1e-4, until the design returned). `ctx` is the one the
-/// solve runs in (`keep` is read in it).
+/// Iterations solve to `tol.max(1e-4)`, the returned design to `tol`.
+/// `keep` is read in `ctx`.
 pub fn optimize(a: &mut dyn sim::Assembly, top: &Settings, ctx: &Ctx, tol: f64) -> Result<Record, String> {
     let nc = a.cells();
     let h = a.h();
     let cells: Vec<([i64; 3], V3, f64)> = (0..nc).map(|i| a.cell(i)).collect();
-    // Solid for good: `keep`, and each cell a fix holds all the material
-    // of (passive elements, as Sigmund's and Andreassen et al.'s codes take
-    // them). A hold is part of the matrix of the cell its free material is
-    // in, scaled with that cell's stiffness: it holds what material the
-    // optimizer leaves there. A cell wholly held has none, and its hold is
-    // its neighbours' (a fix's edge on the grid's plane): its material
-    // held nothing the optimizer saw, so a column fixed below x = 1 on 1
-    // mm cells was laid out with none there, and the part it drew was held
-    // by nothing (its buckling factor 4e-6, against 0.006 so held). A cell
-    // the region cuts keeps its hold and is designed (a plane held through
-    // every cell of a plate leaves it all to optimize). A penalty at the
-    // solid's over void cells, 1e12 of their stiffness, stalled the solve
-    // (a plate held along a plane through every cell: residual 6e-4 after
-    // 17,493 iterations).
+    // Passive solid (Sigmund; Andreassen et al.): `keep`, and cells a fix
+    // holds wholly. A hold scales with its cell's stiffness, so a wholly
+    // held cell left to the optimizer went void and its part was held by
+    // nothing (buckling factor 4e-6 vs 0.006). Cells a fix only cuts stay
+    // designed. A 1e12 void penalty instead stalled the solve.
     let centers: Vec<V3> = cells.iter().map(|c| c.1).collect();
     let mut fixed = a.held();
     if let Some(k) = &top.keep {
@@ -103,8 +77,6 @@ pub fn optimize(a: &mut dyn sim::Assembly, top: &Settings, ctx: &Ctx, tol: f64) 
     let vol: Vec<f64> = cells.iter().map(|c| c.2).collect();
     let total: f64 = vol.iter().sum();
     let held = ((0..nc).filter(|&i| fixed[i]).map(|i| vol[i]).sum::<f64>() / total, top.volume_fraction);
-    // Filter neighbourhoods: cells (each piece of a cut cell) within
-    // radius r, centre to centre.
     let r = top.filter.unwrap_or(1.5 * h).max(h);
     let reach = (r / h).floor() as i64;
     let neighbours: Vec<Vec<(u32, f64)>> = cells
@@ -125,8 +97,6 @@ pub fn optimize(a: &mut dyn sim::Assembly, top: &Settings, ctx: &Ctx, tol: f64) 
             out
         })
         .collect();
-    // A design variable per cell, a kept cell's held at 1; MMA moves the
-    // free ones.
     let free: Vec<usize> = (0..nc).filter(|&i| !fixed[i]).collect();
     let pick = |v: &[f64]| -> Vec<f64> { free.iter().map(|&i| v[i]).collect() };
     let expand = |y: &[f64]| -> Vec<f64> {
@@ -135,75 +105,53 @@ pub fn optimize(a: &mut dyn sim::Assembly, top: &Settings, ctx: &Ctx, tol: f64) 
         v
     };
     let mut xs: Vec<f64> = fixed.iter().map(|&f| if f { 1.0 } else { top.volume_fraction }).collect();
-    // Three-field scheme: design x, filtered x~ (density filter, radius
-    // r), projected x^ (smoothed Heaviside at 1/2, sharpened by doubling
-    // beta), stiffness x^^3. The projection drives the result to solid
-    // and void, so the extracted part has crisp walls and no grey specks.
+    // Three-field scheme: design x, density-filtered x~, Heaviside-projected
+    // x^ at 1/2 (beta doubling), stiffness x^^3.
     let weight: Vec<f64> = neighbours.iter().map(|n| n.iter().map(|&(_, w)| w).sum()).collect();
     let filter = |v: &[f64]| -> Vec<f64> { (0..nc).into_par_iter().map(|i| neighbours[i].iter().map(|&(j, w)| w * v[j as usize]).sum::<f64>() / weight[i]).collect() };
-    // Its transpose, from a cell's slope to the design variables'.
     let filter_t = |g: &[f64]| -> Vec<f64> {
         let gw: Vec<f64> = (0..nc).map(|i| g[i] / weight[i]).collect();
         (0..nc).into_par_iter().map(|j| if fixed[j] { 0.0 } else { neighbours[j].iter().map(|&(i, w)| w * gw[i as usize]).sum() }).collect()
     };
     let project = |beta: f64, t: f64| -> (f64, f64) {
-        let (a, d) = (libm::tanh(beta * 0.5), libm::tanh(beta * 0.5) * 2.0);
+        let a = libm::tanh(beta * 0.5);
+        let d = a * 2.0;
         let th = libm::tanh(beta * (t - 0.5));
         ((a + th) / d, beta * (1.0 - th * th) / d)
     };
-    // Per cell: its density and the projection's slope.
     let physical = |beta: f64, xs: &[f64]| -> (Vec<f64>, Vec<f64>) {
         let xt = filter(xs);
         (0..nc).map(|i| if fixed[i] { (1.0, 0.0) } else { project(beta, xt[i]) }).unzip()
     };
-    // Each cell's stiffness multiplier from its density.
     let (penalty, emin) = (3.0, 1e-9);
     let stiffness = |xb: &[f64]| -> Vec<f64> { xb.iter().map(|v| emin + (1.0 - emin) * libm::pow(*v, penalty)).collect() };
-    // Updates by the method of moving asymptotes (ink-mma). Optimality
-    // criteria (top88's update, move 0.2, damping 1/2) settle while the
-    // projection is soft, then at beta 16 flip the cells at its
-    // threshold by the whole move limit every iteration for good (an
-    // MBB beam's densities moved 4.6e-2 rms per iteration after 100
-    // iterations at beta 16; smaller moves or damping shrink the cycle,
-    // not end it): MMA's asymptotes close in on a variable that
-    // oscillates. Objective and constraint are scaled so their gradients
-    // are of order one per variable (the objective by its first value),
-    // as its regularisation assumes, whatever the number of variables.
-    // The volume is met exactly at every iterate, not only as
-    // approximated.
+    // MMA, not optimality criteria: OC (top88) oscillates at beta 16 by the
+    // full move limit forever (MBB: 4.6e-2 rms after 100 iterations); MMA's
+    // asymptotes close in. Gradients are scaled to order one per variable,
+    // as its regularisation assumes; the volume is met exactly each iterate.
     let mut mma = ink_mma::Mma::new(0.2);
     let mut c0: Option<f64> = None;
-    // Beta doubles from 1 to 16 once the design has settled at its value
-    // (no physical density moving by 0.01, as Andreassen et al. continue
-    // theirs) or after a tenth of the budget there, so the last value
-    // has most of it; the run stops once the design settles at 16.
-    // Settled is judged on the physical densities, not the design
-    // variables: where the projection saturates a design variable may
-    // creep (0.03 an iteration) with no density moving.
+    // Beta doubles 1 -> 16 when settled or after a tenth of the budget.
+    // Settled is judged on physical densities: under a saturated projection
+    // design variables creep (0.03/iteration) with no density moving.
     let (mut beta, every, mut since) = (1.0, (top.iterations / 10).max(1), 0usize);
+    let volume_of = |xb: &[f64]| -> f64 { xb.iter().zip(&vol).map(|(a, b)| a * b).sum() };
+    let change_from = |prev: &Option<Vec<f64>>, xb: &[f64]| prev.as_ref().map_or(1.0, |p| p.iter().zip(xb).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max));
     let mut prev: Option<Vec<f64>> = None;
     let (mut history, mut settled) = (Vec::new(), false);
     for it in 1..=top.iterations.max(1) {
         let (xb, dxu) = physical(beta, &xs);
-        // The density update needs only a rough displacement field.
         let mult = stiffness(&xb);
         let objective = a.solve(&mult, tol.max(1e-4))?;
-        // Element strain energy at unit stiffness (a support's penalty
-        // with it).
         let energy = a.energies();
-        let volume: f64 = xb.iter().zip(&vol).map(|(a, b)| a * b).sum();
-        let change = prev.as_ref().map_or(1.0, |p| p.iter().zip(&xb).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max));
+        let volume = volume_of(&xb);
+        let change = change_from(&prev, &xb);
         history.push((it, objective, volume / total, change, beta));
-        // Settled at the steepest projection, within its budget (the
-        // update meets the volume at the steepness it ran at; one at a
-        // steepness just doubled may not, and a cube stopped at 0.99989
-        // of 0.99).
+        // A just-doubled beta may break the volume the last update met.
         if change < 0.01 && beta >= 16.0 && volume / total <= top.volume_fraction + VOLUME_TOL {
             settled = true;
             break;
         }
-        // Sensitivities with respect to the design variables: per cell,
-        // through the projection, then the filter.
         let n = nc as f64;
         let c0 = *c0.get_or_insert(objective);
         let slope: Vec<f64> = (0..nc).map(|i| -penalty * (1.0 - emin) * libm::pow(xb[i], penalty - 1.0) * energy[i]).collect();
@@ -214,37 +162,29 @@ pub fn optimize(a: &mut dyn sim::Assembly, top: &Settings, ctx: &Ctx, tol: f64) 
             p.borrow_mut().push((objective, work, design(&slope, 1.0).iter().sum::<f64>()))
         });
         let (df, dv) = (design(&slope, n / c0), design(&vol, n / total));
-        let over = |y: &[f64]| physical(beta, &expand(y)).0.iter().zip(&vol).map(|(a, b)| a * b).sum::<f64>() > top.volume_fraction * total;
+        let over = |y: &[f64]| volume_of(&physical(beta, &expand(y)).0) > top.volume_fraction * total;
         let next = mma.update(&pick(&xs), &pick(&df), &[(n * (volume / total - top.volume_fraction), pick(&dv))], Some(&over));
         xs = expand(&next);
         since += 1;
-        // (Not after the last: the design returned is the one this
-        // update made, which meets the volume at this steepness.)
+        // Not after the last: the returned design must meet the volume at its beta.
         if beta < 16.0 && (change < 0.01 || since >= every) && it < top.iterations {
             (beta, since) = (beta * 2.0, 0);
         }
         prev = Some(xb);
     }
-    // Final state at the final (projected) densities: the design
-    // returned, which the history's last row describes. Out of budget,
-    // that is the design after the last update, a row of its own (its
-    // change from the last solved), not the one before it.
+    // Out of iterations, the design after the last update gets a row of its own.
     let xb = physical(beta, &xs).0;
     let objective = a.solve(&stiffness(&xb), tol)?;
-    let volume = xb.iter().zip(&vol).map(|(a, b)| a * b).sum::<f64>() / total;
-    // A run that settled returns the design its last row describes.
+    let volume = volume_of(&xb) / total;
     if settled {
         let last = history.last_mut().expect("a settled run solved a design");
         (last.1, last.2) = (objective, volume);
     } else {
-        let change = prev.as_ref().map_or(1.0, |p| p.iter().zip(&xb).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max));
-        history.push((history.len() + 1, objective, volume, change, beta));
+        history.push((history.len() + 1, objective, volume, change_from(&prev, &xb), beta));
     }
     Ok(Record { density: xb, history, settled, fixed: held })
 }
 
-/// A solved topology: the solution at its design, what the run found, and
-/// its part.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Layout {
     pub sol: sim::Solution,
@@ -252,25 +192,42 @@ pub struct Layout {
     pub part: Part,
 }
 
-/// The layout's part, as `(study-field TOPOLOGY solid)` draws it in the
-/// study's shape (material where its density is over 1/2), solved as a
-/// study of its own: its linear buckling analysis and the stability check
-/// on it, which a redesign's density model runs none of (grey cells read at
-/// density^3 buckle where no part does). Its band, where the loads may reach
-/// it, is the study's own `buckles` warning; why it has none, if it has
-/// none. The cells it was solved on.
+/// The layout's part (density over 1/2, as `(study-field TOPOLOGY solid)`
+/// draws it), solved as a study of its own for buckling: the density model
+/// cannot check it (grey cells at density^3 buckle where no part does).
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Part {
     pub buckle: Option<sim::Buckle>,
     pub failure: Option<String>,
+    /// Structured form of `failure` when `buckle` is `None` and the part's
+    /// solve failed with a message naming loads or fixes by ordinal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failure_named: Option<sim::NamedMessage>,
     pub h: f64,
 }
 
-/// `Part` of `layout`, a topology of `study` set up as `setup`, solved in
-/// `ctx`.
-fn part(doc: &mut lang::Doc, ctx: &Ctx, study: &str, mut setup: sim::Setup, layout: &Layout) -> Part {
+impl Part {
+    fn valid_ordinals(&self, loads: usize, fixes: usize) -> bool {
+        self.buckle.as_ref().is_none_or(|b| b.valid_ordinals(loads, fixes)) && self.failure_named.as_ref().is_none_or(|m| m.in_bounds(loads, fixes))
+    }
+
+    fn rename(&mut self, loads: &[&str], fixes: &[&str]) {
+        if let Some(b) = &mut self.buckle {
+            let before = b.failure.clone();
+            b.rename(loads, fixes);
+            if b.failure != before {
+                self.failure.clone_from(&b.failure);
+            }
+        } else if let Some(m) = &self.failure_named {
+            self.failure = Some(m.render(loads, fixes));
+        }
+    }
+}
+
+fn part(doc: &mut lang::Doc, ctx: &Ctx, study: &str, mut setup: sim::RefinedSetup, layout: &Layout) -> Part {
     use lang::Outcome;
-    let failed = |why: String| Part { buckle: None, failure: Some(why), h: setup.h };
+    let h = setup.h;
+    let failed = |why: String| Part { buckle: None, failure: Some(why), failure_named: None, h };
     let Some(solid) = layout.field("solid") else { return failed("the layout gave no part".into()) };
     let Some(shape) = doc.form::<sim::Study>(study).map(|st| st.shape) else { return failed(format!("no study '{study}'")) };
     let at = [doc.g.var(graph::Var::X), doc.g.var(graph::Var::Y), doc.g.var(graph::Var::Z)];
@@ -278,27 +235,24 @@ fn part(doc: &mut lang::Doc, ctx: &Ctx, study: &str, mut setup: sim::Setup, layo
     let drawn = doc.g.max(shape, solid);
     let drawn = doc.g.untagged(drawn);
     setup.shape = Arc::new(Tape::new(&doc.g, drawn));
-    match sim::solve_cached(&setup, ctx) {
+    match sim::solve_cached_checked(&setup, ctx) {
         Ok(sol) => match (sol.report.failure, sol.report.buckle) {
             (Some(why), _) => failed(why),
-            (None, Some(b)) => Part { failure: b.failure.clone(), buckle: Some(b), h: sol.h },
+            (None, Some(b)) => Part { failure: b.failure.clone(), failure_named: None, buckle: Some(b), h: sol.h },
             (None, None) => failed("its solve gave no buckling analysis".into()),
         },
-        Err(why) => failed(why),
+        Err(why) => Part { buckle: None, failure: Some(why.to_string()), failure_named: why.into_named(), h: setup.h },
     }
 }
 
-/// A cached layout: the tolerance it was solved to, and the layout.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Cached {
     tol: f64,
     layout: Layout,
 }
 
-/// Runs topology `name`: its study set up (at `res`, if given) and
-/// optimized. Cached by the question as the solver reads it (the study's
-/// `Setup::key`, with the settings and `keep`), in memory and on disk; a
-/// tighter cached tolerance serves looser requests.
+/// Cached in memory and on disk by the study's `Setup::key` with the
+/// settings and `keep`; a tighter cached tolerance serves looser requests.
 pub fn run(doc: &mut lang::Doc, ctx: &Ctx, name: &str, res: Option<f64>, tol: f64) -> Result<Layout, InkError> {
     let def = doc.pick::<TopologyDef>("topology", Some(name))?;
     let (study, volume_fraction, iterations, filter, keep) = (def.study.clone(), def.volume_fraction, def.iterations, def.filter, def.keep);
@@ -309,22 +263,33 @@ pub fn run(doc: &mut lang::Doc, ctx: &Ctx, name: &str, res: Option<f64>, tol: f6
     });
     let settings = Settings { volume_fraction, iterations, filter, keep };
     let words = format!("topology {volume_fraction:?} {iterations} {filter:?} {}", settings.keep.is_some());
-    let key = setup.key_with(ctx, &words, &settings.keep.iter().map(|k| &**k).collect::<Vec<_>>());
+    let key = setup.key_with(ctx, &words, &settings.keep.iter().map(|k| &**k).collect::<Vec<_>>()).map(|(k, at)| (cache::key(crate::code(), k), at));
+    let rename = |l: &mut Layout| {
+        l.sol.report.name_from(&setup);
+        let loads: Vec<&str> = setup.loads.iter().map(|l| l.name.as_str()).collect();
+        let fixes: Vec<&str> = setup.fixes.iter().map(|f| f.name.as_str()).collect();
+        l.part.rename(&loads, &fixes);
+    };
     if let Some((k, _)) = key {
         if let Some((ctol, l)) = doc.solved.get(&k).and_then(|v| v.downcast_ref::<(f64, Layout)>())
             && *ctol <= tol
         {
-            return Ok(l.clone());
+            let mut l = l.clone();
+            rename(&mut l);
+            return Ok(l);
         }
         if let Some(Cached { tol: ctol, layout: mut l }) = cache::load::<Cached>("topology", k)
             && ctol <= tol
+            && l.sol.report.valid_for(&setup)
+            && l.sol.report.reactions.len() == setup.fixes.len()
+            && l.part.valid_ordinals(setup.loads.len(), setup.fixes.len())
         {
             l.sol.report.cached = true;
             doc.solved.insert(k, Arc::new((ctol, l.clone())));
+            rename(&mut l);
             return Ok(l);
         }
     }
-    // In the context the key projects: what it leaves out is not read.
     let at = key.as_ref().map_or(ctx, |(_, at)| at);
     let mut record = None;
     let sol = sim::solve_redesigned(&setup, at, &mut |a| {
@@ -332,9 +297,8 @@ pub fn run(doc: &mut lang::Doc, ctx: &Ctx, name: &str, res: Option<f64>, tol: f6
         Ok(())
     })
     .map_err(|m| InkError::msg(format!("topology '{name}': {m}")))?;
-    let mut layout = Layout { sol, record: record.expect("a redesigned solve ran its redesign"), part: Part { buckle: None, failure: None, h: setup.h } };
+    let mut layout = Layout { sol, record: record.expect("a redesigned solve ran its redesign"), part: Part { buckle: None, failure: None, failure_named: None, h: setup.h } };
     layout.part = part(doc, at, &study, setup, &layout);
-    // A failed solve is not a result to serve again.
     if let Some((k, _)) = key
         && layout.sol.report.failure.is_none()
     {
@@ -349,8 +313,8 @@ mod tests {
     use super::*;
     use sim::{Fix, Held, Load, Motion, Physics, RegionSel, Setup};
 
-    /// A 12 x 2 x 2 beam on two pins about y (at x = -5.5, and a roller in z
-    /// at x = 5.5), 1 N down over its middle, E 1000, nu 0, res 1.
+    /// 12 x 2 x 2 beam, pin about y at x = -5.5, roller in z at x = 5.5,
+    /// 1 N down over its middle, E 1000, nu 0, res 1.
     fn pinned_beam() -> (Setup, Ctx) {
         use crate::graph::{Graph, NodeId, UnOp, Var};
         let mut g = Graph::new();
@@ -410,12 +374,8 @@ mod tests {
 
     #[test]
     fn slopes_take_a_pins_turn_as_no_stiffness() {
-        // At every design the cells' energies (each times its stiffness)
-        // sum to the compliance, and the slope summed over the design is
-        // the compliance's change with every design variable at once (the
-        // filter one cell: each cell's own). Summing u^T A u over a pin's
-        // cells counted its free turn: 61.04 against 0.0213 N mm.
-        // The probe is read on the thread the redesign ran on: the solve's.
+        // Summing u^T A u over a pin's cells once counted its free turn
+        // (61.04 vs 0.0213 N mm). PROBE is thread-local: read it inside the redesign.
         let run = |vf: f64| {
             let (s, ctx) = pinned_beam();
             let top = Settings { volume_fraction: vf, iterations: 1, filter: Some(1.0), keep: None };
@@ -449,8 +409,6 @@ mod tests {
                 let e = a.energies();
                 let work = mult.iter().zip(&e).map(|(m, e)| m * e).sum::<f64>();
                 assert!((work / c - 1.0).abs() < 1e-6, "rigid {rigid}: energies {work}, compliance {c}");
-                // A nonuniform perturbation changes the distribution of a
-                // hold's weight and the ratio of a lent traction's two scales.
                 let delta: Vec<f64> = (0..a.cells()).map(|i| (i % 7) as f64 - 3.0).collect();
                 let slope = |t: f64, a: &mut dyn sim::Assembly| a.solve(&mult.iter().zip(&delta).map(|(m, d)| m + t * d).collect::<Vec<_>>(), s.tol);
                 let step = 1e-4;
@@ -463,9 +421,6 @@ mod tests {
         }
     }
 
-    /// A small grid's solves run on the threads it keeps busy, not the
-    /// caller's every thread (48 cells: one): the study's solve sizes its
-    /// threads to its grid.
     #[test]
     fn a_small_grid_runs_on_few_threads() {
         let (s, ctx) = pinned_beam();
@@ -482,8 +437,6 @@ mod tests {
         assert_eq!(threads, 1);
     }
 
-    /// A kept region's cells come back at density 1, solid, whatever the
-    /// budget left the rest (here a beam kept below x = 4, at a 0.3 budget).
     #[test]
     fn kept_cells_come_back_solid() {
         use crate::graph::{Graph, Var};
@@ -506,4 +459,27 @@ mod tests {
         assert!(!kept.is_empty());
         assert!(kept.iter().all(|&d| d == 1.0), "{kept:?}");
     }
+
+    #[test]
+    fn part_failure_without_buckle_renames_load_and_validates_ordinals() {
+        use crate::graph::{Graph, Var};
+        let (mut s, ctx) = pinned_beam();
+        let mut g = Graph::new();
+        let x = g.var(Var::X);
+        let far = g.constant(50.0);
+        let miss = g.sub(far, x);
+        s.loads[0].region = RegionSel::Field(Arc::new(Tape::new(&g, miss)));
+        let Err(err) = sim::solve_checked(&s, &ctx) else { panic!("load outside part must fail") };
+        let part = Part { buckle: None, failure: Some(err.to_string()), failure_named: err.into_named(), h: s.h };
+        assert!(part.failure.as_deref().unwrap().contains("load 'down'"), "{:?}", part.failure);
+        let mut back: Part = serde_json::from_slice(&serde_json::to_vec(&part).unwrap()).unwrap();
+        assert!(back.valid_ordinals(1, 2));
+        assert!(!back.valid_ordinals(0, 2));
+        back.rename(&["shove"], &["hinge", "slide"]);
+        let renamed = back.failure.as_deref().unwrap();
+        assert!(renamed.contains("load 'shove'") && !renamed.contains("down"), "{renamed}");
+    }
 }
+
+// `code()`, the cache-key identity of this crate (build.rs). Must stay last.
+include!(concat!(env!("OUT_DIR"), "/code.rs"));

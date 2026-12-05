@@ -59,8 +59,9 @@ hold. Other expectations go in its file, a line each:
 
 A model's inputs (an STL it imports) are committed beside it.
 
-Answers are cached in ~/.cache/ink, keyed by the question and a hash of
-the `ink` binary, so the first run after a code change recomputes them.
+Answers are cached in ~/.cache/ink, keyed by the question and the code of
+the crates that computed it, so the first run after a change to those
+crates recomputes them.
 
 The slow set (`benchmarks/run.sh`) is what is too slow for every change:
 the slow benchmarks, the guide's answers, the heavy models (`SLOW` in

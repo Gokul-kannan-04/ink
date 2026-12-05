@@ -1,15 +1,7 @@
-//! What ink's queries (mass, distance, interfere, clearance) and claims
-//! say of the cases they cannot answer, and why: a body with no density, a
-//! published mass, a dead point, a call's time limit, a band the value
-//! lies outside. Kernel only; they were ext's (ink-ext tests/cli
-//! studies.rs), where a change to their words here went untested.
-
 use crate::common::*;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-/// An egg crate's cells, 0.16 mm across in a 60 x 60 x 1 slab: no proof
-/// fits in its boxes, nor its estimate in its cells.
 const CRATE: &str = "(max (box 60 60 1) (* (sin (* 20 x)) (sin (* 20 y))))";
 
 fn message_has(value: &Value, expected: &[&str]) {
@@ -19,7 +11,6 @@ fn message_has(value: &Value, expected: &[&str]) {
     }
 }
 
-/// Numbers compared as numbers (0 is 0.0), the rest as JSON.
 fn same(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
@@ -29,67 +20,75 @@ fn same(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// A number, NaN where it is none (so every comparison with it fails).
 fn n(v: &Value) -> f64 {
     v.as_f64().unwrap_or(f64::NAN)
 }
 
-/// Whether a string contains `text`.
 fn has(v: &Value, text: &str) -> bool {
     v.as_str().is_some_and(|s| s.contains(text))
 }
 
-/// Whether any string of a list contains `text`.
 fn any_has(v: &Value, text: &str) -> bool {
     v.as_array().is_some_and(|a| a.iter().any(|w| has(w, text)))
 }
 
-/// A list's rows by a key of theirs (`name`, `target`).
 fn by(v: &Value, key: &str) -> BTreeMap<String, Value> {
     v.as_array().unwrap_or_else(|| panic!("not a list: {}", pretty(v))).iter().map(|r| (r[key].as_str().unwrap_or("?").to_string(), r.clone())).collect()
 }
 
-/// Each target's mass, by target.
-fn masses(d: &Value) -> BTreeMap<String, f64> {
-    by(&d["targets"], "target").into_iter().map(|(k, v)| (k, n(&v["mass"]))).collect()
+fn fresh<S: AsRef<std::ffi::OsStr>>(sc: &Scratch, args: impl IntoIterator<Item = S>) -> Ink {
+    sc.ink(args).env("INK_NO_CACHE", "1")
 }
 
-/// The call's time limit (INK_DEADLINE) `secs` from now; searches stop 3 s
-/// before it.
+fn first(d: &Value) -> Value {
+    d["requirements"][0].clone()
+}
+
 fn deadline(secs: f64) -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
     format!("{:.3}", now + secs)
 }
 
-/// A call answering afresh (INK_NO_CACHE), its TMPDIR the scratch's.
-fn fresh<S: AsRef<std::ffi::OsStr>>(sc: &Scratch, args: impl IntoIterator<Item = S>) -> Ink {
-    sc.ink(args).env("INK_NO_CACHE", "1")
-}
-
-/// The first claim of an `ink require` answer.
-fn first(d: &Value) -> Value {
-    d["requirements"][0].clone()
+#[test]
+fn a_timed_query_loads_std_sweeps() {
+    let sc = Scratch::new("timed-sweeps");
+    for (name, field) in [
+        ("sweep", "(sweep (rect-2d 2 2) (vec (vec 0 0 0) (vec 10 0 0)) (vec 0 0 1))"),
+        ("path-sweep", "(path-sweep (rect-2d 2 2) (path (vec (path-line (vec 0 0 0) (vec 10 0 0))) (vec 0 0 1)))"),
+    ] {
+        let file =
+            sc.model(&format!("{name}.ink"), &format!("(import \"std\")\n(body swept (shape {field}))\n(assembly root (instance a swept) (instance b swept (at (move 0 3 0))))"));
+        for command in ["interfere", "render", "mass"] {
+            let d = fresh(&sc, [command, &file, "--timeout", "0.000001"]).ok();
+            assert_eq!(d["stopped"], true, "{name} / {command}: {d}");
+        }
+    }
 }
 
 #[test]
-fn an_interfere_past_the_time_limit_begins_no_moving_pair() {
-    // Interfere's moving pairs are stepped one after another: past the
-    // limit the rest are not begun (each pair's setup alone ran Limestone's
-    // 49,000 ten minutes past its limit).
-    let sc = Scratch::new("st-interfere-limit");
-    let blocks: String = (0..6).map(|i| format!(" (instance s{i} block (at (move {} 0 0)))", 3 * i)).collect();
-    let slid = sc.model(
-        "limit-slide.ink",
-        &format!("(import \"std\")\n(t-span 0 1s)\n(body block (shape (box 2 2 2)))\n(assembly root (instance m block (at (move (* 15 (/ t 1s)) 0 1.5))){blocks})\n"),
-    );
-    let d = fresh(&sc, ["interfere", &slid]).env("INK_DEADLINE", deadline(-1.0)).ok();
-    let pairs = d["pairs"].as_array().cloned().unwrap_or_default();
-    let moving: Vec<&Value> = pairs.iter().filter(|p| p["pair"].as_array().is_some_and(|x| x.iter().any(|t| t == "root/m"))).collect();
-    assert!(d["stopped"] == json!(true) && moving.len() >= 5 && moving.iter().all(|p| verdict(p) == "unknown" && has(&p["hint"], "not checked")), "{}", pretty(&d));
+fn a_stopped_enclosure_does_not_say_a_shape_is_unbounded() {
+    let sc = Scratch::new("timed-enclosures");
+    let file = sc.model("far.ink", "(import \"std\")\n(body part (shape (move (box 2 2 2) 2000 0 0)))");
+    for command in ["bounds", "mass", "check", "render", "slice", "components"] {
+        let d = fresh(&sc, [command, &file, "--timeout", "0.000001"]).ok();
+        let text = d.to_string();
+        assert_eq!(d["stopped"], true, "{command}: {d}");
+        assert!(!text.contains("not proven bounded") && !text.contains("\"unbounded\":true") && !text.contains("\"empty\":true"), "{command}: {d}");
+    }
+
+    let published = sc.model("published.ink", "(import \"std\")\n(body part (shape (box 10 10 10)) (attr mass 1g))");
+    let d = fresh(&sc, ["mass", &published, "--timeout", "0.000001"]).ok();
+    assert_eq!(d["stopped"], true, "{d}");
+    message_has(&d["reason"], &["published mass", "stopped by the time limit"]);
+
+    let contact = sc.model("contact.ink", "(import \"std\")\n(body part (shape (box 2 2 2)))\n(assembly root (instance a part) (instance b part) (contact a b (box 3 3 3)))");
+    let d = fresh(&sc, ["require", &contact, "--timeout", "0.000001"]).ok();
+    assert!(d["stopped"] == true && d["all_yes"] == false, "{d}");
+    message_has(&d["reason"], &["contact zone", "stopped by the time limit"]);
 }
 
 #[test]
-fn an_interfere_with_cli_timeout_stops_cleanly_and_reports_what_finished() {
+fn an_interfere_stopped_before_planning_has_no_pair_counts() {
     let sc = Scratch::new("st-interfere-cli-timeout");
     let blocks: String = (0..6).map(|i| format!(" (instance s{i} block (at (move {} 0 0)))", 3 * i)).collect();
     let slid = sc.model(
@@ -99,21 +98,62 @@ fn an_interfere_with_cli_timeout_stops_cleanly_and_reports_what_finished() {
              (assembly root (instance m block (at (move (* 15 (/ t 1s)) 0 1.5))){blocks})\n"
         ),
     );
-    // A tiny --timeout expires before the moving-pair loop runs, stopping cleanly
-    // with `stopped: true` and returning all pairs (unstarted ones marked unknown).
-    let d = fresh(&sc, ["interfere", &slid, "--timeout", "0.0001"]).ok();
-    let pairs = d["pairs"].as_array().cloned().unwrap_or_default();
-    let moving: Vec<&Value> = pairs.iter().filter(|p| p["pair"].as_array().is_some_and(|x| x.iter().any(|t| t == "root/m"))).collect();
-    assert!(d["stopped"] == json!(true) && moving.len() >= 5 && moving.iter().all(|p| verdict(p) == "unknown" && has(&p["hint"], "not checked")), "{}", pretty(&d));
+    let stopped = [fresh(&sc, ["interfere", &slid]).env("INK_DEADLINE", deadline(-1.0)).ok(), fresh(&sc, ["interfere", &slid, "--timeout", "0.000001"]).ok()];
+    for d in stopped {
+        assert!(d["stopped"] == true && d["planning_incomplete"] == true && d["pairs"] == json!([]), "{}", pretty(&d));
+        for key in ["pairs_apart_by_bounding_boxes", "overlapping_pairs", "undecided_pairs", "near_pairs"] {
+            assert!(d.get(key).is_none(), "{}", pretty(&d));
+        }
+    }
 
-    // A generous --timeout with a unit suffix completes without stopping.
     let done = fresh(&sc, ["interfere", &slid, "--timeout", "2min"]).ok();
     assert!(done.get("stopped").is_none() && done["overlapping_pairs"].as_u64().unwrap_or(0) >= 1, "{}", pretty(&done));
 }
 
-/// Stopped during the upgrade pass on moving pairs, interfere keeps every
-/// holding pair's earlier sampled answer instead of overwriting it with
-/// unknown, and finishes promptly once the time limit passes.
+#[test]
+fn interfere_counts_an_estimated_overlap_in_its_total() {
+    let sc = Scratch::new("interfere-estimated-overlap");
+    let model = sc.model(
+        "sampled.ink",
+        r#"(import "std")
+(body block (shape (box 2 2 2)))
+(body sampled (shape (grid-bake (box 2 2 2) (res 0.25))))
+(assembly root (instance a block) (instance b sampled))"#,
+    );
+    let threads = std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| THREADS.into());
+    let d = fresh(&sc, ["interfere", &model]).env("RAYON_NUM_THREADS", threads).ok();
+    assert_eq!(d["pairs"].as_array().unwrap().len(), 1);
+    assert_eq!(d["pairs"][0]["status"], "fails");
+    assert_eq!(d["pairs"][0]["accuracy"], Value::Null);
+    assert_eq!(d["overlapping_pairs"], 1);
+    assert_eq!(d["overlapping_pairs_estimated"], 1);
+}
+
+#[test]
+fn a_pair_with_a_moving_field_gives_the_same_rows_on_one_and_four_threads() {
+    let sc = Scratch::new("interfere-thread-count");
+    let model = sc.model(
+        "moving-field.ink",
+        "(import \"std\")\n(t-span 0 1s)\n(body base (shape (box 10 10 2)))\n\
+         (body moving (shape (move (cylinder-z (+ 1 (/ t 1s)) 2) (* 8 (/ t 1s)) 0 0)))\n\
+         (assembly root (instance m moving (at (move 0 0 1.75)))\n\
+           (instance a base (at (move 7 0 0))) (instance b base (at (move 16.75 0 0))))\n",
+    );
+    let rows = |threads: &str| {
+        let mut doc = fresh(&sc, ["interfere", &model]).env("RAYON_NUM_THREADS", threads).ok();
+        let rows = doc["pairs"].as_array_mut().unwrap();
+        for row in rows.iter_mut() {
+            let row = row.as_object_mut().unwrap();
+            row.remove("ms");
+            row.remove("cached");
+        }
+        rows.clone()
+    };
+    let one = rows("1");
+    assert!(one.len() >= 2 && one.iter().any(|row| verdict(row) == "fails"), "{one:?}");
+    assert_eq!(one, rows("4"));
+}
+
 #[test]
 fn an_interfere_stopped_during_upgrades_keeps_its_decided_pairs() {
     let sc = Scratch::new("st-interfere-upgrade-stop");
@@ -124,9 +164,6 @@ fn an_interfere_stopped_during_upgrades_keeps_its_decided_pairs() {
           (for i (range 6) (instance slat-$i slat (path-link-at tread (- (* i 20) moved) 20))))\n";
     let f = sc.model("belt.ink", model);
     let log = sc.path("progress.jsonl");
-    // Give enough time for the first pass to decide all pairs so the stop lands
-    // inside the upgrade pass (`between`), while still stopping before all
-    // upgrades finish.
     let (at, (d, cpu)) = once_the_work_runs(2.0, |at| {
         _ = std::fs::remove_file(&log);
         let (limit, stop) = stop_at(at);
@@ -134,9 +171,6 @@ fn an_interfere_stopped_during_upgrades_keeps_its_decided_pairs() {
         let all_begun = d["pairs"].as_array().is_some_and(|p| p.iter().all(|p| !has(&p["hint"], "not checked")));
         (d["stopped"] == json!(true) && all_begun, (d, cpu))
     });
-    // Record the first decided status reported for each pair (from the first
-    // pass, before upgrades). Stopping an upgrade must never turn a pair that
-    // already held into unknown.
     let mut first_decided: BTreeMap<String, String> = BTreeMap::new();
     for l in std::fs::read_to_string(&log).unwrap_or_default().lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
         if let Some(st) = l["status"].as_str()
@@ -160,25 +194,17 @@ fn an_interfere_stopped_during_upgrades_keeps_its_decided_pairs() {
 
 #[test]
 fn mass_reads_the_materials_density_else_its_density_attr_and_a_density_named_that_a_body_lacks_is_an_error() {
-    // petg's 1270 kg/m^3 is 0.00127 g/mm^3, so a 20 mm cube is 10.16 g; its
-    // own density attribute wins. A density named that a body lacks
-    // (misspelled) is an error, not a mass of volume times 1.
     let sc = Scratch::new("st-material");
     let mat = sc.model(
         "mat.ink",
         "(import \"std\")\n(body a (shape (box 20 20 20)) (attr material \"petg\"))\n(body b (shape (box 20 20 20)) (attr material \"petg\") (attr density 2g/cm3))\n",
     );
-    let m = masses(&sc.ink(["mass", &mat]).ok());
+    let m: BTreeMap<String, f64> = by(&sc.ink(["mass", &mat]).ok()["targets"], "target").into_iter().map(|(k, v)| (k, n(&v["mass"]))).collect();
     assert!((m["a"] - 10.16).abs() < 0.01 && (m["b"] - 16.0).abs() < 0.01, "{m:?}");
     let e = sc.ink(["mass", &mat, "--density", "densitty"]).err()["error"].clone();
     assert!(e["message"] == "'a' has no attr 'densitty'" && e["hint"] == "its attrs: material", "mass: {}", pretty(&e));
 }
 
-/// A unit cube of 0.001 g/mm^3 a hundred thousand kilometres out keeps
-/// its principal moments, 1/6000 g mm^2 each: its moments are taken about
-/// a point near it, not about the origin, where its distance squared
-/// would round them to nothing. A density attribute below zero is refused
-/// before anything is weighed.
 #[test]
 fn a_distant_body_keeps_its_moments_and_a_negative_density_is_refused() {
     let sc = Scratch::new("mass-far");
@@ -194,7 +220,6 @@ fn a_distant_body_keeps_its_moments_and_a_negative_density_is_refused() {
     assert!(has(&e["message"], "--density mx on 'b'") && has(&e["message"], "-3.95"), "{}", pretty(&e));
 }
 
-/// A steel body, and two placings of a body with no density.
 const BARE: &str = r#"(import "std")
 (body steel (shape (box 10 10 10)) (attr material "steel"))
 (body bare (shape (box 10 10 10)))
@@ -204,12 +229,6 @@ const BARE: &str = r#"(import "std")
 
 #[test]
 fn a_body_with_no_density_has_no_mass_and_the_total_names_it_once_by_body() {
-    // Never its volume at 1 g/mm^3 summed with grams; the total names it
-    // rather than leave it out (a stepper's stator, before it read the
-    // motor's published density, put 66,724 "g" in a total of 66,734). Why
-    // is said once, in the total, by body: a robot placing one bare body
-    // 936 times said it on every target (422 KB of 922). A shape that is no
-    // body has no mass, picked keys and all.
     let sc = Scratch::new("st-bare");
     let bare = sc.model("bare.ink", BARE);
     let d = sc.ink(["mass", &bare]).ok();
@@ -236,8 +255,6 @@ fn a_body_with_no_density_has_no_mass_and_the_total_names_it_once_by_body() {
 
 #[test]
 fn a_claim_over_a_body_with_no_density_names_it_and_its_file() {
-    // A claim says it in the same words; an imported body is
-    // named with its file.
     let sc = Scratch::new("st-bare-claim");
     sc.model("bare.ink", BARE);
     let claim = sc.model("bare-claim.ink", "(import \"bare.ink\" as k)\n(assembly root (instance b k.bare))\n(require light (integral root (attr density) < 10))\n");
@@ -255,9 +272,6 @@ fn a_claim_over_a_body_with_no_density_names_it_and_its_file() {
 
 #[test]
 fn an_assemblys_published_mass_is_shared_by_its_bodies_measured_at_the_params_defaults() {
-    // The bodies it places weigh it together, each placed body counted, a
-    // steel shaft at its own density, the rest sharing what remains,
-    // measured at the params' defaults: a wider case weighs more.
     let sc = Scratch::new("st-drive-mass");
     let am = sc.model(
         "drive-mass.ink",
@@ -286,9 +300,6 @@ fn an_assemblys_published_mass_is_shared_by_its_bodies_measured_at_the_params_de
 
 #[test]
 fn an_assemblys_mass_that_gives_no_body_a_density_is_a_warning() {
-    // Every body here has its own material, so the 5000 g is not used (it
-    // read 174 g, silently): check warns, its assembly says why it is not
-    // met, and the bodies weigh their materials.
     let sc = Scratch::new("st-inert");
     let inert = sc.model(
         "inert-mass.ink",
@@ -318,8 +329,6 @@ fn an_assemblys_mass_that_gives_no_body_a_density_is_a_warning() {
 
 #[test]
 fn check_warns_of_a_mass_too_dense_for_its_bodies_boxes_as_mass_refuses_it() {
-    // 1.2 kg in 36 cm³ (trial 9's first payload): 0.033 g/mm³, past any
-    // material, over its box alone: check says what mass and effort say.
     let sc = Scratch::new("st-dense");
     let dense = sc.model("dense.ink", "(import \"std\")\n(body payload (shape (box 60 30 20)) (attr mass 1.2kg))\n(assembly root (instance p payload))\n");
     let c = sc.ink(["check", &dense]).ok();
@@ -336,7 +345,6 @@ fn check_warns_of_a_mass_too_dense_for_its_bodies_boxes_as_mass_refuses_it() {
 
 #[test]
 fn a_full_check_warns_of_a_published_mass_that_cannot_be_weighed_and_load_measures_none() {
-    // Lighter than its own-density bodies: its assembly says why it is not met.
     let sc = Scratch::new("st-heavy");
     let heavy = sc.model(
         "heavy-mass.ink",
@@ -350,7 +358,6 @@ fn a_full_check_warns_of_a_published_mass_that_cannot_be_weighed_and_load_measur
             && n(&a["published"]) == 20.0
             && a["met"] == json!(false)
             && has(&a["why"], "more than its published 20 g")
-            // Check refuses a mass without weighing it, so --load says it is checked there, not measured.
             && same(al, &json!({"published": 20, "met": null, "why": "checked by ink check, not with --load"})),
         "{}\n{}\n{}\n{}",
         pretty(&c["warnings"]),
@@ -362,9 +369,6 @@ fn a_full_check_warns_of_a_published_mass_that_cannot_be_weighed_and_load_measur
 
 #[test]
 fn a_published_mass_nothing_weighs_does_not_refuse_a_toleranced_claim() {
-    // A claim that does not weigh it holds over the band (it was refused:
-    // "mass 'b.mass-density' depends on ranged 'w'"); one that weighs it
-    // over the band still is.
     let sc = Scratch::new("st-tol-mass");
     let base = "(import \"std\")\n(param w 20 (tol -0.5 0.5))\n(body b (shape (box w 10 10)) (attr mass 10g))\n(require fits (subset (shape-of b) (box 30 30 30)))\n";
     let a = sc.ink(["require", &sc.model("tol-mass.ink", base)]).ok();
@@ -372,14 +376,6 @@ fn a_published_mass_nothing_weighs_does_not_refuse_a_toleranced_claim() {
     assert!(a["counts"] == json!({"yes": 1}) && has(&r["error"]["message"], "depends on ranged 'w'"), "{}\n{}", pretty(&a), pretty(&r));
 }
 
-/// Two proofs that rested on what a field does not show. 1e16 + (x - x + 0.5) less 1e16 is 0.5 in
-/// real numbers; x - x dropped to a float 0 let the sums fold in floats to 0, and "<= 0" held. Now
-/// the dropped term is an exact 0 and what folds with it a band about its rounding, so the claim is
-/// not a yes (a float can not resolve 0.5 beside 1e16: not settled); so of a term of t over a
-/// motion. The same sum of constants as written is 0.5 in real numbers too: a value claim on constants
-/// is decided in them, not by the floats it folds to (which say 0), so "<= 0" is a no. And
-/// a slope promise whose k reads x, warped by a frame that jumps (a select), bounded the field along
-/// a way that leaves the frame's image: the range claim held where the field is +2; now it fails.
 #[test]
 fn a_proof_rests_on_no_more_than_the_field_shows() {
     let sc = Scratch::new("field-shows");
@@ -391,8 +387,6 @@ fn a_proof_rests_on_no_more_than_the_field_shows() {
     let time = "(import \"std\")\n(t-span 0 1s)\n(require of-t (value (- (+ 1e16 (+ (* 0 (/ t 1s)) 0.5)) 1e16) <= 0))\n";
     let d = sc.ink(["require", &sc.model("time.ink", time)]).any();
     assert_ne!(d["requirements"][0]["status"], "holds", "{}", pretty(&d));
-    // Evaluated at a point, such a band is no float: a shape truly 0.2 outside everywhere, its float
-    // 0.3 inside, is given with its band and not said inside.
     let band = sc.model("band.ink", "(import \"std\")\n(body b (shape (- (- (+ 1e16 (+ (* 0 x) 0.5)) 1e16) 0.3)))\n");
     let e = sc.ink(["eval", &band, "--points", "[[0,0,0]]"]).any();
     let row = &e["targets"][0]["results"]["rows"][0];
@@ -404,9 +398,6 @@ fn a_proof_rests_on_no_more_than_the_field_shows() {
     assert_eq!(d["requirements"][0]["status"], "fails", "{}", pretty(&d));
 }
 
-/// A claim on a material's strength: Prusament PLA's yield is the maker's typical coupon result,
-/// so a claim reading it is an estimate naming it, never a proven yes; 6061-T6's is a
-/// specification minimum, and the same claim on it is proven; the number written out is too.
 #[test]
 fn a_typical_strength_makes_a_claim_on_it_an_estimate() {
     let sc = Scratch::new("typical-strength");
@@ -421,11 +412,6 @@ fn a_typical_strength_makes_a_claim_on_it_an_estimate() {
     }
 }
 
-/// A published mass written with its tolerance, 4.19 g within 0.5 mg, nearly all of it a known 1 cm
-/// ball: what is left for a 1 mm cube is 1.2 mg at 4.19 g, and 0.7 to 1.7 mg over the tolerance. A
-/// claim on the cube is asked over the tolerance, its density found again at each mass: under 3 mg
-/// holds, under 1.3 mg fails (it held at the mass's value alone). Exact, the mass leaves 1.2 mg. A
-/// tolerance whose low end leaves the cube nothing (the ball outweighs it) says so.
 #[test]
 fn a_published_masss_tolerance_reaches_what_shares_it() {
     let sc = Scratch::new("mass-tolerance");
@@ -448,9 +434,6 @@ fn a_published_masss_tolerance_reaches_what_shares_it() {
     assert!(none["status"] == "unknown" && pretty(&none).contains("leaves these bodies nothing"), "{}", pretty(&none));
 }
 
-/// A 100 g assembly of a rigid base and a spring that shrinks over the motion: each keeps the mass
-/// it has at t = 0 (71.8 and 28.2 g), where one density found again at each moment moved 8.5 g from
-/// the spring to the base by t = 1.5.
 #[test]
 fn bodies_sharing_a_published_mass_keep_theirs_as_one_deforms() {
     let sc = Scratch::new("kept-share");
@@ -472,9 +455,6 @@ fn bodies_sharing_a_published_mass_keep_theirs_as_one_deforms() {
 
 #[test]
 fn a_published_mass_whose_volume_does_not_settle_loads_and_says_so() {
-    // An egg crate: its density is the finest measurement, and what
-    // reads it says unsettled, and why (it was a load error). A sheet
-    // (1000:1) no longer is: its walls are proven.
     let sc = Scratch::new("st-sheet");
     let sheet = sc.model("sheet.ink", &format!("(import \"std\")\n(body sheet (shape {CRATE}) (attr mass 2.7g))\n"));
     let s = sc.ink(["mass", &sheet]).ok();
@@ -493,12 +473,6 @@ fn a_published_mass_whose_volume_does_not_settle_loads_and_says_so() {
     assert_eq!(report["requirements"][1]["status"], "fails");
 }
 
-/// A published mass on a thread: 35 g on a T8 x 100 lead screw (four
-/// starts, a trapezoid on the thread's angle and height, its crests and
-/// roots cylinders), 0.0093 g/mm³. Its crests and roots meet its flanks at
-/// edges, so their boxes' slopes span two faces; bounded so, its volume
-/// was 0.0061..0.0235 g/mm³ in density, past the range, and what read it
-/// unknown. Bounded on each face apart, it holds.
 #[test]
 fn a_published_mass_on_a_thread_is_read() {
     let sc = Scratch::new("st-lead-screw");
@@ -519,8 +493,6 @@ fn a_published_mass_on_a_thread_is_read() {
 
 #[test]
 fn check_lists_an_assemblys_published_mass_met_and_unsettled_where_its_density_is() {
-    // Met by the density it derives (check listed no assembly's mass: a
-    // part's showed its bodies' density, not the mass).
     let sc = Scratch::new("st-sheets");
     let nested = sc.model(
         "sheets.ink",
@@ -533,7 +505,6 @@ fn check_lists_an_assemblys_published_mass_met_and_unsettled_where_its_density_i
         n(&root["published"]) == 10.0
             && root["met"] == json!(true)
             && root["density"] == "root.mass-density"
-            // Check measures only the densities another mass reads (inner's): root's is measured where read.
             && root.get("unsettled").is_none()
             && inner["met"] == json!(true)
             && has(&inner["unsettled"]["inner.mass-density"], "halving"),
@@ -544,7 +515,6 @@ fn check_lists_an_assemblys_published_mass_met_and_unsettled_where_its_density_i
 
 #[test]
 fn a_published_mass_is_of_the_defaults_and_sums_at_the_placed_centroids() {
-    // A size param scales it; its density is measured at the defaults.
     let sc = Scratch::new("st-placed-mass");
     let mat = sc.model(
         "placed.ink",
@@ -567,10 +537,6 @@ fn a_published_mass_is_of_the_defaults_and_sums_at_the_placed_centroids() {
     }
 }
 
-/// What reads a field for more than its sign reads only what the field shows. A term negative
-/// everywhere (1e-10 under 0 at z = 3) adds no surface, so a 10 mm cube is thick, not 2 mm. A strip
-/// swept round a 3 mm bend on edge (its 10 mm square to the bend's plane) does not fold; laid flat it
-/// does.
 #[test]
 fn a_field_is_read_for_its_sign_and_only_what_it_shows() {
     let sc = Scratch::new("field-sign");
@@ -589,8 +555,6 @@ fn a_field_is_read_for_its_sign_and_only_what_it_shows() {
 
 #[test]
 fn a_distance_to_an_empty_assembly_and_a_thickness_no_sample_measured_say_so() {
-    // An empty assembly is the empty shape to distance, as an empty body is;
-    // a wall no sample falls on is not measured: never a passing thickness.
     let sc = Scratch::new("st-empty");
     let mat = sc.model(
         "empty.ink",
@@ -603,17 +567,6 @@ fn a_distance_to_an_empty_assembly_and_a_thickness_no_sample_measured_say_so() {
 
 #[test]
 fn a_clearance_no_cell_size_decides_ends_at_its_first_stuck_box_with_the_accuracy_it_holds_to() {
-    // A box of slabs turned 45 degrees about z, extruded, reads 21.9
-    // beside its corner where the other's corner is 31.02 away (boxes of
-    // slabs along the axes are proven apart by the gaps between their
-    // sides). Claimed clear by 31, best first, the box nearest a violation
-    // is refined first; stuck at the finest cells, it ends the way: under a
-    // second, where passes to the limit took 8 s per claim and 30 s per
-    // distance. A 2 mm cube, turned too, 24.001 mm off a's corner, claimed
-    // clear by 24: the way covering a (many times the undecided volume)
-    // waits while the cube's leads. Each gives the accuracy it holds to
-    // (a's field proves 21.9 of the 31 claimed), and the finest cells as
-    // their narrowest side (a cell is never halved along the span).
     let sc = Scratch::new("st-edges");
     let edges = sc.model(
         "edges.ink",
@@ -631,7 +584,6 @@ fn a_clearance_no_cell_size_decides_ends_at_its_first_stuck_box_with_the_accurac
     let (lo, at, hi) = (n(&d["lower_proven"]), n(&d["undecided_at"]), n(&d["upper_witness"]));
     let rows = a.as_array().cloned().unwrap_or_default();
     let acc = n(&a[0]["accuracy_attained"]);
-    // What a's field reads at b's corner.
     let field = 31.02 / 2f64.sqrt();
     let finest = |x: &Value| x["hint"].as_str().and_then(|h| h.split("cells, about ").nth(1)?.split(' ').next()?.parse::<f64>().ok());
     assert!(
@@ -658,8 +610,6 @@ fn a_cavities_claim_past_20000_cells_across_is_an_error() {
 
 #[test]
 fn an_overlap_with_a_probe_box_thinner_than_twice_the_accuracy_is_unknown_its_hint_saying_so() {
-    // A probe box thinner than twice the accuracy holds no point deeper than
-    // it: unknown, saying so and what decides it (claims are answered once).
     let sc = Scratch::new("st-probe-box");
     let pb = sc.model(
         "probe-box.ink",
@@ -676,9 +626,6 @@ fn an_overlap_with_a_probe_box_thinner_than_twice_the_accuracy_is_unknown_its_hi
     );
 }
 
-/// A failure names the bodies at its witness, by the paths of the instances placing them, for
-/// each shape it compares: the two that overlap, the one member of a whole assembly there, the
-/// nearest of each side of a clearance; none where a probe is in no body.
 #[test]
 fn a_failure_names_the_bodies_at_its_witness() {
     let s = Scratch::new("at-witness");
@@ -701,10 +648,6 @@ fn a_failure_names_the_bodies_at_its_witness() {
     );
 }
 
-/// A shape is a regular solid: two blocks written flush are one, a point on their join is in it
-/// (main read it as outside, a 0), one on the outer face is not, and a point claim, a subset
-/// across the join and `ink eval` all say so; a block cut through by a gap with a width is two
-/// solids, a point in the gap outside.
 #[test]
 fn a_shape_is_a_regular_solid() {
     let s = Scratch::new("regular-solid");
@@ -736,9 +679,6 @@ fn a_shape_is_a_regular_solid() {
     );
 }
 
-/// A cut that is 0 where it is empty, (subtract a (min 0 x)), leaves the part's field 0 over the
-/// half where x > 0, which by what a shape is reads as outside: check says so, by its point, and a
-/// claim reads it as the definition does (a point there, a box there, are not in the part).
 #[test]
 fn a_field_of_0_over_a_volume_is_said_not_silently_read() {
     let s = Scratch::new("zero-volume");
@@ -755,10 +695,6 @@ fn a_field_of_0_over_a_volume_is_said_not_silently_read() {
     assert!(warned && row("point-in")["status"] == "fails" && row("box-in")["status"] == "fails" && row("block-in")["status"] == "holds", "{}\n{}", pretty(&check), pretty(&d));
 }
 
-/// Two plates of one thickness filleted where they meet: just above their caps each reads
-/// distance to its cap's edge, and the plain fillet adds a ridge past them (material above z =
-/// 2.6), which ink check warns of, naming the form; given the caps' plane the fillet fills the
-/// corner below it and nothing above, and check says nothing.
 #[test]
 fn a_fillet_of_shapes_with_caps_in_one_plane_is_warned_of_and_capped() {
     let s = Scratch::new("fillet-caps");
@@ -783,10 +719,6 @@ fn a_fillet_of_shapes_with_caps_in_one_plane_is_warned_of_and_capped() {
 
 #[test]
 fn a_value_outside_its_own_band_is_warned_of_and_measured_saying_so() {
-    // 8 f9 written from its basic size: the band 7.951..7.987 excludes 8.
-    // check warns, naming the param and its band; distance and mass, which
-    // work at the value, say they measured 8 (outside_band), unless --param
-    // gives the size; a value in its band says nothing.
     let s = Scratch::new("outside-band");
     let src = |pin: &str| {
         format!(
@@ -816,8 +748,6 @@ fn a_value_outside_its_own_band_is_warned_of_and_measured_saying_so() {
     );
 }
 
-/// A volume, integral or mean claim is decided by its proven bounds, not its estimate, which has none: a
-/// ball of radius 10 (4188.790 mm^3) was answered yes to "volume > 4189" and "mass > 4.189 g".
 #[test]
 fn an_integral_claim_is_not_decided_by_its_estimate_alone() {
     let sc = Scratch::new("integral-estimate");
@@ -832,9 +762,6 @@ fn an_integral_claim_is_not_decided_by_its_estimate_alone() {
     }
 }
 
-/// `ink eval` says inside by the field's outward-rounded bounds, as a probe claim does: x < 0.3 written
-/// (x + 1e9) - 1e9 - 0.3 has (0.30000001, 0, 0) 1e-8 outside, where its float says inside; the bounds
-/// reach across 0, so it is not said inside.
 #[test]
 fn eval_does_not_say_inside_where_the_bounds_reach_across_zero() {
     let sc = Scratch::new("eval-absorb");
@@ -844,9 +771,6 @@ fn eval_does_not_say_inside_where_the_bounds_reach_across_zero() {
     assert_ne!(*inside, Value::Bool(true), "{}", pretty(&e));
 }
 
-/// A value claim on constants is one float, checked as a point and called exact: 1 ft / 12 in > 1 is a
-/// yes, sin 30 deg >= 0.5 a no, cos 90 deg > 0 a yes, sqrt 2 squared > 2 a yes; each was wrong. Now
-/// decided in real numbers: the foot a proven no, the rest within rounding of their limits, not settled.
 #[test]
 fn a_value_claim_on_constants_carries_their_rounding() {
     let sc = Scratch::new("val-float");
@@ -858,8 +782,6 @@ fn a_value_claim_on_constants_carries_their_rounding() {
     let d = sc.ink(["require", &m]).any();
     let status = |name: &str| d["requirements"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap()["status"].clone();
     assert!(status("ft") != "holds" && status("sin30") != "fails" && status("cos90") != "holds" && status("root2") != "holds", "{}", pretty(&d));
-    // Decimals and units written as decimals are exact fractions, so what they decide is proven: a foot is
-    // twelve inches, three tenths are three tenths.
     let exact = sc.model(
         "exact.ink",
         "(import \"std\")\n(require ft-is-12in (value (- 1ft 12in) >= 0))\n(require ft-not-over (value (- 1ft 12in) > 0))\n\
@@ -871,12 +793,6 @@ fn a_value_claim_on_constants_carries_their_rounding() {
     assert_eq!(got, want, "{}", pretty(&d));
 }
 
-/// A param written in digits is, in a value claim, the fraction they write, as a literal is: with big a
-/// param of 1e16, (big + 1) - big >= 1 is a proven yes (floats said 0, a proven no), and a cable carrier's
-/// 334 mm in links of a record's 16.7 (ceil(334 / 16.7) of them) is exactly 334, a proven yes at >= and a
-/// proven no at >; times a written 1.00000000000000001 it is more than itself (its float is 1). A param
-/// computed through something inexact (1e16 times sqrt 2) is its float, its
-/// arithmetic rounded outward as a range's: not settled.
 #[test]
 fn a_value_claim_reads_a_written_param_as_its_digits() {
     let sc = Scratch::new("param-exact");
@@ -896,9 +812,6 @@ fn a_value_claim_reads_a_written_param_as_its_digits() {
     assert_eq!(got, want, "{}", pretty(&d));
 }
 
-/// `ink mass` states no error it cannot stand behind: a ball whose field is a step (-1 in, +1 out) is
-/// estimated on cells (4189.0146 mm^3, where it is 4188.790), and given with the bounds the proof reached,
-/// which hold it, and no spread (two halvings that happened to agree made one of 1.6e-5 g).
 #[test]
 fn a_sampled_mass_states_its_proven_bounds_and_no_spread() {
     let sc = Scratch::new("mass-spread");
@@ -906,4 +819,130 @@ fn a_sampled_mass_states_its_proven_bounds_and_no_spread() {
     let t = &sc.ink(["mass", &m]).any()["targets"][0];
     let b = &t["mass_bounds"];
     assert!(t.get("spread").is_none() && b[0].as_f64() <= Some(4.188790205) && Some(4.188790205) <= b[1].as_f64(), "{}", pretty(t));
+}
+
+#[test]
+fn check_reports_the_kernel_sources_fingerprint() {
+    let sc = Scratch::new("check-sources");
+    sc.model("spec.json", r#"{"w": 10}"#);
+    let m = sc.model("part.ink", "(import \"std\")\n(def w (get (read-json \"spec.json\") \"w\"))\n(body p (shape (box w 10 10)))\n");
+    let expected = format!("{:032x}", ink::load_file_importing(std::path::Path::new(&m), &[], &[]).unwrap().sources());
+    let full = sc.ink(["check", &m]).ok();
+    let load = sc.ink(["check", &m, "--load"]).ok();
+    assert_eq!(full["sources"].as_str(), Some(expected.as_str()), "{}", pretty(&full));
+    assert_eq!(load["sources"].as_str(), Some(expected.as_str()), "{}", pretty(&load));
+    assert_ne!(expected, "00000000000000000000000000000000");
+
+    sc.model("spec.json", r#"{"w": 20}"#);
+    let changed = sc.ink(["check", &m, "--load"]).ok();
+    let changed_fp = changed["sources"].as_str().unwrap();
+    assert_eq!(changed_fp.len(), 32);
+    assert_ne!(changed_fp, expected);
+
+    sc.model("spec.json", r#"{"w": 10}"#);
+    let restored = sc.ink(["check", &m, "--load"]).ok();
+    assert_eq!(restored["sources"].as_str(), Some(expected.as_str()));
+}
+
+#[test]
+fn mass_reports_the_kernel_sources_fingerprint() {
+    let sc = Scratch::new("mass-sources");
+    sc.model("spec.json", r#"{"w": 10}"#);
+    let m = sc.model("part.ink", "(import \"std\")\n(def w (get (read-json \"spec.json\") \"w\"))\n(body p (shape (box w 10 10)) (attr density 1g/cm3))\n");
+    let check = sc.ink(["check", &m, "--load"]).ok();
+    let mass = sc.ink(["mass", &m, "--res", "1"]).ok();
+    assert_eq!(mass["sources"], check["sources"], "{}", pretty(&mass));
+    assert_eq!(mass["sources"].as_str().map(str::len), Some(32));
+    sc.model("spec.json", r#"{"w": 20}"#);
+    assert_ne!(sc.ink(["mass", &m, "--res", "1"]).ok()["sources"], check["sources"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn check_sources_fingerprint_changes_when_symlinked_inputs_swap() {
+    use std::os::unix::fs::symlink;
+    let sc = Scratch::new("check-sources-symlink-swap");
+    let dir = std::path::PathBuf::from(sc.path("swap"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ten = dir.join("ten.json");
+    let twenty = dir.join("twenty.json");
+    std::fs::write(&ten, r#"{"w": 10}"#).unwrap();
+    std::fs::write(&twenty, r#"{"w": 20}"#).unwrap();
+    let left = dir.join("left.json");
+    let right = dir.join("right.json");
+    symlink(&ten, &left).unwrap();
+    symlink(&twenty, &right).unwrap();
+    let model = dir.join("swap.ink");
+    std::fs::write(
+        &model,
+        "(import \"std\")\n(def left (get (read-json \"left.json\") \"w\"))\n(def right (get (read-json \"right.json\") \"w\"))\n\
+         (body plate (shape (box left right 10)))\n(body ballast (shape (box left 10 10)) (attr density 1g/cm3))\n\
+         (assembly root (instance p plate) (instance b ballast (at (move 0 0 20))) (attr mass 1.5g))\n",
+    )
+    .unwrap();
+    let model_s = model.to_string_lossy().into_owned();
+    let ink_path = dir.to_string_lossy().into_owned();
+
+    let a = sc.ink(["check", &model_s, "--load"]).env("INK_PATH", &ink_path).ok();
+    let fp_a = a["sources"].as_str().unwrap().to_owned();
+
+    std::fs::remove_file(&left).unwrap();
+    std::fs::remove_file(&right).unwrap();
+    symlink(&twenty, &left).unwrap();
+    symlink(&ten, &right).unwrap();
+    let b = sc.ink(["check", &model_s, "--load"]).env("INK_PATH", &ink_path).ok();
+    let fp_b = b["sources"].as_str().unwrap().to_owned();
+    assert_ne!(fp_a, fp_b, "swapping symlinked inputs must produce distinct sources fingerprints");
+
+    std::fs::remove_file(&left).unwrap();
+    symlink(&ten, &left).unwrap();
+    let c = sc.ink(["check", &model_s, "--load"]).env("INK_PATH", &ink_path).ok();
+    let fp_c = c["sources"].as_str().unwrap().to_owned();
+    assert_ne!(fp_c, fp_a);
+    assert_ne!(fp_c, fp_b);
+
+    let root_a = dir.join("root_a");
+    let root_b = dir.join("root_b");
+    let work = dir.join("work");
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(root_a.join("spec.json"), r#"{"w": 10}"#).unwrap();
+    std::fs::write(root_b.join("spec.json"), r#"{"w": 20}"#).unwrap();
+    let link_a = work.join("dir_a");
+    let link_b = work.join("dir_b");
+    symlink(&root_a, &link_a).unwrap();
+    symlink(&root_b, &link_b).unwrap();
+    let dir_model = work.join("dir_swap.ink");
+    std::fs::write(
+        &dir_model,
+        "(import \"std\")\n(def a (get (read-json \"dir_a/spec.json\") \"w\"))\n(def b (get (read-json \"dir_b/spec.json\") \"w\"))\n(body p (shape (box a b 10)))\n",
+    )
+    .unwrap();
+    let dir_model_s = dir_model.to_string_lossy().into_owned();
+    let two_roots = std::env::join_paths([&root_a, &root_b]).unwrap().to_string_lossy().into_owned();
+    let d1 = sc.ink(["check", &dir_model_s, "--load"]).env("INK_PATH", &two_roots).ok();
+    let fp_d1 = d1["sources"].as_str().unwrap().to_owned();
+    std::fs::remove_file(&link_a).unwrap();
+    std::fs::remove_file(&link_b).unwrap();
+    symlink(&root_b, &link_a).unwrap();
+    symlink(&root_a, &link_b).unwrap();
+    let d2 = sc.ink(["check", &dir_model_s, "--load"]).env("INK_PATH", &two_roots).ok();
+    let fp_d2 = d2["sources"].as_str().unwrap().to_owned();
+    assert_ne!(fp_d1, fp_d2, "swapping symlinked directories that are INK_PATH roots must change sources");
+
+    let direct_model = dir.join("ab_swap.ink");
+    std::fs::write(
+        &direct_model,
+        "(import \"std\")\n(def a (get (read-json \"root_a/spec.json\") \"w\"))\n(def b (get (read-json \"root_b/spec.json\") \"w\"))\n(body p (shape (box a b 10)))\n",
+    )
+    .unwrap();
+    let direct_s = direct_model.to_string_lossy().into_owned();
+    let e1 = sc.ink(["check", &direct_s, "--load"]).env("INK_PATH", &two_roots).ok();
+    let fp_e1 = e1["sources"].as_str().unwrap().to_owned();
+    std::fs::write(root_a.join("spec.json"), r#"{"w": 20}"#).unwrap();
+    std::fs::write(root_b.join("spec.json"), r#"{"w": 10}"#).unwrap();
+    let e2 = sc.ink(["check", &direct_s, "--load"]).env("INK_PATH", &two_roots).ok();
+    let fp_e2 = e2["sources"].as_str().unwrap().to_owned();
+    assert_ne!(fp_e1, fp_e2, "exchanging contents across two INK_PATH roots with identical relative names must change sources");
 }

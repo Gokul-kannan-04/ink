@@ -1,12 +1,8 @@
-//! What the integration tests share.
-// A file whose tests all need a package this build lacks uses none of it.
+// Shared across integration test targets that use subsets of these helpers.
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
 
-/// A directory of a test's own under the system's temporary directory
-/// (`ink-TAG-PID`), empty when made and removed with what is in it when
-/// dropped, a test that panics too: tests leave nothing behind.
 pub struct Scratch(PathBuf);
 
 impl Scratch {

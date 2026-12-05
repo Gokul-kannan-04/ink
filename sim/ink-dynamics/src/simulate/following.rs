@@ -5,20 +5,16 @@ use super::types::{Following, Layout, Ringing, Span, Springs};
 use crate::model::springs::At;
 
 impl Simulation {
-    /// What its springs did over the span (stepped to its end, or where it
-    /// stops): each released joint's following error (Springs).
     pub fn springs(&self) -> Springs {
         let model = &self.model;
         let joints = model.released();
         let lines = model.spring_lines();
-        let mut p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = self.progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         self.step(&mut p, self.span.1);
         let modal = self.modal(&p);
         let traj = &p.traj;
         {
             let end = *traj.t.last().expect("a knot");
-            // Where the written motion comes to rest for good: past the last
-            // knot where a written coordinate moves or accelerates.
             let moving = |t: f64| {
                 model
                     .written(t)
@@ -29,10 +25,6 @@ impl Simulation {
                 Some(k) if k + 1 < traj.t.len() => Some(traj.t[k + 1]),
                 Some(_) => None,
             };
-            // Each stepped deviation's ringing's centre (its static rest at
-            // the end, a sag under gravity), every one removed before the
-            // ringing is projected onto the modes: another's offset would
-            // weigh on the modes it takes part in.
             let rested = self.rest_at(&p, end);
             let centres: Vec<f64> = (0..self.lay.w.len())
                 .map(|w| {
@@ -52,7 +44,6 @@ impl Simulation {
                 let i = self.lay.ns + w;
                 let unit = if *turn { 180.0 / std::f64::consts::PI } else { 1.0 };
                 let x = |t: f64| unit * traj.at(i, t).map_or(0.0, |v| v[0]);
-                // Its knots and its turning points, where its extremes are.
                 let turns = traj.moments(i, (traj.t[0], end));
                 let mut at: Vec<f64> = traj.t.iter().copied().chain(turns.iter().copied()).collect();
                 at.sort_by(f64::total_cmp);
@@ -82,10 +73,6 @@ impl Simulation {
         }
     }
 
-    /// Where the springs hold the released joints at rest at moment t (the
-    /// simulated coordinates where the last knot has them, every speed
-    /// none): its ringing's centre, a sag under gravity. None where none is
-    /// found.
     fn rest_at(&self, p: &Progress, t: f64) -> Option<Vec<f64>> {
         let (ns, nr) = (self.lay.ns, self.lay.nr);
         if nr == 0 {
@@ -98,13 +85,6 @@ impl Simulation {
         rest(st, &m.fr, &m.noise_r).ok()
     }
 
-    /// The springs' modes at the last knot (their stiffness along the
-    /// stepped deviations, those without inertia condensed, and their
-    /// inertia; the simulated coordinates as they move), and the state's
-    /// ringing about its centres projected onto them: for stepped deviation
-    /// w and every one's ringing's centre, the frequency of the mode
-    /// carrying most of w's ringing there (Hz) and its share. None where
-    /// nothing is released.
     fn modal(&self, p: &Progress) -> Option<Box<dyn Fn(usize, &[f64]) -> Option<(f64, f64)> + '_>> {
         let (ns, nw) = (self.lay.ns, self.lay.w.len());
         if nw == 0 || !p.last.two_sided {
@@ -115,7 +95,6 @@ impl Simulation {
         let (lam, shapes) = modes_of(&m, &p.last.keff)?;
         let (y, v) = (p.y[ns..n].to_vec(), p.y[n + ns..2 * n].to_vec());
         Some(Box::new(move |w: usize, centres: &[f64]| {
-            // The state about the ringings' centres.
             let d: Vec<f64> = y.iter().zip(centres).map(|(a, c)| a - c).collect();
             let mut best: Option<(f64, f64)> = None;
             let mut total = 0.0;
@@ -135,14 +114,6 @@ impl Simulation {
     }
 }
 
-/// Where the springs hold the released joints at rest: their deviations
-/// where the springs' pull along each balances what the parts need there
-/// (`fr`: gravity, the loads), by Newton's method on their piecewise linear
-/// pull (a span taut or slack), their stiffness's pseudo-inverse leaving a
-/// direction nothing holds where it is. Err: a joint where their pull does
-/// not balance what is needed past the rounding (`noise`): a span gone
-/// slack under the load, a joint nothing holds against one, or the slack
-/// pattern found no rest in 16 passes.
 pub(super) fn rest(st: &At, fr: &[f64], noise: &[f64]) -> Result<Vec<f64>, usize> {
     let nr = fr.len();
     let mut d = vec![0.0; nr];
@@ -172,12 +143,6 @@ pub(super) fn rest(st: &At, fr: &[f64], noise: &[f64]) -> Result<Vec<f64>, usize
     Ok(d)
 }
 
-/// Whether a spring holds a motion `phi` of the stepped deviations at
-/// deviations `d`, those carrying no inertia following it (K_yy^-1 K_yw): a
-/// line or a joint's stiffness stretching along it (springs::stretches),
-/// each deviation scaled by `unit` (a stepped one's, the square root of its
-/// inertia along itself; one carrying none, 1). Each spring is judged on its
-/// own, so a stiff one elsewhere hides no soft one's hold.
 pub(super) fn holds(st: &At, d: &[f64], lay: &Layout, unit: &[f64], phi: &[f64]) -> bool {
     let mut z = vec![0.0; lay.nr];
     let mut scale = vec![1.0; lay.nr];
@@ -189,7 +154,6 @@ pub(super) fn holds(st: &At, d: &[f64], lay: &Layout, unit: &[f64], phi: &[f64])
         let k = st.stiffness(d);
         let kyy: Vec<Vec<f64>> = lay.y.iter().map(|&a| lay.y.iter().map(|&b| k[a][b]).collect()).collect();
         let pull: Vec<f64> = lay.y.iter().map(|&a| lay.w.iter().zip(phi).map(|(&b, p)| k[a][b] * p).sum()).collect();
-        // As the condensed stiffness takes them (condensed): none where K_yy is singular.
         if let Some(lu) = Lu::of(kyy) {
             for (&j, x) in lay.y.iter().zip(lu.solve(&pull)) {
                 z[j] = -x;

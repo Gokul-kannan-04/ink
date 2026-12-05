@@ -3,8 +3,6 @@ use ink_core::v3::{cross, dot, norm};
 use rayon::prelude::*;
 use std::collections::HashMap;
 
-/// A closed mesh's triangles by the squares of side `s` their extents
-/// across y and z meet, to find what a ray along +x crosses.
 pub(super) struct Solid {
     s: f64,
     squares: HashMap<[i64; 2], Vec<u32>>,
@@ -12,7 +10,6 @@ pub(super) struct Solid {
 }
 
 impl Solid {
-    /// None unless the mesh is closed: each edge two triangles'.
     pub(super) fn new(verts: &[V3], tris: &[[u32; 3]], s: f64) -> Option<Solid> {
         let mut edges: HashMap<(u32, u32), u32> = HashMap::with_capacity(3 * tris.len());
         for t in tris {
@@ -43,9 +40,7 @@ impl Solid {
         Some(Solid { s, squares, cubes })
     }
 
-    /// Whether `p` lies inside the solid (a ray from it along +x crosses
-    /// its triangles an odd number of times); None where the ray meets an
-    /// edge or vertex, or `p` lies on a triangle, as rounding can tell.
+    /// Odd crossings of a ray along +x; None where it meets an edge or vertex, as rounding can tell.
     pub(super) fn inside(&self, verts: &[V3], tris: &[[u32; 3]], p: V3) -> Option<bool> {
         let key = [(p[1] / self.s).floor() as i64, (p[2] / self.s).floor() as i64];
         let mut odd = false;
@@ -64,15 +59,12 @@ impl Solid {
                 }
                 odd ^= x > p[0];
             } else if !(d0 < -eps || d1 < -eps || d2 < -eps) || !(d0 > eps || d1 > eps || d2 > eps) {
-                // On an edge or vertex across y and z (or the triangle is
-                // edge-on there): only if p is not plainly outside it.
                 return None;
             }
         }
         Some(odd)
     }
 
-    /// Whether a triangle lies within `r` of `p` (r taken no more than `s`).
     pub(super) fn near(&self, verts: &[V3], tris: &[[u32; 3]], p: V3, r: f64) -> bool {
         let r = r.min(self.s);
         if r <= 0.0 {
@@ -86,10 +78,6 @@ impl Solid {
     }
 }
 
-/// The cubes `s` across that triangle `p` may pass through, each once: in
-/// each column along the axis its normal is nearest, the cubes between its
-/// plane's heights over the column, of the columns its shadow meets. As
-/// many as its area takes, not its box.
 fn cubes_of(p: [V3; 3], s: f64, mut f: impl FnMut([i64; 3])) {
     let at = |x: f64| (x / s).floor() as i64;
     let lo: V3 = std::array::from_fn(|a| p[0][a].min(p[1][a]).min(p[2][a]));
@@ -110,12 +98,9 @@ fn cubes_of(p: [V3; 3], s: f64, mut f: impl FnMut([i64; 3])) {
         }
         return;
     }
-    // The plane's height over (x, y) along w.
     let height = |x: f64, y: f64| p[0][w] - (n[u] * (x - p[0][u]) + n[v] * (y - p[0][v])) / n[w];
     for iu in at(lo[u])..=at(hi[u]) {
         let (a, b) = (iu as f64 * s, (iu + 1) as f64 * s);
-        // The shadow's v over this strip: its corners in it and where its
-        // edges cross the strip's sides.
         let (mut v0, mut v1) = (f64::INFINITY, f64::NEG_INFINITY);
         for k in 0..3 {
             let (q, r) = (p[k], p[(k + 1) % 3]);
@@ -145,8 +130,7 @@ fn sub3(a: V3, b: V3) -> V3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
-/// The point of triangle `t` nearest `p` (Ericson, Real-Time Collision
-/// Detection, 5.1.5).
+/// Ericson, Real-Time Collision Detection, 5.1.5.
 fn closest_on_triangle(p: V3, t: [V3; 3]) -> V3 {
     let [a, b, c] = t;
     let (ab, ac, ap) = (sub3(b, a), sub3(c, a), sub3(p, a));
@@ -182,12 +166,6 @@ fn closest_on_triangle(p: V3, t: [V3; 3]) -> V3 {
     at(vb * denom, vc * denom)
 }
 
-/// Vertices placed by `qef` may make triangles that pass through others
-/// where sheets come within a cell of each other: the slack past the cell,
-/// or two patches of one cell placed across each other. Each vertex of a
-/// triangle that crosses another goes to its crossings' mean inside its
-/// cell (`safe`), round after round while that changes one; sharp edges
-/// and corners elsewhere keep their place.
 pub(super) fn untangle(verts: &mut [V3], safe: &[V3], tris: &[[u32; 3]], h: f64) {
     for _ in 0..4 {
         let mut moved = false;
@@ -205,10 +183,6 @@ pub(super) fn untangle(verts: &mut [V3], safe: &[V3], tris: &[[u32; 3]], h: f64)
     }
 }
 
-/// The triangles that pass through another sharing no vertex with them:
-/// an edge of one through the other's inside. Found in a grid of cubes `s`
-/// across, each triangle in those it passes through (a pair in several
-/// tested in each).
 pub fn crossing(verts: &[V3], tris: &[[u32; 3]], s: f64) -> Vec<u32> {
     let bounds = |t: &[u32; 3]| {
         let p = t.map(|i| verts[i as usize]);

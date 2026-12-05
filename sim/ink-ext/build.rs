@@ -1,8 +1,3 @@
-// The distribution holds the packages it depends on: each package crate's
-// build script declares its package (`cargo::metadata=package=PATH`) and
-// its part of the language reference (`spec=FILE`), which reach this one
-// as DEP_<LINKS>_PACKAGE and DEP_<LINKS>_SPEC. Adding a package to ext's
-// `ink` is its dependency line in Cargo.toml.
 use std::path::PathBuf;
 
 fn main() {

@@ -25,14 +25,11 @@ pub(super) fn required_drives(doc: &crate::Doc, roots: Vec<(u32, [interval::I; 3
     drives
 }
 
-/// Load-time consumers that replace a field with numbers or samples must
-/// retain its domain, or decline to materialize it.
 pub(crate) fn needs_speed(doc: &crate::Doc, f: u32) -> bool {
     doc.g.has_speed_reads() && !doc.g.motion_reads(f).is_empty() && !required_drives(doc, vec![(f, [interval::I::ENTIRE; 3])]).is_empty()
 }
 
-/// The derivative at an endpoint needs its two-sided neighbourhood. In
-/// particular, a clock fixed exactly at a switch cannot see just one side.
+// Derivatives at endpoints/switches require a two-sided neighbourhood.
 fn neighbourhood((a, b): (f64, f64)) -> (f64, f64) {
     (a.next_down(), b.next_up())
 }
@@ -42,21 +39,14 @@ pub(super) fn drive_jump(v: &mut ModelView, read: DriveRead, b: [interval::I; 3]
     let check = LocalDrive::new(&v.doc, read);
     let moving: Vec<_> = v.doc.solves_read(&[drive]).into_iter().filter(|&i| v.doc.solves[i].on_t).collect();
     let roots: Vec<_> = std::iter::once(drive).chain(at.into_iter().flatten()).collect();
-    // A refused input is unavailable, not a jump: say so as its refusal.
     if let Err(e) = v.want(&roots) {
         return Some((span, Evidence::Unsolved(e), false));
     }
     if let Some(e) = v.refusal(&roots) {
         return Some((span, Evidence::Unsolved(e), false));
     }
-    // At its own clock, a simulated coordinate has the position and
-    // speed shared by consecutive integration steps. Composing it with a
-    // globally Lipschitz unary operation (e.g. a turn's sine) preserves
-    // that property. Commands are checked separately in required_drives.
+    // Simulated coordinates preserve C^1 continuity under globally Lipschitz unary ops.
     if !moving.is_empty() && at.is_none() && !read.near_params && !read.near_space.contains(&true) && v.ctx.p_spans.iter().next().is_none() {
-        // The speed of an integrated coordinate as a claim writes it,
-        // (diff q t), is a marked node, not the form's own: match it
-        // exactly, and nothing else that carries a speed mark.
         let coordinates: Vec<(u32, usize)> = moving.iter().filter_map(|&i| v.doc.ext[v.doc.solves[i].ext].form.integrated_coordinate().map(|q| (q, i))).collect();
         let speeds: Vec<(u32, u32, usize)> = coordinates.into_iter().map(|(q, i)| (v.doc.derivative(q, Var::T), q, i)).collect();
         let mut f = drive;
@@ -92,8 +82,7 @@ pub(super) fn drive_jump(v: &mut ModelView, read: DriveRead, b: [interval::I; 3]
         let mut ctx = scope.as_ref().map_or_else(|| v.ctx.clone(), |(c, k)| c.with_param(*k, s));
         ctx.t = ink_core::eval::span_mid(s);
         ctx.t_span = Some(s);
-        // The local clock and coordinates may have been warped. Provider
-        // values and rates are always enclosed on the model clock.
+        // Provider values/rates are enclosed on the model clock, not warped local time.
         ctx.p_spans = ink_core::eval::ParamSpans::new(ctx.p_spans.iter().map(|p| (p.k, p.span)));
         check.bounded(ctx, b)
     })?;
@@ -104,7 +93,6 @@ pub(super) fn drive_jump(v: &mut ModelView, read: DriveRead, b: [interval::I; 3]
     ))
 }
 
-/// A derivative before any warp, and the map at which it is evaluated.
 struct LocalDrive {
     tape: Tape,
     coords: Option<[Tape; 4]>,
@@ -147,15 +135,9 @@ impl LocalDrive {
     }
 }
 
-/// A scalar load on a package's own clock. Its model parameters are held
-/// while the package advances local time; model-clock providers are
-/// checked separately by `jumps`. Do this before using a cached solution.
 pub fn check_local_clock(doc: &crate::Doc, ctx: &Ctx, f: u32, span: (f64, f64)) -> Result<(), InkError> {
     for &read in doc.g.motion_reads(f) {
         if let MotionRead::Drive(read) = read {
-            // Local time advances with the supplied parameter values held.
-            // A derivative through a model-time provider also requires its
-            // path, which this local interval does not enclose.
             let inputs: Vec<_> = std::iter::once(read.field).chain(read.at.into_iter().flatten()).collect();
             if doc.solves_read(&inputs).iter().any(|&i| doc.solves[i].on_t) {
                 return Err(InkError::msg("the load's speed reads a moving model parameter on its own clock; its rate is not bounded over both clocks"));
@@ -173,14 +155,11 @@ pub fn check_local_clock(doc: &crate::Doc, ctx: &Ctx, f: u32, span: (f64, f64)) 
     Ok(())
 }
 
-/// Whether a shape's own field (not its placement) reads t: a placed
-/// body's, or any part of a union or intersection of them.
 pub(super) fn own_field_moves(v: &ModelView, f: u32) -> bool {
     match v.doc.placement_of(f) {
         Some(p) => claims::reads_t(v, &[p.shape]),
         None => match v.doc.g.nodes[f as usize] {
             Node::Bin(BinOp::Min | BinOp::Max, a, b) => own_field_moves(v, a) || own_field_moves(v, b),
-            // Outside a contact zone (interfere's max(b, -zone)).
             Node::Tag(_, a) | Node::Un(UnOp::Neg, a) => own_field_moves(v, a),
             _ => claims::reads_t(v, &[f]),
         },

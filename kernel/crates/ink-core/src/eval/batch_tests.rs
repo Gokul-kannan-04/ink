@@ -1,16 +1,9 @@
-//! The batched point evaluators against one point at a time: values,
-//! gradients and undefined cases the same to the bit, however many points
-//! share a batch and wherever an output reuses an operand's slot.
-
 use super::diagnostics::{undefined_cases, values};
 use super::{Ctx, L, eval_dual, eval_grads, eval_point, eval_points};
 use crate::V3;
 use crate::graph::{BinOp, Graph, UnOp, Var};
 use crate::tape::{Op, Tape};
 
-/// A field with each undefined case the walk reports, some guarded (a
-/// select's untaken branch, a min's or max's losing side, ties between
-/// them), named, and long enough that outputs reuse operand slots.
 fn field() -> (Graph, Tape) {
     let mut g = Graph::new();
     let (x, y, z) = (g.var(Var::X), g.var(Var::Y), g.var(Var::Z));
@@ -22,10 +15,8 @@ fn field() -> (Graph, Tape) {
     let w = g.sub(one, zz);
     let log = g.un(UnOp::Ln, w);
     let log = g.tag("log", log);
-    // ln x where it wins the min (x <= y), or ties it.
     let lx = g.un(UnOp::Ln, x);
     let low = g.min(lx, y);
-    // 1 / (y - 1) only where x < 0 selects it, ln z only where not.
     let ym = g.sub(y, one);
     let inv = g.bin(BinOp::Div, one, ym);
     let lz = g.un(UnOp::Ln, z);
@@ -45,8 +36,6 @@ fn field() -> (Graph, Tape) {
     (g, tape)
 }
 
-/// Points on a grid of zeros, signs and ties, more than a batch, not a
-/// whole number of them.
 fn points() -> Vec<V3> {
     let v = [-1.0, -0.0, 0.0, 0.5, 1.0, 2.0];
     let mut pts = Vec::new();
@@ -67,20 +56,23 @@ fn the_test_field_reuses_operand_slots() {
     assert!(tape.code.iter().any(|ins| matches!(ins.op, Op::Bin(_) | Op::Un(_)) && (ins.out == ins.a || ins.out == ins.b)));
 }
 
+fn assert_grads_match_dual(tape: &Tape, ctx: &Ctx, pts: &[V3], sizes: &[usize], label: &str) {
+    for &n in sizes {
+        let got = eval_grads(tape, ctx, &pts[..n]);
+        for (p, g) in pts[..n].iter().zip(got) {
+            let d = eval_dual(tape, ctx, *p);
+            assert_eq!(g.map(f64::to_bits), [d[0], d[1], d[2], d[3]].map(f64::to_bits), "{label} at {p:?} in {n}");
+        }
+    }
+}
+
 #[test]
 fn batched_gradients_are_each_points_own() {
     let (_, tape) = field();
     let ctx = Ctx::new(0.0, vec![]);
     let pts = points();
     assert!(pts.len() > L && !pts.len().is_multiple_of(L));
-    // Every lane width eval_grads picks, and points whose batch is full or not.
-    for n in [1, 2, 8, 9, 16, 17, 32, 33, L, pts.len()] {
-        let got = eval_grads(&tape, &ctx, &pts[..n]);
-        for (p, g) in pts[..n].iter().zip(got) {
-            let d = eval_dual(&tape, &ctx, *p);
-            assert_eq!(g.map(f64::to_bits), [d[0], d[1], d[2], d[3]].map(f64::to_bits), "at {p:?} in {n}");
-        }
-    }
+    assert_grads_match_dual(&tape, &ctx, &pts, &[1, 2, 8, 9, 16, 17, 32, 33, L, pts.len()], "field");
 }
 
 #[test]
@@ -98,8 +90,6 @@ fn batched_values_are_each_points_own() {
     }
 }
 
-/// `undefined_cases` one point at a time: the walk it batches, as it was
-/// written before it was.
 fn undefined_one_by_one(tape: &Tape, ctx: &Ctx, pts: &[V3]) -> Vec<(&'static str, usize, Option<u32>, usize, [u64; 3])> {
     let n = tape.ssa.len();
     let mut owner: Vec<Option<u32>> = vec![None; n];
@@ -169,8 +159,6 @@ fn batched_undefined_cases_are_each_points_own() {
     let ctx = Ctx::new(0.0, vec![]);
     let pts = points();
     let mut kinds = std::collections::HashSet::new();
-    // In grid order, reversed and shuffled: which case a point meets first,
-    // and so the order of cases whose counts tie, differs between them.
     let orders = [pts.clone(), pts.iter().rev().copied().collect(), (0..pts.len()).map(|k| pts[k * 7 % pts.len()]).collect::<Vec<_>>()];
     for pts in &orders {
         for n in [1, 2, 15, 16, 17, 64, 65, pts.len()] {
@@ -179,8 +167,6 @@ fn batched_undefined_cases_are_each_points_own() {
             kinds.extend(got.iter().map(|u| (u.0, u.2.map(|k| g.tag_names[k as usize].clone()))));
         }
     }
-    // Each kind is met, and each of the select's guarded branches where it
-    // is taken.
     for what in ["division by zero", "ln of a negative", "a negative base to a power that is not a whole number"] {
         assert!(kinds.iter().any(|k| k.0 == what), "{what}: {kinds:?}");
     }
@@ -188,9 +174,6 @@ fn batched_undefined_cases_are_each_points_own() {
     assert!(kinds.contains(&("ln of a negative", Some("else".to_string()))), "{kinds:?}");
 }
 
-/// Every operation's batched gradient, its output in an operand's slot and
-/// apart from it, against one point at a time, at zeros, infinities, NaN
-/// and huge values, over more points than a batch and not a whole number.
 #[test]
 fn every_operations_batched_gradient_is_each_points_own() {
     let v = [f64::NEG_INFINITY, -1.5, -1.0, -0.0, 0.0, 0.3, 1.0, 2.0, 1e300, f64::INFINITY, f64::NAN];
@@ -204,16 +187,8 @@ fn every_operations_batched_gradient_is_each_points_own() {
     }
     assert!(pts.len() > L && !pts.len().is_multiple_of(L));
     let ctx = Ctx::new(0.0, vec![]);
-    let check = |name: String, tape: &Tape| {
-        for n in [1, 3, 8, 13, 16, 31, 32, 50, L, pts.len()] {
-            let got = eval_grads(tape, &ctx, &pts[..n]);
-            for (p, g) in pts[..n].iter().zip(got) {
-                let d = eval_dual(tape, &ctx, *p);
-                assert_eq!(g.map(f64::to_bits), [d[0], d[1], d[2], d[3]].map(f64::to_bits), "{name} at {p:?} in {n}");
-            }
-        }
-    };
-    // In its operand's slot (x y - z dies into it), and apart (y + z read after).
+    let sizes = [1, 3, 8, 13, 16, 31, 32, 50, L, pts.len()];
+    let check = |name: String, tape: &Tape| assert_grads_match_dual(tape, &ctx, &pts, &sizes, &name);
     let fields = |g: &mut Graph, op: &dyn Fn(&mut Graph, u32, u32) -> u32| {
         let (x, y, z) = (g.var(Var::X), g.var(Var::Y), g.var(Var::Z));
         let xy = g.mul(x, y);
@@ -237,7 +212,6 @@ fn every_operations_batched_gradient_is_each_points_own() {
         let mut g = Graph::new();
         let f = fields(&mut g, &|g, a, b| g.bin(op, a, b));
         check(format!("{op:?}"), &Tape::new(&g, f));
-        // Both operands the output's slot.
         let mut g = Graph::new();
         let f = fields(&mut g, &|g, a, _| g.bin(op, a, a));
         check(format!("{op:?} of one operand"), &Tape::new(&g, f));
@@ -245,4 +219,111 @@ fn every_operations_batched_gradient_is_each_points_own() {
     let mut g = Graph::new();
     let f = fields(&mut g, &|g, a, b| g.select(a, b, a));
     check("select".into(), &Tape::new(&g, f));
+}
+
+fn cornered() -> (Tape, Tape) {
+    let mut g = Graph::new();
+    let (x, y, z) = (g.var(Var::X), g.var(Var::Y), g.var(Var::Z));
+    let [xx, yy, zz] = [x, y, z].map(|v| g.un(UnOp::Square, v));
+    let s = g.add(xx, yy);
+    let s = g.add(s, zz);
+    let len = g.un(UnOp::Sqrt, s);
+    let one = g.constant(1.0);
+    let ball = g.sub(len, one);
+    let two = g.constant(2.0);
+    let wx = g.mul(two, x);
+    let wave = g.un(UnOp::Sin, wx);
+    let small = g.constant(0.3);
+    let wave = g.mul(small, wave);
+    let lift = g.constant(0.4);
+    let floor = g.add(z, lift);
+    let floor = g.add(floor, wave);
+    let r = g.constant(0.5);
+    let (ar, br) = (g.sub(ball, r), g.sub(floor, r));
+    let guard = g.max(ar, br);
+    let reach = g.corner_reach(ball, floor, r, guard);
+    let tiny = g.constant(5e-7);
+    let fill = g.sub(tiny, reach);
+    let sharp = g.min(ball, floor);
+    let filled = g.sub(sharp, r);
+    let f = g.select(fill, filled, sharp);
+    (Tape::new(&g, reach), Tape::new(&g, f))
+}
+
+fn corner_points() -> Vec<V3> {
+    let mut pts = Vec::new();
+    for i in 0..7 {
+        for j in 0..7 {
+            for k in 0..7 {
+                pts.push([-1.6 + 0.53 * i as f64, -1.6 + 0.53 * j as f64, -1.2 + 0.3 * k as f64]);
+            }
+        }
+    }
+    pts
+}
+
+#[test]
+fn batched_corner_checks_are_each_points_own() {
+    let ctx = Ctx::new(0.0, vec![]);
+    let pts = corner_points();
+    assert!(pts.len() > L && !pts.len().is_multiple_of(L));
+    let (reach, field) = cornered();
+    let (mut filled, mut not) = (0, 0);
+    for p in &pts {
+        let v = eval_point(&reach, &ctx, *p);
+        if v > 5e-7 {
+            filled += 1;
+        } else if v < 0.0 {
+            not += 1;
+        }
+    }
+    assert!(filled > 20 && not > 5, "{filled} filled, {not} not");
+    for tape in [reach, field] {
+        for n in [1, 5, 8, 9, 17, L, pts.len()] {
+            let mut got = Vec::new();
+            eval_points(&tape, &ctx, &pts[..n], &mut got);
+            let grads = eval_grads(&tape, &ctx, &pts[..n]);
+            for ((p, v), g) in pts[..n].iter().zip(got).zip(grads) {
+                let one = values(&tape, &ctx, *p).last().unwrap().to_bits();
+                assert_eq!(v.to_bits(), one, "at {p:?} in {n}");
+                assert_eq!(v.to_bits(), eval_point(&tape, &ctx, *p).to_bits(), "at {p:?} in {n}");
+                let d = eval_dual(&tape, &ctx, *p);
+                assert_eq!(g.map(f64::to_bits), [d[0], d[1], d[2], d[3]].map(f64::to_bits), "at {p:?} in {n}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_corners_bound_read_again_is_its_own() {
+    use super::{eval_interval, eval_interval_grad};
+    use crate::interval::I;
+    let mut g = Graph::new();
+    let (x, y, t) = (g.var(Var::X), g.var(Var::Y), g.var(Var::T));
+    let p = g.var(Var::Param(0));
+    let a = g.sub(x, p);
+    let a = g.add(a, t);
+    let r = g.constant(0.5);
+    let guard = g.sub(y, r);
+    let reach = g.corner_reach(a, y, r, guard);
+    let tape = std::sync::Arc::new(Tape::new(&g, reach));
+    let boxes = [[I::new(0.1, 0.3), I::new(0.0, 0.05), I::point(0.0)], [I::new(0.2, 0.45), I::new(0.1, 0.12), I::point(0.0)]];
+    let mut ctxs = vec![Ctx::new(0.0, vec![0.0]), Ctx::new(0.0, vec![0.2]), Ctx::new(0.1, vec![0.0]), Ctx::new(0.0, vec![-0.0]), Ctx::new(0.0, vec![f64::NAN])];
+    let mut spanned = Ctx::new(0.0, vec![0.0]);
+    spanned.t_span = Some((0.0, 0.2));
+    ctxs.push(spanned);
+    let bound = |c: &Ctx, b: [I; 3]| {
+        let gr = eval_interval_grad(&tape, c, b);
+        [eval_interval(&tape, c, b, None), gr.v].map(|v| [v.lo.to_bits(), v.hi.to_bits()])
+    };
+    let fresh: Vec<_> =
+        std::thread::scope(|s| ctxs.iter().flat_map(|c| boxes.map(|b| s.spawn(move || bound(c, b)))).collect::<Vec<_>>().into_iter().map(|h| h.join().unwrap()).collect());
+    for _ in 0..2 {
+        for (i, c) in ctxs.iter().enumerate() {
+            for (j, &b) in boxes.iter().enumerate() {
+                assert_eq!(bound(c, b), fresh[2 * i + j], "{c:?} over {b:?}");
+            }
+        }
+    }
+    assert!(fresh.iter().step_by(2).skip(1).take(2).all(|b| *b != fresh[0]), "{fresh:?}");
 }

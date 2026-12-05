@@ -1,50 +1,25 @@
-//! What the command-line tests share: running ink, a scratch directory of
-//! each test's own, models written into it, readers of the files ink
-//! writes (STL, GLB) that do not use the kernel, and a doc's blocks and the
-//! answers it shows. The kernel's tests and, by path, those built on it
-//! (sim's ink-ext/tests/cli/common.rs) share this one file: the including
-//! module names the binary under test and the folder its files are found
-//! from, as INK and ROOT.
+//! Shared by path with sim's ink-ext tests (and those built on it): the includer defines INK and ROOT.
 #![allow(dead_code)]
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// The binary under test, and the folder its fixtures, examples and
-/// benchmarks are found from: the including module's.
 pub use super::{INK, ROOT};
 
-/// Threads per ink call (RAYON_NUM_THREADS), unless a test sets its own.
 pub const THREADS: &str = "4";
 
-/// The call's time limit (INK_DEADLINE) for searches that stop `s` seconds
-/// from now: they stop 3 s before it, to answer whole.
 pub fn stop_in(s: f64) -> String {
     stop_at(s).0
 }
 
-/// INK_DEADLINE for searches that stop `s` seconds from now, and when they
-/// stop.
 pub fn stop_at(s: f64) -> (String, std::time::SystemTime) {
     let stop = std::time::SystemTime::now() + std::time::Duration::from_secs_f64(s);
     ((stop.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() + 3.0).to_string(), stop)
 }
 
-/// The most CPU seconds a call spends once its searches are to stop
-/// (`Ink::cpu_past`): answering what they decided. One whose searches went
-/// on would spend its threads' worth for as long as they ran.
 pub const PAST_CPU_S: f64 = 1.0;
 
-/// A test of the time limit, whose premise is that the stop comes while
-/// the work it is to stop runs: `run` is given how many seconds from now
-/// the searches stop, and says whether the premise held. On a loaded
-/// machine the call may not have reached that work by then, which says
-/// nothing of the kernel: it is asked again with the stop twice as late,
-/// every assertion after it the same, until the stop is past 2 minutes in
-/// (a guard against a call that never reaches the work; 3 more times, as
-/// it was, ran out on one core shared with 300 busy loops). The stop last
-/// asked and its answer.
 pub fn once_the_work_runs<T>(first: f64, mut run: impl FnMut(f64) -> (bool, T)) -> (f64, T) {
     let mut s = first;
     loop {
@@ -56,9 +31,6 @@ pub fn once_the_work_runs<T>(first: f64, mut run: impl FnMut(f64) -> (bool, T)) 
     }
 }
 
-/// A call's JSON answer, ok or not, its exit status agreeing (0 ok, 1 an
-/// error, 3 an assert with a claim that does not hold or a requirement
-/// not yes).
 fn answered(what: &str, r: Run) -> Value {
     let d = r.json();
     let ok = d["ok"].as_bool() == Some(true);
@@ -73,28 +45,22 @@ fn answered(what: &str, r: Run) -> Value {
     d
 }
 
-/// A path under the repository root.
 pub fn root(rel: &str) -> String {
     format!("{ROOT}/{rel}")
 }
 
-/// A fixture in tests/fixtures.
 pub fn fixture(name: &str) -> String {
     root(&format!("tests/fixtures/{name}"))
 }
 
-/// INK_NO_CACHE is set: checks of what the cache keeps are skipped.
 pub fn no_cache() -> bool {
     std::env::var_os("INK_NO_CACHE").is_some()
 }
 
-/// Whether a refusal says the binary was built without a package a call
-/// needs (`the sim package, not in this build`).
 pub fn not_built(text: &str) -> bool {
     text.split("the ").any(|s| s.split_once(" package, not in this build").is_some_and(|(p, _)| !p.is_empty() && !p.contains(' ')))
 }
 
-/// What one ink call printed and how it exited.
 #[derive(Debug)]
 pub struct Run {
     pub stdout: String,
@@ -103,13 +69,11 @@ pub struct Run {
 }
 
 impl Run {
-    /// Its output as JSON: the call's answer.
     pub fn json(&self) -> Value {
         serde_json::from_str(&self.stdout).unwrap_or_else(|e| panic!("non-JSON output ({e}):\n{}\n{}", self.stdout, self.stderr))
     }
 }
 
-/// An ink call to make: its arguments, working directory and environment.
 pub struct Ink {
     cmd: Command,
     args: Vec<String>,
@@ -134,7 +98,6 @@ impl Ink {
         self.cmd.env_remove(k);
         self
     }
-    /// Run it with this text on its standard input.
     pub fn stdin(self, text: &str) -> Run {
         self.go(Some(text))
     }
@@ -151,13 +114,6 @@ impl Ink {
         let out = child.wait_with_output().unwrap();
         Run { stdout: String::from_utf8_lossy(&out.stdout).into_owned(), stderr: String::from_utf8_lossy(&out.stderr).into_owned(), code: out.status.code() }
     }
-    /// Its JSON answer (as `any`), and the CPU seconds its process spent
-    /// once `stop` had passed: the work it did after its searches were to
-    /// stop. That a call stops promptly is measured so, not by the time it
-    /// takes, which a machine busy with other work stretches (300 busy
-    /// loops on one core: 4 s to answer a stop at 0.5 s, its searches stopped).
-    /// The time from `stop` to the reading of its CPU is not counted: a
-    /// call that went on would spend far more after it.
     #[cfg(target_os = "linux")]
     pub fn cpu_past(mut self, stop: std::time::SystemTime) -> (Value, f64) {
         let what = self.args.join(" ");
@@ -171,9 +127,6 @@ impl Ink {
             })
         };
         let (out, err) = (read(Box::new(child.stdout.take().unwrap())), read(Box::new(child.stderr.take().unwrap())));
-        // Its state and CPU (utime and stime, in USER_HZ: 100 a second on
-        // Linux), from /proc: there until it is reaped, its exit unreaped
-        // until it is read so.
         let stat = || {
             let s = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).ok()?;
             let f: Vec<&str> = s.rsplit_once(')')?.1.split_whitespace().collect();
@@ -194,33 +147,26 @@ impl Ink {
         let r = Run { stdout: out.join().unwrap(), stderr: err.join().unwrap(), code };
         (answered(&what, r), after - before)
     }
-    /// Elsewhere than Linux, its answer, and no CPU measured.
     #[cfg(not(target_os = "linux"))]
     pub fn cpu_past(self, _stop: std::time::SystemTime) -> (Value, f64) {
         (self.any(), 0.0)
     }
-    /// Its JSON answer, ok or not, its exit status agreeing (0 ok, 1 an
-    /// error, 3 an assert with a claim that does not hold or a requirement
-    /// not yes).
     pub fn any(self) -> Value {
         let what = self.args.join(" ");
         answered(&what, self.run())
     }
-    /// Its JSON answer, which must be ok.
     pub fn ok(self) -> Value {
         let what = self.args.join(" ");
         let d = self.any();
         assert!(d["ok"].as_bool() == Some(true), "ink {what} -> not ok:\n{}", pretty(&d));
         d
     }
-    /// Its JSON answer, which must be an error (not a package missing from this build).
     pub fn err(self) -> Value {
         let what = self.args.join(" ");
         let d = self.any();
         assert!(d["ok"].as_bool() == Some(false), "ink {what} -> ok, expected an error:\n{}", pretty(&d));
         d
     }
-    /// Its output, which must exit 0.
     pub fn text(self) -> String {
         let what = self.args.join(" ");
         let r = self.run();
@@ -229,18 +175,14 @@ impl Ink {
     }
 }
 
-/// `ink ARGS...`: its answer, which must be ok.
 pub fn ink<S: AsRef<std::ffi::OsStr>>(args: impl IntoIterator<Item = S>) -> Value {
     Ink::new(args).ok()
 }
 
-/// `ink ARGS...`: its answer, which must be an error; returns the answer.
 pub fn ink_err<S: AsRef<std::ffi::OsStr>>(args: impl IntoIterator<Item = S>) -> Value {
     Ink::new(args).err()
 }
 
-/// A {columns, rows} table (eval's results, a slice's loops, a solve's probes, rays) as records:
-/// an object per row, a dotted column nested ("d_dparams.r").
 pub fn records(t: &Value) -> Vec<Value> {
     let cols: Vec<&str> = t["columns"].as_array().unwrap_or_else(|| panic!("not a table: {t}")).iter().map(|c| c.as_str().unwrap()).collect();
     let rows = t["rows"].as_array().unwrap_or_else(|| panic!("not a table: {t}"));
@@ -261,14 +203,11 @@ pub fn records(t: &Value) -> Vec<Value> {
         .collect()
 }
 
-/// JSON, indented and cut to a readable length, for a failure's message.
 pub fn pretty(v: &Value) -> String {
     let s = serde_json::to_string_pretty(v).unwrap();
     if s.len() > 4000 { format!("{}...", &s[..s.floor_char_boundary(4000)]) } else { s }
 }
 
-/// A claim's or pair's answer as tests name it: its status, and ` estimate`
-/// after one that holds or fails with no guaranteed accuracy (null).
 pub fn verdict(row: &Value) -> String {
     let st = match row["status"].as_str() {
         Some(s) => s,
@@ -282,18 +221,14 @@ pub fn verdict(row: &Value) -> String {
     if matches!(st, "holds" | "fails") && row.get("accuracy").is_none_or(Value::is_null) { format!("{st} estimate") } else { st.to_string() }
 }
 
-/// Each claim of an `ink require` answer: name -> verdict.
 pub fn statuses(d: &Value) -> std::collections::BTreeMap<String, String> {
     d["requirements"].as_array().unwrap().iter().map(|a| (a["name"].as_str().unwrap().to_string(), verdict(a))).collect()
 }
 
-/// A directory of a test's own, empty when made, removed when dropped (a
-/// test that panics too). ink's own temporary files go in it (TMPDIR).
 pub struct Scratch(PathBuf);
 
 impl Scratch {
     pub fn new(tag: &str) -> Scratch {
-        // Numbered, so two tests with one tag never share a directory.
         static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cli-{tag}-{}-{n}", std::process::id()));
@@ -301,7 +236,6 @@ impl Scratch {
         std::fs::create_dir_all(&dir).unwrap();
         Scratch(dir)
     }
-    /// A file of this text in it; its path.
     pub fn model(&self, name: &str, text: &str) -> String {
         let p = self.0.join(name);
         if let Some(d) = p.parent() {
@@ -310,11 +244,9 @@ impl Scratch {
         std::fs::write(&p, text).unwrap();
         p.to_string_lossy().into_owned()
     }
-    /// A path in it (not created).
     pub fn path(&self, name: &str) -> String {
         self.0.join(name).to_string_lossy().into_owned()
     }
-    /// An ink call run with TMPDIR here.
     pub fn ink<S: AsRef<std::ffi::OsStr>>(&self, args: impl IntoIterator<Item = S>) -> Ink {
         Ink::new(args).env("TMPDIR", &self.0)
     }
@@ -339,8 +271,34 @@ impl Drop for Scratch {
     }
 }
 
-/// A binary STL's triangles, the edges not shared by exactly two of them,
-/// and its signed volume.
+pub fn this_binary(name: &str, env: &[(&str, &str)]) -> String {
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", name, "--nocapture", "--test-threads=1"]).current_dir(ROOT).env("RAYON_NUM_THREADS", THREADS).env_remove("INK_NO_CACHE").envs(env.iter().copied());
+    let out = cmd.output().unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && said.contains("1 passed"), "{name}, in a process of its own:\n{said}");
+    said
+}
+
+#[cfg(target_os = "linux")]
+pub fn padded(s: &Scratch, cache: &str, args: &[&str]) -> Value {
+    use std::io::Write;
+    let copy = s.path("ink-padded");
+    if !Path::new(&copy).exists() {
+        std::fs::copy(INK, &copy).unwrap();
+        std::fs::File::options().append(true).open(&copy).unwrap().write_all(b"another program").unwrap();
+    }
+    let mut cmd = Command::new(&copy);
+    cmd.args(args).current_dir(ROOT).env("XDG_CACHE_HOME", cache).env_remove("INK_NO_CACHE").env("RAYON_NUM_THREADS", THREADS);
+    let out = loop {
+        match cmd.output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => std::thread::sleep(std::time::Duration::from_millis(10)),
+            out => break out.unwrap(),
+        }
+    };
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)))
+}
+
 pub fn stl_edges(path: &str) -> (usize, usize, f64) {
     let data = std::fs::read(path).unwrap();
     let n = u32::from_le_bytes(data[80..84].try_into().unwrap()) as usize;
@@ -369,7 +327,6 @@ pub fn stl_edges(path: &str) -> (usize, usize, f64) {
     (n, edges.values().filter(|&&c| c != 2).count(), vol)
 }
 
-/// A GLB file: its JSON chunk and its binary body.
 pub struct Glb {
     pub json: Value,
     pub body: Vec<u8>,
@@ -384,7 +341,6 @@ impl Glb {
         let blen = u(20 + jlen);
         Glb { json, body: data[28 + jlen..28 + jlen + blen].to_vec() }
     }
-    /// Accessor `a`'s elements, each its floats (SCALAR, VEC3, VEC4).
     pub fn floats(&self, a: usize) -> Vec<Vec<f32>> {
         let acc = &self.json["accessors"][a];
         let view = &self.json["bufferViews"][acc["bufferView"].as_u64().unwrap() as usize];
@@ -399,7 +355,6 @@ impl Glb {
         let n = acc["count"].as_u64().unwrap() as usize;
         (0..n).map(|i| (0..w).map(|k| f32::from_le_bytes(self.body[off + 4 * (i * w + k)..][..4].try_into().unwrap())).collect()).collect()
     }
-    /// Accessor `a`'s elements as unsigned integers (indices).
     pub fn indices(&self, a: usize) -> Vec<u32> {
         let acc = &self.json["accessors"][a];
         let view = &self.json["bufferViews"][acc["bufferView"].as_u64().unwrap() as usize];
@@ -411,8 +366,6 @@ impl Glb {
             t => panic!("index component type {t:?}"),
         }
     }
-    /// Each mesh named PREFIX...: its shells (triangles joined through
-    /// vertices at one position, rounded to 1e-4).
     pub fn shells(&self, prefix: &str) -> Vec<usize> {
         let mut out = vec![];
         for m in self.json["meshes"].as_array().unwrap().iter().filter(|m| m["name"].as_str().is_some_and(|n| n.starts_with(prefix))) {
@@ -447,8 +400,6 @@ impl Glb {
     }
 }
 
-/// A fenced block of a Markdown text: the marker comment on the line
-/// before it (`<!-- run -->`'s `run`), its language, its text and its line.
 #[derive(Debug)]
 pub struct Block {
     pub marker: Option<String>,
@@ -457,8 +408,6 @@ pub struct Block {
     pub line: usize,
 }
 
-/// The fenced blocks of a Markdown text, each with the marker comment on the
-/// last non-blank line before it.
 pub fn blocks(text: &str) -> Vec<Block> {
     let mut out = vec![];
     let mut lines = text.lines().enumerate();
@@ -483,8 +432,6 @@ pub fn blocks(text: &str) -> Vec<Block> {
     out
 }
 
-/// An answer as shown: JSON whose numbers are kept as written (a string
-/// "\u{1}LITERAL"), so they are compared to the digits shown.
 pub fn shown(text: &str) -> Value {
     let (mut s, mut chars, mut in_str) = (String::new(), text.chars().peekable(), false);
     while let Some(c) = chars.next() {
@@ -512,8 +459,6 @@ pub fn shown(text: &str) -> Value {
     serde_json::from_str(&s).unwrap_or_else(|e| panic!("a shown answer is not JSON ({e}):\n{text}"))
 }
 
-/// Whether the number `got` reads as `lit` to the digits `lit` shows; a
-/// whole number shown (no point, no exponent) is that number exactly.
 pub fn same_number(lit: &str, got: f64) -> bool {
     if !lit.contains(['.', 'e', 'E']) {
         return lit.parse::<f64>().is_ok_and(|w| w == got);
@@ -524,7 +469,6 @@ pub fn same_number(lit: &str, got: f64) -> bool {
     (got - want).abs() <= 0.5 * 10f64.powi(exp - decimals) * (1.0 + 1e-9)
 }
 
-/// Where the answer `got` differs from the part of it shown, `want`.
 pub fn differs(want: &Value, got: &Value, at: &str) -> Vec<String> {
     match (want, got) {
         (Value::String(w), _) if w.starts_with('\u{1}') => match got.as_f64() {

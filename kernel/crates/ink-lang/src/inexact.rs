@@ -1,57 +1,31 @@
-//! What makes an answer measured rather than proven: the fields it reads
-//! read sampled data (an imported mesh, a baked field, a package's result)
-//! or a solved value (a param a solve sets, not certified as a root over
-//! exact inputs). Both show in the graph, so one walk finds them
-//! (`Doc::inexact`). Nothing hides them at load time: a number made at
-//! load time from either is an error (`Doc::load_number`).
-
 use super::*;
 use std::sync::Arc;
 
 pub(super) const USE_IN_FIELDS: &str = "use it in fields (placements, shapes, claims), where answers that read it are measured. (A study's load may read it: \
     (load NAME (force FX FY FZ) ...) with a reaction's or a tension's components, taken at the motion's worst moment when the study is asked)";
 
-/// What sampled data is, for a message: each source's kind, what it was
-/// sampled from, and where.
 pub(super) fn sampled_from(samples: &[Arc<crate::grid::Source>]) -> String {
     samples.iter().map(|s| format!("{} of {} at {}", s.kind, s.what, s.at)).collect::<Vec<_>>().join("; ")
 }
 
-/// The name a typical material strength is tagged with, before its material, key and kind.
 const TYPICAL: &str = "typical strength: ";
 
-/// The inexact inputs a value reads.
 #[derive(Clone, Debug, Default)]
 pub struct Inexact {
-    /// The sampled fields it reads, each once: what each was sampled from,
-    /// and at what spacing.
     pub samples: Vec<Arc<crate::grid::Source>>,
-    /// The solved params it reads that are not certified roots (by index).
     pub solved: Vec<u32>,
-    /// Those of them whose provider said, where it last set them, that
-    /// they fall short of the accuracy it states, and why.
     pub unsettled: Vec<(u32, String)>,
-    /// What their providers say of them beyond their names
-    /// (ParamProvider::note), each once.
     pub notes: Vec<String>,
-    /// The material strengths it reads that are a maker's typical results, not a specification's
-    /// minimum (`Doc::typical_strength`): no allowable a claim can rest on as a guarantee.
     pub typical: Vec<String>,
 }
 
 impl Inexact {
-    /// Whether an answer reading it is measured.
     pub fn any(&self) -> bool {
         !self.samples.is_empty() || !self.solved.is_empty() || !self.typical.is_empty()
     }
 }
 
 impl Doc {
-    /// The inexact inputs of the fields at `roots`: the sampled fields they
-    /// read, and the solved params they read, through the inputs of the
-    /// solves setting them. `certified`: solved params a view derives as
-    /// certified roots (ModelView::certified), exact if their solve's
-    /// inputs are.
     pub fn inexact(&self, roots: &[NodeId], certified: &[u32]) -> Inexact {
         let typical = self.typical_read(roots);
         if self.solves.is_empty() && self.g.grids.is_empty() {
@@ -82,8 +56,6 @@ impl Doc {
         }
         solved.sort_unstable();
         unsettled.sort_unstable();
-        // What a sample found from samples was found from, after it, and
-        // what that was found from (a bake of a bake), to the first.
         let mut samples = self.g.sources(&all);
         let mut grew = true;
         while grew {
@@ -103,9 +75,11 @@ impl Doc {
         Inexact { samples, solved, unsettled, notes, typical }
     }
 
-    /// The typical material strengths the fields at `roots` read, by their names (`typical_strength`).
     fn typical_read(&self, roots: &[NodeId]) -> Vec<String> {
-        if !self.g.tag_names.iter().any(|n| n.starts_with(TYPICAL)) {
+        let (seen, found) = self.typical_seen.get();
+        let found = found || self.g.tag_names[seen..].iter().any(|n| n.starts_with(TYPICAL));
+        self.typical_seen.set((self.g.tag_names.len(), found));
+        if !found {
             return Vec::new();
         }
         let mut out: Vec<String> = self
@@ -122,10 +96,6 @@ impl Doc {
         out
     }
 
-    /// A strength (yield, tensile, compressive, bending) read from a material's record by `get`, where
-    /// the record's `strength-kind` says it is not a specification's minimum: the number, named as
-    /// the material's typical result, so an answer reading it is an estimate that says so
-    /// (Inexact::typical). Anything else as it is.
     pub(super) fn typical_strength(&mut self, record: &Data, key: &str, v: Value) -> Value {
         let Value::Field(f, said) = v else { return v };
         if !["yield", "tensile", "compressive", "bending"].contains(&key) {
@@ -144,16 +114,11 @@ impl Doc {
         }
     }
 
-    /// A field as a number at load time (`load_value`), where the model's
-    /// structure needs one (a `for` list, an `if`, an index, a count): an
-    /// error if it reads a solved or sampled value, which would hide in the
-    /// number and leave what is built from it looking exact.
     pub(super) fn load_number(&self, e: &Sexp, f: NodeId) -> R<Option<f64>> {
         self.exact_at_load(e, f)?;
         Ok(self.load_value(f))
     }
 
-    /// An error if `f` reads a solved or sampled value (see `load_number`).
     pub(super) fn exact_at_load(&self, e: &Sexp, f: NodeId) -> R<()> {
         let x = self.inexact(&[f], &[]);
         if !x.any() {
@@ -163,13 +128,6 @@ impl Doc {
         Err(self.err_hint(e, format!("this reads {what}, which cannot shape the model at load time (a list, a condition, a count, a form's setting)"), Some(USE_IN_FIELDS.into())))
     }
 
-    /// The box `(bounds f)` finds at load time of a field `what` that reads
-    /// sampled data (`from`): a bound of the samples, so measured, not
-    /// proven, of what they were sampled from. Its numbers stay samples: read
-    /// from a grid of their own whose source says what they were found from,
-    /// so what is built from them is measured as what reads `from` is, and
-    /// an `if` or a count made from them is refused (`exact_at_load`). Held
-    /// as f32, as samples are, rounded outward.
     pub(super) fn measured_box(&mut self, e: &Sexp, what: &Sexp, lo: V3, hi: V3, from: &[Arc<crate::grid::Source>]) -> Value {
         let out = |v: f64, up: bool| {
             let s = v as f32;
@@ -180,8 +138,6 @@ impl Doc {
             }
         };
         let six: Vec<f32> = (0..6).map(|i| if i < 3 { out(lo[i], false) } else { out(hi[i - 3], true) }).collect();
-        // Six points along x (two along y and z, as a grid has at least two
-        // per axis), number i at x = i.
         let values = (0..24).map(|l| six[l % 6]).collect();
         let mut text = what.to_string();
         if text.chars().count() > 80 {
@@ -215,13 +171,8 @@ impl Doc {
         Value::list(vec![Value::list(n), Value::list(hi)])
     }
 
-    /// Record that these expressions were evaluated at load time, their
-    /// values kept as numbers or samples: their params are materialized
-    /// there (`materialized`: they cannot be ranged).
     pub(super) fn bake(&self, nodes: &[NodeId]) {
         self.pin(&self.params_read(nodes));
-        // Even a cancelled parameter may later acquire a provider that
-        // reads an undefined speed. Remember where its value was baked.
         let mut sites = self.materialized.borrow_mut();
         for &f in nodes {
             for read in self.g.motion_reads(f) {
@@ -232,8 +183,6 @@ impl Doc {
         }
     }
 
-    /// Record that these params' values became numbers at load time
-    /// (`bake`).
     pub(super) fn pin(&self, ks: &[usize]) {
         {
             let mut m = self.materialized.borrow_mut();
@@ -244,8 +193,6 @@ impl Doc {
         self.baked.borrow_mut().extend(ks);
     }
 
-    /// The fields a check of the claim evaluates: its own (Claim::fields);
-    /// a package metric's, what its form read (it is solved from those).
     pub fn claim_roots(&self, claim: &Claim) -> Vec<NodeId> {
         match claim {
             Claim::Metric { metric, .. } => self.metric_roots(metric),
@@ -253,8 +200,6 @@ impl Doc {
         }
     }
 
-    /// The claim's inputs on the model's clock, its bound included. The
-    /// elapsed time inside a package form is local to that form.
     pub(crate) fn claim_motion_inputs(&self, claim: &Claim, bound: Option<NodeId>) -> Vec<NodeId> {
         let mut inputs = match claim {
             Claim::Metric { metric, .. } if metric.shape.is_none() => self.ext_form(Some(metric.package), &metric.form).map(|e| self.form_motion_inputs(e)).unwrap_or_default(),
@@ -264,8 +209,6 @@ impl Doc {
         inputs
     }
 
-    /// The fields a package's metric is solved from: what its form read,
-    /// or its shape.
     pub fn metric_roots(&self, metric: &FormMetric) -> Vec<NodeId> {
         if let Some(f) = metric.shape {
             return vec![f];
@@ -274,10 +217,6 @@ impl Doc {
     }
 }
 
-/// Why no claim is decided on what is found from samples `from`: the first
-/// of theirs (grid::Source::undecided), so a grid baked, redistanced or
-/// bounded from a result its form gave no band keeps that refusal as its
-/// own, whatever it is called.
 pub(crate) fn undecided_from(from: &[Arc<crate::grid::Source>]) -> Option<String> {
     from.iter().find_map(|s| s.undecided.clone())
 }

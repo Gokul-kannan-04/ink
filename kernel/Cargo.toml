@@ -11,21 +11,21 @@ resolver = "3"
 # toolchain the workspace builds and tests with (1.94 lacks the atomics'
 # try_update, which ink-io uses).
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 rust-version = "1.95"
 repository = "https://github.com/miracleworksco/ink"
 
 # The crates as each other's dependencies: a path here, a version where
 # published (cargo package needs both). Keep the versions the workspace's.
 [workspace.dependencies]
-ink-core = { path = "crates/ink-core", version = "0.2.1" }
-ink-kernel = { path = "crates/ink-kernel", version = "0.2.1" }
-ink-io = { path = "crates/ink-io", version = "0.2.1" }
-ink-lang = { path = "crates/ink-lang", version = "0.2.1" }
-ink-claims = { path = "crates/ink-claims", version = "0.2.1" }
-ink-formula = { path = "crates/ink-formula", version = "0.2.1" }
-ink-ratings = { path = "crates/ink-ratings", version = "0.2.1" }
-ink = { path = "crates/ink", version = "0.2.1" }
+ink-core = { path = "crates/ink-core", version = "0.2.2" }
+ink-kernel = { path = "crates/ink-kernel", version = "0.2.2" }
+ink-io = { path = "crates/ink-io", version = "0.2.2" }
+ink-lang = { path = "crates/ink-lang", version = "0.2.2" }
+ink-claims = { path = "crates/ink-claims", version = "0.2.2" }
+ink-formula = { path = "crates/ink-formula", version = "0.2.2" }
+ink-ratings = { path = "crates/ink-ratings", version = "0.2.2" }
+ink = { path = "crates/ink", version = "0.2.2" }
 
 # Lints, for every crate here (each says `[lints] workspace = true`).
 # Clippy's default set stays at warn: `cargo clippy --workspace

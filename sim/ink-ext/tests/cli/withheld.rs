@@ -1,7 +1,3 @@
-//! What this release holds back (src/withheld.rs) is refused by name: a
-//! model using it, or its command, reads that it is not in this release,
-//! never that it is unknown.
-
 use crate::common::*;
 
 #[test]
@@ -28,7 +24,6 @@ fn least_time_is_refused_as_not_in_this_release() {
          (assembly (axis (x 0)) (instance c cart (at) (slide x x) (effort-limits -10N 10N)))\n\
          (assembly root (instance a (axis (* 300 (/ t 1s)))))\n(require quick (value (least-time) < 0.7s))\n",
     );
-    // Its option of `ink effort` too, on a file that loads.
     let plain = s.model("plain.ink", &std::fs::read_to_string(&f).unwrap().replace("(require quick (value (least-time) < 0.7s))", ""));
     for args in [vec!["check", f.as_str()], vec!["effort", plain.as_str(), "--least-time"]] {
         let e = s.ink(&args).err();

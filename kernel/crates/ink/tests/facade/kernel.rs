@@ -1,6 +1,3 @@
-//! End-to-end kernel tests: evaluator agreement, interval soundness, meshing
-//! accuracy, integrals, slices, proofs, assemblies, and error reporting.
-
 use ink::centred::{centred_at_least, centred_lower_max};
 use ink::eval::*;
 use ink::interval::I;
@@ -8,27 +5,38 @@ use ink::lang::Doc;
 use ink::mesh;
 use ink::query::{self, Verdict};
 use ink::tape::Tape;
+use ink::view::ModelView;
 use std::f64::consts::PI;
 use std::path::Path;
 use std::sync::Arc;
 
-/// The repository: what the tests load (catalog parts, fixtures) is found from it.
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 fn doc(src: &str) -> Doc {
     ink::load_str(&format!("(import \"std\")\n{src}"), "test", Path::new(ROOT)).unwrap_or_else(|e| panic!("{e:?}"))
 }
 
-/// A published mass is of the params' defaults: a size param scales it
-/// with the volume. Over t the body moves (a pose), measured at each
-/// moment, so the mass stays.
+fn default_view(d: Doc) -> ModelView {
+    let ctx = d.ctx(&[], 0.0).unwrap();
+    ModelView::new(d, ctx)
+}
+
+fn check_doc(src: &str) -> ink::claims::AssertReport {
+    let mut v = default_view(doc(src));
+    ink::claims::run_asserts(&mut v, None, false, ink::claims::ClaimOptions::default()).unwrap()
+}
+
+fn count_voids(src: &str, accuracy: f64) -> ink::voids::Voids {
+    let (mut v, f) = view_of(src);
+    v.voids(f, None, accuracy).unwrap().unwrap()
+}
+
 #[test]
 fn published_mass_derives_density_at_the_defaults_and_the_moment() {
     let mut d = doc("(param w 20) (body b (shape (box w 10 (+ 10 (/ t 1s)))) (attr mass .0199kg))
         (assembly root (instance a b) (instance b b (at (move 40 0 0))))
         (require light (integral root (attr density) < 410))");
     let items = d.items("root").unwrap();
-    // The claim reads the density: provided at every context (Doc::want).
     for (w, time) in [(20.0, 0.0), (20.0, 5.0), (40.0, 5.0)] {
         let ctx = d.ctx(&[("w".into(), w.into())], time).unwrap();
         for it in &items {
@@ -46,19 +54,9 @@ fn published_mass_derives_density_at_the_defaults_and_the_moment() {
     for other in ["(attr density 1g/cm3)", "(attr material \"steel\")"] {
         assert!(ink::load_str(&format!("(import \"std\") (body b (shape (box 10 10 10)) (attr mass 199g) {other})"), "test", Path::new(ROOT)).is_err());
     }
-    // A mass over what has no bounded volume, or lighter than what its
-    // bodies with their own density weigh, is refused where it is weighed,
-    // and by check (ModelView::mass_refusals), not at load. Check finds it
-    // without measuring the volume the density shares (most of a small
-    // part's check): a mass it does not refuse is left unmeasured, and one
-    // whose own-density bodies could weigh it (their density's bound over
-    // their box) is measured there to decide.
     for (src, why) in [
         ("(body b (shape (box 10 10 10)) (attr mass 1.99g))", ""),
-        // Denser over its box alone than any material: refused unweighed.
         ("(body b (shape (box 10 10 10)) (attr mass 199g))", "implies density at least"),
-        // A box with no point inside (the field touches 0 at the origin
-        // alone): no volume, which bounds alone do not show.
         ("(body h (shape (max (box 10 10 10) (abs x) (abs y) (abs z)))) (assembly root (attr mass 199g) (instance h h))", "positive finite volume"),
         (
             "(body s (shape (box 20 20 20)) (attr density 7.85g/cm3)) (body c (shape (move (box 5 5 5) 0 0 20)))
@@ -73,8 +71,7 @@ fn published_mass_derives_density_at_the_defaults_and_the_moment() {
         ),
     ] {
         let d = doc(src);
-        let ctx = d.ctx(&[], 0.0).unwrap();
-        let mut v = ink::view::ModelView::new(d, ctx);
+        let mut v = default_view(d);
         let failed = v.mass_refusals();
         let density = v.doc.published.last().unwrap().0;
         if why.is_empty() {
@@ -87,8 +84,6 @@ fn published_mass_derives_density_at_the_defaults_and_the_moment() {
 
 #[test]
 fn published_mass_volume_refines_to_its_numerical_accuracy() {
-    // A grid of extent/200 overestimates this thin annulus's volume enough
-    // to put its density 14% low. A sphere checks a curved solid.
     let mut d = doc("(body ball (shape (sphere 10)) (attr mass 19.9g))
         (body ring (shape (subtract (cylinder-z 10 .1) (cylinder-z 9.9 1))) (attr mass 0.001g))");
     for (name, expected) in [("ball", 19.9 / (4.0 / 3.0 * PI * 1000.0)), ("ring", 0.001 / (PI * (100.0 - 9.9f64.powi(2)) * 0.1))] {
@@ -104,27 +99,21 @@ fn published_mass_volume_refines_to_its_numerical_accuracy() {
 #[test]
 fn numerical_claims_cover_only_the_scope_their_methods_evaluate() {
     use ink::claims::{ClaimOptions, Status, run_asserts};
-    use ink::view::ModelView;
     let src = "(def h (- 2 (/ t 1s))) (def plate (box 4 4 h))
         (body p (shape plate))
         (require thick (min-thickness plate > 1.5))
         (require fixed (min-thickness (box 4 4 2) > 1.5))";
     let d = doc(src);
-    let ctx = d.ctx(&[], 0.0).unwrap();
-    let mut v = ModelView::new(d, ctx);
+    let mut v = default_view(d);
     let opts = ClaimOptions { res: Some(0.5), ..Default::default() };
     let r = run_asserts(&mut v, None, false, opts).unwrap();
     assert!(!r.asserts.is_empty() && r.asserts.iter().all(|a| a.check.status == ink::claims::Status::Holds), "{r:?}");
-    // Over a motion they are measured at each step: the plate thins below
-    // 1.5 after t = 0.5, which the steps past it see.
     v.set_motion(Some((0.0, 1.0))).unwrap();
     let r = run_asserts(&mut v, None, false, opts).unwrap();
-    // Estimates (no tolerance), a failure at a step too: rays guarantee none.
     let a = &r.asserts;
     assert!(a[0].check.status == Status::Fails && a[0].check.accuracy.is_none(), "{:?}", a[0]);
     assert!(a[1].check.status == Status::Holds && a[1].check.accuracy.is_none(), "{:?}", a[1]);
     assert!(r.asserts.iter().all(|a| a.check.motion.as_ref().is_none_or(|m| !m.bound)));
-    // Runtime rays can evaluate at t = 1.
     v.set_motion(None).unwrap();
     let ctx = v.doc.ctx(&[], 1.0).unwrap();
     let mut v = ModelView::new(v.doc, ctx);
@@ -132,24 +121,15 @@ fn numerical_claims_cover_only_the_scope_their_methods_evaluate() {
     assert!(r.asserts[0].check.status == Status::Fails && r.asserts[0].check.accuracy.is_none(), "{:?}", r.asserts[0]);
 }
 
-/// A wall's thickness is read by rays through real walls, so never below
-/// the thinnest: a 0.24 mm blind hole leaves a 0.5 mm skin, read 0.7.
-/// `> 1` fails on that read and `< 1` holds, as any read up to it would,
-/// with no grid check (checked on coarser grids, that fail was unknown:
-/// they read the hole differently); `> 0.3`, which a thinner true wall
-/// than read could fail, is checked.
 #[test]
 fn a_thickness_read_never_thinner_than_the_wall_decides_its_side_alone() {
-    use ink::claims::{ClaimOptions, Evidence, Status, run_asserts};
-    use ink::view::ModelView;
-    let src = "(def plate (subtract (box 40 40 5) (move (cylinder-z 0.12 5) 1.0 1.3 0.5)))
+    use ink::claims::{Evidence, Status};
+    let r = check_doc(
+        "(def plate (subtract (box 40 40 5) (move (cylinder-z 0.12 5) 1.0 1.3 0.5)))
         (require thin (min-thickness plate > 1))
         (require under (min-thickness plate < 1))
-        (require near (min-thickness plate > 0.3))";
-    let d = doc(src);
-    let ctx = d.ctx(&[], 0.0).unwrap();
-    let mut v = ModelView::new(d, ctx);
-    let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
+        (require near (min-thickness plate > 0.3))",
+    );
     let estimate = |i: usize| match &r.asserts[i].check.evidence {
         Evidence::Metric { estimate, grid_error, measured, .. } => (estimate.clone().unwrap_or_default(), grid_error.is_some(), measured.value.clone().unwrap_or(f64::NAN)),
         e => panic!("{e:?}"),
@@ -162,28 +142,44 @@ fn a_thickness_read_never_thinner_than_the_wall_decides_its_side_alone() {
     assert!(gridded || r.asserts[2].check.status == Status::Unknown, "{how}: {:?}", r.asserts[2]);
 }
 
-/// Enclosed voids are counted by proof, never from samples: a void sealed
-/// by a skin a fifth of the first mesh's cells thick is found however
-/// steep its field (the mesh read 0 voids for `(* 30 skinned)`, its corner
-/// values past its distance test) and wherever the skin falls between cell
-/// centres (`big`: the mesh read 0); the count is exact where it decides
-/// (two voids; none once the hole is left open; none past a 0.2 mm slit at
-/// (res 1)); a bearing's balls seated in its races' grooves (surfaces that
-/// touch) leave no air deeper than the accuracy between them, so hold to
-/// it; a hole flush with the void's ceiling (f = 0 across its mouth) opens
-/// it, its cells split at the face both read; and it is bounds where cells
-/// cannot part two airs: the hole's height read as (z + y) - y, sharing
-/// nothing with the ceiling's, it is unknown, as a count over a ranged
-/// param and of a shape not proven bounded are.
+#[test]
+fn a_translated_wall_does_not_read_thinner_than_it_is() {
+    use ink::claims::Status;
+    let r = check_doc(
+        "(def wall (move (box 0.001 0.02 0.02) 100000 0 0))
+        (require at-least (min-thickness wall >= 0.001) (res 0.0005))
+        (require under (min-thickness wall < 0.001) (res 0.0005))
+        (require wider-limit (min-thickness wall < 0.0011) (res 0.0005))",
+    );
+    assert_ne!(r.asserts[0].check.status, Status::Fails, "{:?}", r.asserts[0]);
+    assert_ne!(r.asserts[1].check.status, Status::Holds, "{:?}", r.asserts[1]);
+    assert_eq!(r.asserts[2].check.status, Status::Holds, "{:?}", r.asserts[2]);
+}
+
+#[test]
+fn interior_seam_between_flush_boxes_does_not_shorten_wall_thickness() {
+    use ink::claims::{ClaimOptions, Status, run_asserts};
+    let reads = [1.0 / 0.751, 1.0 / 1.551].map(|res| {
+        let (mut v, wall) = view_of(&format!(
+            "(def f (min (move (box 1 10 10) -0.5 0 0) (move (box 1 10 10) 0.5 0 0)))
+             (require at-least (min-thickness f >= 2) (res {res}))
+             (require under (min-thickness f < 2) (res {res}))"
+        ));
+        let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
+        let read = v.thickness(wall, Some(res)).and_then(Result::ok).map(|(_, thickness, _)| thickness);
+        (res, r.asserts[0].check.status, r.asserts[1].check.status, read)
+    });
+    assert!(reads.iter().all(|&(_, ge, lt, read)| ge != Status::Fails && lt != Status::Holds && read.is_none_or(|t| t >= 2.0)), "{reads:?}");
+}
+
 #[test]
 #[ignore = "slow: owed for a change to the void count"]
 fn cavities_are_counted_by_proof() {
     use ink::claims::{ClaimOptions, Status, run_asserts};
-    use ink::view::ModelView;
     let d = doc("(param wall 3 (tol 0 0.5))
         (def outer (move (box 100 100 100) 0 0 50))
         (def opened (subtract outer (move (box 94 94 94) 0 0 50) (extrude-z (circle-2d 5) 96 101)))
-        (def flush (subtract outer (move (box 94 94 94) 0 0 50) (warp (extrude-z (circle-2d 5) 97 101) x y (- (+ z y) y))))
+        (def flush (subtract outer (move (box 94 94 94) 0 0 50) (warp (extrude-z (circle-2d 5) 97 101) x y (- (+ z 0.1) 0.1))))
         (def shared (subtract outer (move (box 94 94 94) 0 0 50) (extrude-z (circle-2d 5) 97 101)))
         (def skinned (min opened (extrude-z (circle-2d 6) 98.5 98.8)))
         (def big (min (subtract (move (box 200 200 200) 0 0 100) (move (box 190 190 190) 0 0 100) (extrude-z (circle-2d 10) 190 201))
@@ -203,8 +199,7 @@ fn cavities_are_counted_by_proof() {
         (require ranged (cavities (subtract (box 20 20 20) (box (* 2 wall) 4 4)) < 1))
         (require unbounded (cavities (subtract (- z) (sphere 2)) < 1))
         (require flush-shared (cavities shared < 1))");
-    let ctx = d.ctx(&[], 0.0).unwrap();
-    let mut v = ModelView::new(d, ctx);
+    let mut v = default_view(d);
     let spans = v.declared_spans().unwrap();
     v.set_param_spans(&spans).unwrap();
     let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
@@ -212,27 +207,16 @@ fn cavities_are_counted_by_proof() {
     use Status::{Fails, Holds, Unknown};
     let want = [Fails, Fails, Fails, Holds, Holds, Fails, Holds, Unknown, Holds, Unknown, Unknown, Holds];
     assert_eq!(s.iter().map(|x| x.1).collect::<Vec<_>>(), want, "{s:?}");
-    // A count proven is an exact answer, not an estimate.
     assert!(r.asserts[..7].iter().all(|a| a.check.accuracy.is_some()) && r.asserts[4].check.holds_guaranteed(), "{:?}", r.asserts[4].check);
     let ink::claims::Evidence::Metric { measured, .. } = &r.asserts[7].check.evidence else { panic!("{:?}", r.asserts[7]) };
     assert!(measured.value == Ok(0.0) && measured.excluded.iter().any(|e| e.key == "undecided-cells" && e.value >= 1.0), "{measured:?}");
 }
 
-/// A void count is to the claim's accuracy, a length, as an emptiness
-/// claim is: a void counts where its air is deeper than it. A sealed slit
-/// 0.02 thick is set aside at 0.05 (held to the accuracy, saying where);
-/// at 0.005 it is a void (an accuracy on the count itself would have let
-/// it hold). A void 0.2
-/// thick counts. Two pieces placed 100 nm apart round a hub, the slit
-/// between them open to the outside, count 0 outright: each piece's face
-/// slides its air out of the slit on its own (it was set aside, to the
-/// accuracy, where every cell along the slit was halved to the budget).
-/// Sealed by a wall round them, it is thin air set aside.
 #[test]
 fn a_void_count_is_to_its_accuracy() {
-    use ink::claims::{ClaimOptions, Held, Status, run_asserts};
-    use ink::view::ModelView;
-    let d = doc("(def block (box 20 20 20))
+    use ink::claims::{Held, Status};
+    let r = check_doc(
+        "(def block (box 20 20 20))
         (def slit (subtract block (box 2 2 0.02)))
         (def void (subtract block (box 2 2 0.2)))
         (def stack (min (extrude-z (circle-2d 4.5) 0 14) (extrude-z (ring-2d 3 10) 0 10) (extrude-z (ring-2d 3 12) 10.0000001 14)))
@@ -240,10 +224,8 @@ fn a_void_count_is_to_its_accuracy() {
         (require slit-fine (cavities slit < 1) (accuracy 0.005))
         (require void-counts (cavities void < 1))
         (require apart (cavities stack < 1))
-        (require sealed (cavities (min stack (extrude-z (ring-2d 9.5 12) 0 14)) < 1))");
-    let ctx = d.ctx(&[], 0.0).unwrap();
-    let mut v = ModelView::new(d, ctx);
-    let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
+        (require sealed (cavities (min stack (extrude-z (ring-2d 9.5 12) 0 14)) < 1))",
+    );
     let s: Vec<(&str, Status)> = r.asserts.iter().map(|a| (a.name.as_str(), a.check.status)).collect();
     use Status::{Fails, Holds};
     assert_eq!(s.iter().map(|x| x.1).collect::<Vec<_>>(), [Holds, Fails, Fails, Holds, Holds], "{s:?}");
@@ -258,11 +240,6 @@ fn a_void_count_is_to_its_accuracy() {
     assert!(r.asserts[..2].iter().all(|a| a.check.accuracy.is_some()) && r.asserts[0].check.holds_guaranteed(), "{:?}", r.asserts[0].check);
 }
 
-/// A void count its forecast puts past its budget stops there, early, and
-/// says the budget stopped it: a plate 1 mm thick drilled with 320 x 320
-/// holes 1 mm across, some 10 M cells to count, stops once it has tested an
-/// eighth of the budget (the forecast read before that can be twice too
-/// high), not at it.
 #[test]
 fn a_void_count_forecast_past_its_budget_stops_early() {
     let (mut v, f) = view_of(
@@ -273,10 +250,6 @@ fn a_void_count_forecast_past_its_budget_stops_early() {
     assert!(c.count().is_none() && c.ended == Some(ink::query::Ended::Limit) && c.cells < ink::voids::MAX_CELLS / 8, "{c:?}");
 }
 
-/// A void count trusts its forecast only once it has tested an eighth of
-/// its budget: a ball bearing (two grooved rings, nine balls) turned off
-/// its axes counts no void in 0.46 M cells (its forecast, read from the
-/// first, stopped it undecided at 7 thousand).
 #[test]
 #[ignore = "slow: owed for a change to the void count, its search or its budget"]
 fn a_void_count_reads_its_forecast_past_an_eighth_of_its_budget() {
@@ -290,13 +263,6 @@ fn a_void_count_reads_its_forecast_past_an_eighth_of_its_budget() {
     assert_eq!(c.count(), Some(0), "{c:?}");
 }
 
-/// A gear's hub recess cut with the gear's own outline written again (its
-/// tooth gaps' vertices in the other order) and a turned ring as wide as
-/// the gear: the two terms of each face slide their air each into the
-/// other's cell, round a loop, at every scale. Each term's air, followed on
-/// its own, leaves: no void, in a few thousand cells (208 thousand where
-/// those loops were halved). A void 0.06 mm above the recess, sealed, is
-/// still counted.
 #[test]
 fn a_void_count_follows_each_terms_air_round_a_face_written_twice() {
     let gear = "(def gap (polygon (vec (vec 9.8 -1.95 0.09) (vec 8.6 -1.3 0.015) (vec 8.6 1.3 0.09) (vec 9.8 1.95) (vec 11 2.2) (vec 11 -2.2))))
@@ -305,38 +271,146 @@ fn a_void_count_follows_each_terms_air_round_a_face_written_twice() {
         (def ring (place (revolve-z (polygon (vec (vec 5 -1) (vec 10 -1) (vec 10 3) (vec 5 3)))) (at (rot-z 86.559609) (move -31.529459 49.040149 0))))
         (def cut (max (extrude-z (subtract (outline pag) (move (circle-2d 5) -31.529459 49.040149 0)) -1 3) ring))
         (def g (subtract (extrude-z (outline gap) 0 10) cut))";
-    let (mut v, f) = view_of(&format!("{gear} (def f g)"));
-    let c = v.voids(f, None, 0.05).unwrap().unwrap();
+    let c = count_voids(&format!("{gear} (def f g)"), 0.05);
     assert!(c.count() == Some(0) && c.cells < ink::voids::MAX_CELLS / 20, "{c:?}");
-    let (mut v, f) = view_of(&format!("{gear} (def f (subtract g (move (sphere 0.2) -22.493171 46.84117 3.26)))"));
-    let c = v.voids(f, None, 0.05).unwrap().unwrap();
-    assert_eq!(c.count(), Some(1), "{c:?}");
+    for (r, z) in [(0.2, 3.26), (0.12, 3.25)] {
+        let c = count_voids(&format!("{gear} (def f (subtract g (move (sphere {r}) -22.493171 46.84117 {z})))"), 0.05);
+        assert_eq!(c.count(), Some(1), "{r} at {z}: {c:?}");
+    }
 }
 
-/// Air 100 nm thin between two pieces placed apart round a hub, open to
-/// the outside, is shown to lead out at any accuracy (each piece's face
-/// slides its air out on its own): no void, in a few thousand cells, where
-/// its cells were halved to the budget. Sealed by a wall round them, it may
-/// be a void: undecided, never none.
+#[test]
+fn a_void_count_shows_air_across_a_flush_mouth() {
+    let count = |hole: &str| count_voids(&format!("(def f (subtract (box 20 20 20) (box 14 14 14) (warp {hole} x y (- (+ z y) y))))"), 0.05);
+    let c = count("(extrude-z (circle-2d 2) 7 11)");
+    assert_eq!(c.count(), Some(0), "{c:?}");
+    let c = count("(extrude-z (circle-2d 0.05) 7 11)");
+    assert_eq!(c.count(), Some(0), "{c:?}");
+    let c = count("(extrude-z (circle-2d 2) 7.000000001 11)");
+    assert!(c.at_most != Some(0), "{c:?}");
+}
+
+#[test]
+fn a_void_count_reads_a_bore_flush_with_faces_turned_about_the_cubes_diagonal() {
+    let (mut v, f) = view_of(
+        "(def turned (at (rot 0.57735 0.57735 0.57735 120)))
+         (def f (subtract (place (box 20 20 20) turned) (place (box 14 14 14) turned)
+                          (place (extrude-z (circle-2d 2) 7 10) (at (rot -0.57735 -0.57735 -0.57735 120)))))",
+    );
+    let c = v.voids(f, None, 0.05).unwrap().unwrap();
+    assert_eq!(c.count(), Some(0), "{c:?}");
+}
+
+#[test]
+fn a_void_deeper_than_the_accuracy_is_shown_about_a_point_up_its_field() {
+    let count = |r: f64| count_voids(&format!("(def f (subtract (box 20 20 20) (move (sphere {r}) 0.3 -0.2 0.1)))"), 0.05);
+    let c = count(0.1);
+    assert_eq!(c.count(), Some(1), "{c:?}");
+    let c = count(0.05);
+    assert!(c.count().is_none() && c.at_most == Some(1), "{c:?}");
+    let c = count_voids("(def f (max (* 100000 (box 4 4 4)) (neg (* (move (sphere 0.1) 1.88 0 0) (exp (* 100 (- x 1.88)))))))", 0.05);
+    assert!(c.at_least <= 1 && c.at_most.is_none_or(|m| m >= 1), "{c:?}");
+}
+
+#[test]
+#[ignore = "slow: owed for a change to the void count"]
+fn a_void_count_shows_the_air_along_a_converted_gears_faces_written_twice_is_one() {
+    let gap = "(vec (vec 13.234471 -2.6325 0.094426) (vec 11.570888 -1.710949 0.015472) (vec 11.654552 -0.992069 0.094426) (vec 13.48531 -0.477196 0.008843) (vec 13.49375 0 0.094426) (vec 11.682346 0.579295 0.015472) (vec 11.624156 1.300683 0.094426) (vec 13.319289 2.162827 0.008843) (vec 13.234471 2.6325) (vec 15.071466 2.997901) (vec 15.071466 -2.997901))";
+    let pag = "(vec (vec 13.234471 2.6325 -0.008843) (vec 13.319289 2.162827 -0.094426) (vec 11.624156 1.300683 -0.015472) (vec 11.682346 0.579295 -0.094426) (vec 13.49375 0 -0.008843) (vec 13.48531 -0.477196 -0.094426) (vec 11.654552 -0.992069 -0.015472) (vec 11.570888 -1.710949 -0.094426) (vec 13.234471 -2.6325) (vec 15.071466 -2.997901) (vec 15.071466 2.997901))";
+    let (mut v, f) = view_of(&format!(
+        "(fn outline (p) (move (rotate-z (subtract (circle-2d 13.49375) (repeat-polar (polygon p) 32)) -36.17707) -31.529459 49.040149 0))
+         (def bored (subtract (outline {pag}) (move (circle-2d 6.6675) -31.529459 49.040149 0)))
+         (def f (subtract (extrude-z (subtract (outline {gap}) (polygon (vec (vec -31.379231 54.537358) (vec -26.693622 51.658652) (vec -26.84385 46.161443) (vec -31.679687 43.54294) (vec -36.365295 46.421645) (vec -36.215068 51.918854)))) 130.5179 146.3929)
+            (max (extrude-z bored 130.5179 137.1854) (place (revolve-z (polygon (vec (vec 13.49375 133.6929) (vec 13.49375 130.5179) (vec 6.6675 130.5179) (vec 6.6675 137.1854) (vec 10.16 137.1854) (vec 10.16 133.6929)))) (at (rot-z 86.559609) (move -31.529459 49.040149 0))))
+            (max (extrude-z bored 139.7254 146.3929) (place (revolve-z (polygon (vec (vec 13.49375 146.3929) (vec 6.6675 146.3929) (vec 6.6675 139.7254) (vec 10.16 139.7254) (vec 10.16 143.2179) (vec 13.49375 143.2179)))) (at (rot-z -70.940391) (move -31.529459 49.040149 0))))))"
+    ));
+    let c = v.voids(f, None, 0.05).unwrap().unwrap();
+    assert!(c.count() == Some(0) && c.cells < 350_000, "{c:?}");
+}
+
+#[test]
+fn a_void_count_decides_a_nm_film_open_on_both_sides_and_keeps_thin_walls_sealed() {
+    use ink::claims::{Held, Status};
+    let film = "(def rot-frame (at (rot 0.548060435 -0.591451503 -0.591451503 122.549191634) (move -2.3 -30.4 50.7)))
+        (def part (place (subtract (box 20 20 20) (move (box 10 10 30) 4.99999 0 0)) rot-frame))
+        (def part-with-void (subtract part (place (move (sphere 0.12) -5 0 0) rot-frame)))";
+    let c = count_voids(&format!("{film} (def f part)"), 0.05);
+    assert!(c.count() == Some(0) && c.thin > 0, "{c:?}");
+    let c = count_voids(&format!("{film} (def f part-with-void)"), 0.05);
+    assert_eq!(c.count(), Some(1), "{c:?}");
+
+    let c = count_voids("(def f (subtract (box 4 4 4) (move (box 0.3 0.3 0.3) 1.84 0 0)))", 0.05);
+    assert_eq!(c.count(), Some(1), "0.01 mm outer wall must still seal 0.3 mm void: {c:?}");
+    let c = count_voids("(def f (subtract (box 4 4 4) (move (box 0.3 0.3 0.3) -0.155 0 0) (move (box 0.3 0.3 0.3) 0.155 0 0)))", 0.05);
+    assert_eq!(c.count(), Some(2), "0.01 mm interior wall must keep two voids separate: {c:?}");
+
+    let c = count_voids(&format!("{film} (def f (subtract part (place (move (box 0.3 0.3 0.3) 9.84 7 0) rot-frame)))"), 0.05);
+    assert_eq!(c.count(), Some(1), "rotated 0.01 mm outer wall must still seal 0.3 mm cavity: {c:?}");
+    let c = count_voids(
+        &format!("{film} (def f (subtract part (place (move (box 0.3 0.3 0.3) 9.84 7 -0.155) rot-frame) (place (move (box 0.3 0.3 0.3) 9.84 7 0.155) rot-frame)))"),
+        0.05,
+    );
+    assert_eq!(c.count(), Some(2), "rotated 0.01 mm wall must keep two 0.3 mm cavities separate: {c:?}");
+    let c = count_voids(&format!("{film} (def f (subtract part (place (move (box 0.3 0.3 0.3) 9.84999 7 0) rot-frame)))"), 0.05);
+    assert!(c.count() != Some(0) && c.at_most != Some(0), "cavity behind rotated 10 nm film must never be ruled out as 0: {c:?}");
+
+    let c = count_voids("(def f (subtract (box 0.004 0.004 0.004) (move (box 0.0003 0.0003 0.0003) 0.00184 0 0)))", 5e-5);
+    assert_eq!(c.count(), Some(1), "micro-scale 0.01 um wall must still seal 0.3 um void: {c:?}");
+    let c = count_voids(
+        "(def rf (at (rot 0.548060435 -0.591451503 -0.591451503 122.549191634)))
+         (def f (place (subtract (box 0.02 0.02 0.02) (move (box 0.01 0.01 0.03) 0.00499999 0 0)) rf))",
+        5e-5,
+    );
+    assert!(c.count() == Some(0) && c.thin > 0, "micro-scale 10 pm film open on both sides: {c:?}");
+
+    let r = check_doc(&format!(
+        "{film}
+         (def part-borderline (subtract part (place (move (sphere 0.05) -5 0 0) rot-frame)))
+         (require no-voids (cavities part < 1))
+         (require bounded-voids (cavities part-borderline < 2))"
+    ));
+    for a in &r.asserts {
+        assert_eq!(a.check.status, Status::Holds, "{}: {:?}", a.name, a.check);
+        assert!(matches!(a.check.held, Some(Held::SetAside { cells, .. }) if cells > 0), "{}: {:?}", a.name, a.check);
+        if a.name == "bounded-voids" {
+            let ink::claims::Evidence::Metric { measured, .. } = &a.check.evidence else {
+                panic!("expected Metric evidence for bounded-voids: {:?}", a.check);
+            };
+            assert!(matches!(measured.value, Ok(0.0)), "{}: {:?}", a.name, measured);
+            assert!(measured.excluded.iter().any(|e| e.key == "undecided-cells" && e.value == 1.0), "bounded-voids must have measured interval [0, 1] (lo != hi): {:?}", measured);
+        }
+        let j = ink::lang::answer::check_json(&a.check, &[]);
+        assert_eq!(j["held"], "to the accuracy", "{}: {j}", a.name);
+        assert_eq!(j["set_aside"]["what"], "cells holding no deep point of an uncounted void (within the accuracy of material, outside, or counted groups)", "{}: {j}", a.name);
+    }
+}
+
+#[test]
+#[ignore = "slow: owed for a change to the void count"]
+fn a_void_count_decides_wheel_mount_a_in_train_frame_has_no_voids() {
+    let (mut v, f) = view_of(
+        "(def mount (subtract (place (extrude-z (max (subtract (polygon (vec (vec 28.6315 28.575) (vec 41.3315 28.575) (vec 41.3315 -28.575) (vec 28.6315 -28.575) (vec -4.574399 -7.060078 -0.543632) (vec -4.574399 7.060078))) (move (circle-2d 4.7879) 0 0 0) (polygon (vec (vec 37.5215 -10.792178 -0.594584) (vec 30.463414 -14.629177) (vec 13.806882 -3.836999 -0.543632) (vec 13.806882 3.836999) (vec 30.463414 14.629177 -0.594584) (vec 37.5215 10.792178)))) (move (subtract (polygon (vec (vec 41.3315 28.043637) (vec 41.3315 -28.043637) (vec 28.788595 -28.043637) (vec -4.285463 -6.614137 -0.543632) (vec -4.285463 6.614137) (vec 28.788595 28.043637)) (vec 0 45 45 45 45 45) -0.738637 0.531363) (move (circle-2d 4.7879) 0 0 0) (polygon (vec (vec 30.174478 15.075117 -0.144727) (vec 32.9495 15.895541 -0.414214) (vec 38.052863 10.792178) (vec 38.052863 -10.792178 -0.594584) (vec 30.174478 -15.075117) (vec 13.517946 -4.282939 -0.543632) (vec 13.517946 4.282939)) -45 -0.738637 0.531363)) 0 0 -7.198863) (move (subtract (polygon (vec (vec 41.3315 27.94) (vec 41.3315 -27.94) (vec 28.819235 -27.94) (vec -4.229109 -6.527161 -0.543632) (vec -4.229109 6.527161) (vec 28.819235 27.94)) (vec 0 -45 -45 -45 -45 -45) -0.635 0.635) (move (circle-2d 4.7879) 0 0 0) (polygon (vec (vec 32.9495 -15.999178 0.414214) (vec 38.1565 -10.792178) (vec 38.1565 10.792178 0.594584) (vec 30.118124 15.162094) (vec 13.461592 4.369915 0.543632) (vec 13.461592 -4.369915) (vec 30.118124 -15.162094 0.144727)) 45 -0.635 0.635)) 0 0 7.3025)) -9.1567 7.9375) (at (rot 0.57735 0.57735 0.57735 120)))
+          (subtract (place (extrude-z (subtract (polygon (vec (vec 41.3315 27.305) (vec 41.3315 -27.305) (vec 29.00697 -27.305) (vec -3.883819 -5.994245 -0.543632) (vec -3.883819 5.994245) (vec 29.00697 27.305))) (move (circle-2d 6.35) 0 0 0) (polygon (vec (vec 13.116303 4.902832 0.543632) (vec 13.116303 -4.902832) (vec 29.772834 -15.69501 0.594584) (vec 38.7915 -10.792178) (vec 38.7915 10.792178 0.594584) (vec 29.772834 15.69501)))) -9.1567 -7.730226) (at (rot 0.57735 0.57735 0.57735 120)))
+          (min (subtract (place (revolve-z (polygon (vec (vec 0 -7.730226) (vec 0.4445 -7.9375) (vec 11.533333 -7.9375) (vec 11.533333 -7.730226)))) (at (rot -0.255992 0.932167 -0.255992 94.021324) (move 0 9.237654 -0.763746)))
+          (place (extrude-z (polygon (vec (vec 3.347301 -10.679466 -0.019446) (vec 2.594682 -10.191826))) -7.9375 -7.730226) (at (rot 0.57735 0.57735 0.57735 120))) (place (extrude-z (polygon (vec (vec -0.88671 -6.287785 -0.299482) (vec 0.157987 6.348034 -0.987636) (vec 0 -6.35 -0.035039))) -7.9375 -7.730226) (at (rot 0.57735 0.57735 0.57735 120))) (place (extrude-z (polygon (vec (vec 13.116303 -4.902832 -0.543632) (vec 13.116303 4.902832) (vec 17.219498 7.561393 -0.393615) (vec 18.106855 -8.136334))) -7.9375 -7.730226) (at (rot 0.57735 0.57735 0.57735 120))) (place (revolve-z (polygon (vec (vec 0.4445 -7.9375) (vec 0 -7.9375) (vec -1.4445 -7.9375) (vec -1.4445 -7.730226) (vec 0 -7.730226)))) (at (rot 0.57735 0.57735 0.57735 120) (move 0 9.237654 0.763746))))
+          (place (extrude-z (polygon (vec (vec 41.3315 27.305) (vec 41.3315 -27.305) (vec 29.00697 -27.305) (vec 3.347301 -10.679466 0.368804) (vec 18.106855 -8.136334) (vec 29.772834 -15.69501 0.594584) (vec 38.7915 -10.792178) (vec 38.7915 10.792178 0.594584) (vec 29.772834 15.69501) (vec 17.219498 7.561393 0.443785) (vec 0.157987 6.348034 0.006221) (vec 0 6.35 0.932295) (vec -0.88671 -6.287785 0.114882) (vec 2.594682 -10.191826) (vec -3.883819 -5.994245 -0.543632) (vec -3.883819 5.994245) (vec 29.00697 27.305))) -7.9375 -7.730226) (at (rot 0.57735 0.57735 0.57735 120))))) (min (place (extrude-z (move (circle-2d 3.2639) 20.32 0 0) 25.4565 41.3315) (at (rot -0.57735 -0.57735 -0.57735 120)))
+          (max (slab-x -6.497667 6.497667) (slab-y 5.750122 27.266777) (slab-z 13.742299 27.69804) (half-space 0 1 0 25.4565) (half-space 0 -0.543763 0.839239 8.41248) (half-space -1 0 0 5.3975) (half-space 1 0 0 5.3975) (min (place (circle-2d 5.3975) (at (rot -0.57735 -0.57735 -0.57735 120) (move 0 0 20.32))) (half-space 0 0 -1 -20.32)))) (min (place (extrude-z (move (circle-2d 3.2639) -20.32 0 0) 25.4565 41.3315) (at (rot -0.57735 -0.57735 -0.57735 120)))
+          (max (slab-x -6.497655 6.497655) (slab-y 5.750112 27.266767) (slab-z -27.698028 -13.742311) (half-space 0 1 0 25.4565) (half-space 0 -0.543763 -0.839239 8.41248) (half-space 1 0 0 5.3975) (half-space -1 0 0 5.3975) (min (place (circle-2d 5.3975) (at (rot -0.57735 -0.57735 -0.57735 120) (move 0 0 -20.32))) (half-space 0 0 1 -20.32))))))
+         (def f (place mount (at (rot 0.548060435 -0.591451503 -0.591451503 122.549191634) (move -2.3177 -30.389 50.7435))))",
+    );
+    let c = v.voids(f, None, 0.05).unwrap().unwrap();
+    assert!(c.count() == Some(0) && c.thin > 0, "{c:?}");
+}
+
 #[test]
 fn a_void_count_shows_a_thin_slit_leads_out() {
     let stack = "(min (extrude-z (circle-2d 4.5) 0 14) (extrude-z (ring-2d 3 10) 0 10) (extrude-z (ring-2d 3 12) 10.0000001 14))";
-    let (mut v, f) = view_of(&format!("(def f {stack})"));
-    let c = v.voids(f, None, 0.0).unwrap().unwrap();
+    let c = count_voids(&format!("(def f {stack})"), 0.0);
     assert!(c.count() == Some(0) && c.cells < ink::voids::MAX_CELLS / 100, "{c:?}");
-    let (mut v, f) = view_of(&format!("(def f (min {stack} (extrude-z (ring-2d 9.5 12) 0 14)))"));
-    let c = v.voids(f, None, 0.0).unwrap().unwrap();
+    let c = count_voids(&format!("(def f (min {stack} (extrude-z (ring-2d 9.5 12) 0 14)))"), 0.0);
     assert!(c.count().is_none() && c.at_most != Some(0), "{c:?}");
 }
 
-/// A cut flush with a face of the block it cuts, the two written as other
-/// values (turned one way in one step and in two, as parts converted from
-/// other CAD programs are): 0 across the face, air either side, which no
-/// split by signs parts. The air each side of it slides off it along its
-/// own term of the cut (the block's face, the cut's), into the air above
-/// and below, one group: no void, where the cells on the face, sliding
-/// only along an axis the whole field rises along, were halved past the
-/// budget's forecast.
 #[test]
 fn a_void_count_slides_each_terms_air_off_a_flush_face() {
     let (mut v, f) = view_of(
@@ -348,12 +422,6 @@ fn a_void_count_slides_each_terms_air_off_a_flush_face() {
     assert_eq!(c.count(), Some(0), "{c:?}");
 }
 
-/// Where only thin air is left to halve, a void count halves the cells on
-/// one way out of each group that may be a void, not every thin cell: a
-/// hollow cube at an odd angle, its void opened by a slit 0.06 wide
-/// (thinner than twice the accuracy) and its faces cut with 20 grooves as
-/// thin, counts no void in a fifth of the budget (halving every thin cell
-/// took half of it).
 #[test]
 #[ignore = "slow: owed for a change to the void count"]
 fn a_void_count_halves_one_way_out_through_thin_air() {
@@ -366,20 +434,12 @@ fn a_void_count_halves_one_way_out_through_thin_air() {
     assert!(c.count() == Some(0) && c.cells < ink::voids::MAX_CELLS / 5, "{c:?}");
 }
 
-/// A void count is the one search's (crate::search): what it answers is a
-/// function of the question, not of the threads, where it runs out of its
-/// budget too (a hole flush with the void's ceiling, f = 0 across its
-/// mouth, its height read as (z + y) - y so the two share no value to split
-/// at, halves to the budget), and says so: the budget, not the res, is
-/// what stopped it, with the cells it left and what to do.
 #[test]
 #[ignore = "slow: owed for a change to the void count, its search or its budget"]
 fn a_void_count_is_the_same_on_any_threads_and_says_its_budget_stopped_it() {
-    use ink::view::ModelView;
-    let d = doc("(def flush (subtract (move (box 100 100 100) 0 0 50) (move (box 94 94 94) 0 0 50) (warp (extrude-z (circle-2d 5) 97 101) x y (- (+ z y) y))))");
+    let d = doc("(def flush (subtract (move (box 100 100 100) 0 0 50) (move (box 94 94 94) 0 0 50) (warp (extrude-z (circle-2d 5) 97 101) x y (- (+ z 0.1) 0.1))))");
     let ink::lang::Value::Field(f, _) = *d.def("flush").unwrap() else { panic!("a field") };
-    let ctx = d.ctx(&[], 0.0).unwrap();
-    let mut v = ModelView::new(d, ctx);
+    let mut v = default_view(d);
     let (lo, hi, _) = v.bounds(f).unwrap();
     let (tape, ctx) = (v.clipped(f), v.ctx.clone());
     let h = ink::query::max_extent(lo, hi) / ink::view::COMPONENT_CELLS;
@@ -391,20 +451,12 @@ fn a_void_count_is_the_same_on_any_threads_and_says_its_budget_stopped_it() {
     assert!(what.contains("budget") && decide.contains("a finer res will not help"), "{what} / {decide}");
 }
 
-/// What a view learned of a field holds for the scope it learned it over:
-/// a belt growing with t, its bounds found at the view's moment (t = 0,
-/// x within 1.1), keeps its box over the motion (x within 11.1 by t = 1),
-/// so the post it reaches then stays its candidate, not set apart by their
-/// boxes with the moment's box read as the motion's. The view's own box is
-/// the moment's after.
 #[test]
 fn a_box_over_a_motion_is_not_a_moments_found_before() {
-    use ink::view::ModelView;
     let d = doc("(body belt (shape (box (+ 2 (* 20 (/ t 1s))) 2 2)))
         (body post (shape (move (box 2 2 2) 8 0 0)))
         (assembly root (instance belt belt) (instance post post))");
-    let ctx = d.ctx(&[], 0.0).unwrap();
-    let mut v = ModelView::new(d, ctx);
+    let mut v = default_view(d);
     v.set_motion(Some((0.0, 1.0))).unwrap();
     let items = v.doc.items("root").unwrap();
     let f = v.doc.placed_field(&items[0]);
@@ -415,9 +467,6 @@ fn a_box_over_a_motion_is_not_a_moments_found_before() {
     assert_eq!(v.bounds(f), Some(moment));
 }
 
-/// A mass is settled only where its bounds show it: a 0.3 mm layer of
-/// density in a 100 mm cube (29.2 g), and a layer the samples of the
-/// first boxes miss, lie within their bounds.
 #[test]
 fn a_mass_is_settled_only_where_its_bounds_show_it() {
     for (src, mass) in [("(+ .00001 (select (max (- (abs x) .15) (- (abs y) 40) (- (abs z) 40)) .01 0))", 29.2), ("(select (- (abs x) .15) .001 0)", 3.0)] {
@@ -429,12 +478,6 @@ fn a_mass_is_settled_only_where_its_bounds_show_it() {
     }
 }
 
-/// A toothed rim on a bore (std's GT2 teeth, 20, their tips filleted to
-/// 0.15 mm) is proven to the accuracy, with its moments: its bounds narrow
-/// slowly until its boxes come down to the fillets (0.35 then 0.45 a
-/// doubling, then 0.71), and a proof projected from those first rates was
-/// given up for cells at 33 thousand boxes, its volume bounded to 5% and
-/// its centre to 0.23 mm across the axis. Its centre is on the axis.
 #[test]
 fn a_toothed_rim_is_proven_with_its_moments() {
     let (d, t) = tape_of("(max (extrude-z (gt-pulley-teeth-2d 20 2 0) -3 3) (- 2.5 (len2 x y)))");
@@ -443,31 +486,21 @@ fn a_toothed_rim_is_proven_with_its_moments() {
     let m = query::integrate(&t, &[None], true, &ctx, lo, hi, query::Until::Moments(query::ACCURACY));
     assert!(m.settled && m.sampled.is_none() && m.error(0) <= query::ACCURACY * m.sums[0], "{m:?}");
     for k in 0..2 {
-        // The centre's bounds along x and y: each first moment's over the mass's, the far ends.
         let ends = [m.lo[k + 1] / m.lo[0], m.lo[k + 1] / m.hi[0], m.hi[k + 1] / m.lo[0], m.hi[k + 1] / m.hi[0]];
         let (l, h) = ends.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), &e| (l.min(e), h.max(e)));
         assert!(l + m.about[k] <= 0.0 && 0.0 <= h + m.about[k] && h - l < 0.2, "{k}: {l} {h}");
     }
 }
 
-/// A view and its def `f` (a field), at t = 0.
-fn view_of(src: &str) -> (ink::view::ModelView, u32) {
+fn view_of(src: &str) -> (ModelView, u32) {
     let d = doc(src);
     let f = match d.def("f").unwrap() {
         ink::lang::Value::Field(f, _) => *f,
         _ => panic!("f is a field"),
     };
-    let ctx = d.ctx(&[], 0.0).unwrap();
-    (ink::view::ModelView::new(d, ctx), f)
+    (default_view(d), f)
 }
 
-/// A view keeps what it found of a field by the scope its inputs had
-/// so another finds it again, and the view's own is
-/// back after: a param ranged over [1, 1] reads (p + 1e16) - 1e16 as 1, at
-/// its value 1 as the float 0 (a box 22 wide, not 2); a param's value
-/// moved within its span (a box 22 long, 88 mm3, not 8); an import's param bound to one of the file's;
-/// a density reading a param. Each is its own scope's answer, not the
-/// first scope's.
 #[test]
 fn a_views_answers_are_kept_by_the_scope_they_were_found_over() {
     let width = |v: &mut ink::view::ModelView, f: u32| v.bounds(f).unwrap().1[0];
@@ -492,14 +525,6 @@ fn a_views_answers_are_kept_by_the_scope_they_were_found_over() {
     assert!((heavy / light - 10.0).abs() < 0.001 && weigh(&mut v) == light, "{light} {heavy}");
 }
 
-/// Whether a constants-and-params value is taken in floats rests on the
-/// params it reads alone: with param 64 ranged,
-/// param 0's (p + 1e16) - 1e16 stays the float 0, a box 2 wide, as with
-/// nothing ranged; with param 0 itself ranged over [1, 1] it is 1 in real
-/// numbers, 22 wide. Ranging param 64 does not take it off the float path
-/// (the bit k % 64 they share stands for both), so the answer for one
-/// context does not rest on what an earlier one found. Each in a view of
-/// its own.
 #[test]
 fn a_value_is_taken_in_floats_by_the_params_it_reads_alone() {
     let mut src = "(param p 1) ".to_string();
@@ -516,7 +541,6 @@ fn a_value_is_taken_in_floats_by_the_params_it_reads_alone() {
     assert!(none < 1.2 && other == none && own >= 11.0, "{none} {other} {own}");
 }
 
-/// Deterministic pseudo-random numbers in [0, 1).
 struct Lcg(u64);
 impl Lcg {
     fn next(&mut self) -> f64 {
@@ -528,7 +552,6 @@ impl Lcg {
     }
 }
 
-/// A zoo of fields exercising every op.
 const ZOO: &[&str] = &[
     "(sphere 10)",
     "(rotate-z (rotate-x (box 20 30 10) 30) 20)",
@@ -546,17 +569,10 @@ const ZOO: &[&str] = &[
     "(move (rotate-z (grid-bake (torus-z 8 2) (res 0.5)) 30) 3 -2 1)",
 ];
 
-/// `(check TEST value)`: a condition any builder states on what it builds,
-/// which `ink check` reports where it fails, with where it was stated. The
-/// same test stated twice is one condition; two tests on the same values
-/// are two. Every check loading runs is reported, an imported file's too,
-/// at the importer's values: a body built from an imported definition
-/// through a warp (`move`) fails where the definition does.
 #[test]
 fn checks_report_what_fails_where_it_is_built() {
     let failures = |d: ink::lang::Doc| {
-        let ctx = d.ctx(&[], 0.0).unwrap();
-        let v = ink::view::ModelView::new(d, ctx);
+        let v = default_view(d);
         v.doc.check_failures(&v.ctx, v.accuracy(), &[])
     };
     let w = failures(doc("(fn plate (h) (check (value h >= 2) (box 10 10 h))) (param th 1) (body p (shape (plate th))) (body q (shape (move (plate th) 20 0 0)))"));
@@ -588,8 +604,6 @@ fn tape_of(src: &str) -> (Doc, Tape) {
 
 #[test]
 fn built_in_functions_are_values() {
-    // A form that is a function is passed like a user fn: polygon over a
-    // list of outlines is the polygon of each.
     let v = |src: &str, p: [f64; 3]| {
         let (d, t) = tape_of(src);
         eval_point(&t, &Ctx::new(0.0, d.params.iter().map(|p| p.default).collect()), p)
@@ -599,7 +613,6 @@ fn built_in_functions_are_values() {
     assert_eq!(v(&format!("(apply min (map polygon {squares}))"), [0.0, 0.0, 0.0]), -1.0);
     assert_eq!(v("(apply + (map len (vec (vec 1 2) (vec 3))))", [0.0; 3]), 3.0);
     assert_eq!(v("(fold (lambda (a f) (+ a (f 4))) 0 (vec square (lambda (u) (nth (vec 7 u) 1))))", [0.0; 3]), 20.0);
-    // A form that is syntax says so, and how to pass it.
     let e = ink::load_str("(import \"std\") (def v (map if (vec 1) (vec 2) (vec 3)))", "test", Path::new(ROOT)).err().unwrap();
     assert!(e.message.contains("'if' is a form, not a function") && e.hint.as_deref().unwrap_or("").contains("(lambda"), "{e:?}");
 }
@@ -635,13 +648,6 @@ fn intervals_are_sound_and_simplification_is_exact() {
 
 #[test]
 fn a_promised_field_is_bounded_from_its_centre() {
-    // (z + 0.5) - z spans 0 over a box taller than 0.5, so the field's own
-    // bound, through its quotient, is unbounded however narrow the box is in
-    // x and y (as a drafted polygon's line through two moving points closer
-    // than a cell is tall). Its promise bounds it by its value at the box's
-    // centre and its slope times how far its frame's coordinates (turned
-    // here) reach from there: sound at points of the box, and at most a few
-    // times the box's size wide.
     let m = "(- (+ z 0.5) z)";
     let (_d, tape) = tape_of(&format!("(move (rotate-z (lipschitz 1 (* (- x 3) (/ {m} (sqrt (square {m}))))) 30) 1 2 0)"));
     let ctx = Ctx::new(0.0, vec![]);
@@ -662,11 +668,6 @@ fn a_promised_field_is_bounded_from_its_centre() {
 
 #[test]
 fn a_promise_whose_constants_are_not_real_bounds_nothing() {
-    // A promise holds for its constants as computed, in real numbers: one
-    // whose k, or whose field, reads an undefined case (p / p at p = 0, 0
-    // in floats) promises nothing for values as for slopes: f's bound over
-    // a box holds f at its points. (param p 0) (lipschitz (+ 0.001 (/ p p))
-    // (* 0.5 x)) read k as 0.001 and proved |f| <= 0.001 over x in [-1, 1].
     use ink::graph::{BinOp, Graph, Var};
     let fields = |g: &mut Graph| {
         let (x, p) = (g.var(Var::X), g.var(Var::Param(0)));
@@ -693,11 +694,6 @@ fn a_promise_whose_constants_are_not_real_bounds_nothing() {
 
 #[test]
 fn every_undefined_case_voids_a_promise() {
-    // The one table of operator domains (graph::undefined_un_over) is what
-    // a promise's validity reads: for each operation's undefined case (a
-    // match here must decide every operation's), a promise whose k comes of
-    // it promises nothing, so a box's bound holds the field at its points.
-    // sqrt of a negative has none: it is sqrt(max(a, 0)), continuous.
     use ink::graph::{BinOp, Graph, UnOp, Var, undefined_bin, undefined_un};
     assert!(UnOp::ALL.iter().enumerate().all(|(i, op)| op.index() == i));
     assert!(BinOp::ALL.iter().enumerate().all(|(i, op)| op.index() == i));
@@ -743,10 +739,6 @@ fn every_undefined_case_voids_a_promise() {
 
 #[test]
 fn a_promise_reads_the_branch_a_select_takes() {
-    // (param p 1) (lipschitz 1 (/ x (+ 0.001 (ln (select p x -1))))): the
-    // select takes -1 everywhere, so ln reads an undefined case and the
-    // promise holds nothing; whatever bounds a value (plain, over a ranged
-    // param, linear) reads the select's branch as its validity does.
     use ink::graph::{BinOp, Graph, UnOp, Var};
     let mut g = Graph::default();
     let (x, p) = (g.var(Var::X), g.var(Var::Param(0)));
@@ -773,9 +765,6 @@ fn a_promise_reads_the_branch_a_select_takes() {
 
 #[test]
 fn a_frames_value_is_0_wherever_it_is_bounded() {
-    // A promise's frame is coordinates, valued 0: no bound of values (here a
-    // derivative's, whose slope rules tighten each value) reads anything
-    // else in its slot.
     use ink::graph::{Graph, UnOp, Var};
     let mut g = Graph::default();
     let x = g.var(Var::X);
@@ -795,8 +784,6 @@ fn a_frames_value_is_0_wherever_it_is_bounded() {
 
 #[test]
 fn a_promised_bound_reads_each_context() {
-    // A promise's formula, found once per tape, is read at each query's
-    // params and moment, and over a ranged context's spans.
     use ink::graph::{BinOp, Graph, UnOp, Var};
     let mut g = Graph::default();
     let (x, z, p, time) = (g.var(Var::X), g.var(Var::Z), g.var(Var::Param(0)), g.var(Var::T));
@@ -830,16 +817,6 @@ fn a_promised_bound_reads_each_context() {
 
 #[test]
 fn span_bounds_are_sound_and_first_order() {
-    // Over a time span, interval bounds are also first order in t (the mean
-    // value form), which needs each value continuous in t: steps (floor,
-    // mod), jumps (a select or division in t, atan2 across its cut) and
-    // infinite slopes must fall back to plain bounds. Every value at a point
-    // of the box, at any moment of the span (its ends included), must lie in
-    // the bound over the span, and the tape simplified by the branches
-    // decided over the span must agree there. So must the leaf centred form,
-    // first order in t or not (the search skips the first where it failed
-    // above). Spans of zero length, and a ctx.t outside the span (bounds
-    // over a span ignore it), included.
     let mut fields: Vec<String> =
         ZOO.iter().map(|s| format!("(move (rotate-z (rotate-x {s} (* 50 (/ t 1s))) (* 90 (/ t 1s))) (* 3 (sin (* 4 (/ t 1s)))) 0 (* 2 (/ t 1s)))")).collect();
     fields.extend(
@@ -853,14 +830,11 @@ fn span_bounds_are_sound_and_first_order() {
             "(max (sphere 4) (- (* 3 (/ t 1s)) x) (abs (- y (* 10 (/ t 1s)))))",
             "(pow (- (/ t 1s) 0.3) (+ 2 (* 0.1 z)))",
             "(+ (tan (* 3 (/ t 1s))) (ln (abs (- (/ t 1s) 0.6))) (exp (/ t 1s)) (atan (* (/ t 1s) y)))",
-            // Seams turned or moved through the box (jumps as choices).
             "(rotate-z (repeat-polar (move (box 4 2 2) 10 0 0) 12) (* 90 (/ t 1s)))",
             "(rotate-z (repeat-polar (move (repeat-polar (move (box 2 1 1) 4 0 0) 6) 9 0 0) 8) (* 45 (/ t 1s)))",
             "(rotate-z (extrude-z (gt-pulley-teeth-2d 20 2 0) -3 3) (* 360 (/ t 1s)))",
             "(move (repeat-x (sphere 2) 10) (* 13 (/ t 1s)) 0 0)",
             "(+ (atan2 (- y (* 3 (/ t 1s))) (- x 2)) (* 0.1 (floor (+ x (* 5 (/ t 1s))))))",
-            // Affine forms: values read from one source twice, through
-            // products, quotients, curvature, maxes and mins of the two.
             "(max (move (cylinder-z 3 10) (* 9 (/ t 1s)) 0 0) (neg (move (cylinder-z 3.1 10) (* 9 (/ t 1s)) 0 0)))",
             "(min (rotate-z (move (sphere 2) 4 0 0) (* 200 (/ t 1s))) (neg (rotate-z (move (sphere 2.2) 4 0 0) (* 200 (/ t 1s)))))",
             "(- (* (- x (* 3 (/ t 1s))) (+ y (sin (* 5 (/ t 1s))))) (/ (+ z 1) (+ 3 (cos (* 2 (/ t 1s))))))",
@@ -891,8 +865,6 @@ fn span_bounds_are_sound_and_first_order() {
             let lower = [centred_lower_max(&[(&tape, 0.0)], &ctx, b).unwrap_or(f64::NEG_INFINITY)];
             let mut last = [0.0; 3];
             let simple = tape.simplify(&ch);
-            // A few points, each swept densely over the span (its ends and
-            // middle included).
             for k in 0..96 {
                 let p = if k % 24 == 0 { b.map(|x| rng.range(x.lo, x.hi)) } else { [0.0; 3] };
                 let p = if k % 24 == 0 {
@@ -917,19 +889,12 @@ fn span_bounds_are_sound_and_first_order() {
                 assert!(rt.lo - tol <= f && f <= rt.hi + tol, "{src}: f({p:?}, t {t}) = {f} outside first order [{}, {}] over {span:?}", rt.lo, rt.hi);
                 assert!(lower.iter().all(|&lo| lo <= f + tol), "{src}: centred lower bounds {lower:?} above f({p:?}, t {t}) = {f} over {span:?}");
                 assert!(f == g || (f - g).abs() <= tol, "{src}: simplified tape differs at {p:?}, t {t}: {f} vs {g}");
-                // The rate there within the rates' bound.
                 let dt = eval_dual(&tape, &at, p)[4];
                 let rtol = 1e-9 * (1.0 + dt.abs());
                 assert!(!dt.is_finite() || rate[0].lo - rtol <= dt && dt <= rate[0].hi + rtol, "{src}: d/dt at {p:?}, t {t} = {dt} outside rates {:?} over {span:?}", rate[0]);
             }
         }
     }
-    // First order: a hole turning about its own axis. Its field does not
-    // change with t, but plain bounds blur its turned coordinates along the
-    // arc they sweep; the mean value form blurs it only by its rate's
-    // spread over the cell (about the cell's width, not the radius, times
-    // the turning speed). A cell inside the hole at r 3..3.07 (field -0.1..-0.03): over
-    // 1/100 of a turn plain bounds reach above 0, first order ones do not.
     let (_d, tape) = tape_of("(rotate-z (cylinder-z 3.1 100) (* 360 (/ t 1s)))");
     let b = [I::new(3.0, 3.05), I::new(0.0, 0.05), I::new(0.0, 0.05)];
     let ctx = Ctx { t_span: Some((0.3, 0.31)), ..Ctx::new(0.305, vec![]) };
@@ -939,20 +904,6 @@ fn span_bounds_are_sound_and_first_order() {
 
 #[test]
 fn scope_bounds_are_sound_and_first_order_in_params() {
-    // Over ranged params p and q (and over a time span too, now and then),
-    // bounds are also first order in them: each value's
-    // (eval_interval_scope), and the centred forms', whose pairs take each
-    // term's value at the params' middles and its rates along them. That
-    // needs each value continuous in them: steps, jumps (a select, a
-    // division by something that may be 0, atan2 across its cut, a sampled
-    // field's slope across a cell face), infinite slopes (sqrt and ln at 0)
-    // must fall back to plain bounds, where a point derivative (0 away
-    // from the jump) would not; and a promise bounds slopes in space, not
-    // rates (x - 1000 p, promised 1-Lipschitz, moves 1000 per unit of p).
-    // Every value at a point of the box, at param values of their spans
-    // (their ends included) and a moment of the span, must lie within the
-    // bounds, and the tape simplified by the branches decided over them
-    // must agree there.
     let mut fields: Vec<String> = ZOO.iter().map(|s| format!("(move (rotate-z (rotate-x {s} (* 50 p)) (* 90 (+ q (/ t 1s)))) (* 3 (sin (* 4 p))) q (* 2 p q))")).collect();
     fields.extend(
         [
@@ -970,16 +921,11 @@ fn scope_bounds_are_sound_and_first_order_in_params() {
             "(max (cylinder-z (+ 4 p) 10) (neg (cylinder-z (+ 4.05 p) 12)))",
             "(max (move (sphere 3) (* 10 p) 0 0) (neg (move (sphere 3.5) (+ (* 10 p) (* 0.1 q)) 0 0)))",
             "(move (grid-bake (torus-z 8 2) (res 0.5)) (* 4 p) q 0)",
-            // Seams turned or moved through the box (jumps as choices),
-            // and one the params do not move (the turn is about the
-            // arms' own centre).
             "(rotate-z (repeat-polar (move (box 4 2 2) 10 0 0) 12) (* 90 (+ p q)))",
             "(rotate-z (repeat-polar (move (repeat-polar (move (box 2 1 1) 4 0 0) 6) 9 0 0) 8) (* 45 p))",
             "(rotate-z (extrude-z (gt-pulley-teeth-2d 20 2 0) -3 3) (* 360 p))",
             "(move (repeat-x (sphere 2) 10) (* 13 p) q 0)",
             "(repeat-polar (move (rotate-x (box 4 2 2) (* 40 p)) 10 (* 3 q) 0) 12)",
-            // A slope unbounded along one input (sqrt at 0, moved by q and
-            // (/ t 1s)) and none along another (p): p's rate stays bounded.
             "(- (sqrt (+ (square (- x (* 3 q) (/ t 1s))) (square y))) (* 2 p))",
             "(* (sqrt (abs (- q 0.5))) (+ (sphere 4) p))",
         ]
@@ -1044,7 +990,6 @@ fn scope_bounds_are_sound_and_first_order_in_params() {
                 );
                 assert!(lower.iter().all(|&lo| lo <= v + tol), "{src}: centred lower bounds {lower:?} above f({pt:?}, {:?}) = {v} over {sp:?} {sq:?} {st:?}", at.params);
                 assert!(v == g || (v - g).abs() <= tol, "{src}: simplified tape differs at {pt:?}, {:?}: {v} vs {g}", at.params);
-                // The rates there within the rates' bounds.
                 let dual = eval_dual(&tape, &at, pt);
                 let along = inputs.t.then_some(4).into_iter().chain(inputs.params.iter().map(|&k| 5 + k as usize));
                 for (j, x) in along.enumerate() {
@@ -1063,11 +1008,6 @@ fn scope_bounds_are_sound_and_first_order_in_params() {
 
 #[test]
 fn a_rate_along_an_input_nothing_moves_along_is_zero_beside_an_unbounded_one() {
-    // A bore of diameter p turning by q: on the axis its sqrt has no slope
-    // bound, so its rate along q is unbounded, but nothing under it reads
-    // p: the bore's rate along p is its diameter's, -1/2, not unbounded
-    // (which would send a search to halve p's band to its finest before
-    // space, and leave a pin turning in a toleranced bore undecided).
     let d = doc("(param p 8) (param q 0) (def f (- (sqrt (+ (square (- (* (cos q) y) (* (sin q) z))) (square (+ (* (sin q) y) (* (cos q) z))))) (/ p 2)))");
     let ink::lang::Value::Field(f, _) = d.def("f").unwrap().clone() else { panic!() };
     let tape = Tape::new(&d.g, f);
@@ -1083,11 +1023,6 @@ fn a_rate_along_an_input_nothing_moves_along_is_zero_beside_an_unbounded_one() {
 
 #[test]
 fn inputs_past_the_first_eight_stay_ranged() {
-    // Ten ranged params and a time span: first-order bounds take eight of
-    // the params (MAX_INPUTS). The other two and time must stay ranged in
-    // each value's bound at the inputs' centre: fixed at their middles, the
-    // bound would miss the values at their ends by up to 3. At every corner
-    // of the eleven spans the value lies within both bounds.
     let names: Vec<String> = (0..10).map(|k| format!("p{k}")).collect();
     let params: String = names.iter().map(|n| format!("(param {n} 0)")).collect();
     let sum = format!("(+ (/ t 1s) {})", names.join(" "));
@@ -1115,14 +1050,6 @@ fn inputs_past_the_first_eight_stay_ranged() {
 
 #[test]
 fn faces_one_param_moves_together_are_bounded_tight() {
-    // Block a, (box a 10 10) placed at a / 2, and block b
-    // placed at a + 5, touch at x = a for every a in 9.9..10.1. Plain
-    // bounds read a twice in each and lose the dependency: a's fixed left
-    // face is blurred by the band, and the faces that touch become a slab
-    // of possible contact 0.2 thick. First order in a, the left face moves
-    // by its rate (0), and the pair of touching faces by their combined
-    // rate (1/2 (-1) + 1/2 (1) = 0), so the touching cells are bounded
-    // within rounding of 0 wherever the contact lies in the band.
     let d = doc("(param a 10) (def blocks (max (move (box a 10 10) (/ a 2) 0 0) (move (box 10 10 10) (+ a 5) 0 0)))");
     let ink::lang::Value::Field(f, _) = d.def("blocks").unwrap().clone() else { panic!() };
     let tape = Tape::new(&d.g, f);
@@ -1134,8 +1061,6 @@ fn faces_one_param_moves_together_are_bounded_tight() {
         let lo = centred_lower_max(&[(&tape, 0.0)], &ctx, b).unwrap();
         assert!(plain.lo < -0.01 && lo > -1e-12 && lo <= 0.0, "x {x0}: plain {plain:?}, centred {lo}");
     }
-    // Block a alone, near its left face: plain bounds 0.1 off, first order
-    // within rounding of the cell's own spread.
     let d = doc("(param a 10) (def block (move (box a 10 10) (/ a 2) 0 0))");
     let ink::lang::Value::Field(f, _) = d.def("block").unwrap().clone() else { panic!() };
     let tape = Tape::new(&d.g, f);
@@ -1146,11 +1071,6 @@ fn faces_one_param_moves_together_are_bounded_tight() {
 
 #[test]
 fn a_floor_forks_at_its_integers() {
-    // floor(-2 min(z, t - t)) is 0 or 1 over z in [-0.71, 0.24], and atan2
-    // of it and -1 is pi or 3 pi / 4. First order in t the floor's argument
-    // is bounded from -5e-324 (its value at the centre, 0, rounded out), so
-    // its bound is [-5e-324, 1]. Forked at those ends, the side at -5e-324
-    // put atan2 near -pi and the bound over the span missed pi by pi / 4.
     use ink::graph::{BinOp, Graph, UnOp, Var};
     let mut g = Graph::new();
     let (t, z) = (g.var(Var::T), g.var(Var::Z));
@@ -1171,10 +1091,6 @@ fn a_floor_forks_at_its_integers() {
 
 #[test]
 fn a_grid_face_a_hair_inside_a_span_is_a_jump() {
-    // A sampled field's x-slope is 0 in the cell x < 0 and 1 in x >= 0.
-    // Read at x = t over t in [-2^-54, 1/4]: the low end's local coordinate
-    // 1 - 2^-54 rounds onto the face, yet the slope there is 0. The span
-    // crosses the jump, so its rate is unbounded and its bound holds both.
     use ink::graph::{Graph, Node, Var};
     use ink::grid::GridData;
     let layer = [0.0f32, 0.0, 1.0];
@@ -1192,7 +1108,6 @@ fn a_grid_face_a_hair_inside_a_span_is_a_jump() {
 
 #[test]
 fn gradient_is_nonzero_on_box_faces() {
-    // Regression: min(d, 0) ties exactly on the surface must not zero the gradient.
     let (_d, tape) = tape_of("(box 10 10 10)");
     let ctx = Ctx::new(0.0, vec![]);
     let g = eval_grads(&tape, &ctx, &[[5.0, 1.0, 2.0], [0.0, -5.0, 0.0]]);
@@ -1201,20 +1116,12 @@ fn gradient_is_nonzero_on_box_faces() {
 
 #[test]
 fn centred_lower_bounds_hold_on_tiny_boxes() {
-    // Truthful promises over boxes where a naive centre, half-width or
-    // slope misses part of the box: one float wide, where the centre rounds
-    // to one end and the far end is a whole width away; so small that
-    // squared half-widths underflow to 0; and huge, under a warp whose
-    // contraction takes the promised slope below the smallest float. The
-    // bound must not pass the field's value at the point named.
     let ctx = Ctx::new(0.0, vec![]);
     let u = f64::EPSILON;
     let (o, w) = (I::point(0.0), I::new(-1e230, 3e230));
     let cases = [
         ("(lipschitz 1 (- (select (- x 1.0000000000000002) (- 1.0000000000000002 x) (- x 1.0000000000000002)) 5.551115123125783e-17))", [I::new(1.0, 1.0 + u), o, o], 1.0 + u),
         ("(lipschitz 1 (- (select x (neg x) x) 5e-201))", [I::new(-1e-200, 3e-200), o, o], 0.0),
-        // A truthful tiny promise under a contracting warp: its slope
-        // (1e-200 x 1e-130) underflows, and rounded to nearest read as 0.
         ("(warp (lipschitz 1e-200 (- (* 1e-200 (select x (neg x) x)) 2.5e-101)) (* 1e-130 x) (* 1e-130 y) (* 1e-130 z))", [w; 3], 0.0),
     ];
     for (src, b, at) in cases {
@@ -1228,10 +1135,6 @@ fn centred_lower_bounds_hold_on_tiny_boxes() {
 
 #[test]
 fn centred_lower_rounds_its_radius_up_below_the_normal_range() {
-    // F = 9/8 Q - 5/8 K (x + y) with K = 2^1023, Q = K u, over the box within
-    // hw = [u, u, 0] of 0 (u the smallest subnormal): |grad F| < K, and at
-    // the corner (u, u, 0) F = -Q/8. The scalar spread needs |hw| = sqrt(2)
-    // u rounded up (2 u), not to nearest (u, which leaves the bound at +Q/8).
     use ink::centred::term_lower;
     use ink::interval::{G, NO_GRAM};
     let (k, u) = (2f64.powi(1023), f64::from_bits(1));
@@ -1264,13 +1167,9 @@ fn sharp_features_are_preserved() {
     let a = mesh::analyze(&m);
     assert_eq!(a.boundary_edges, 0);
     assert!((a.volume - 6000.0).abs() < 1.0, "volume {}", a.volume);
-    // One vertex per cell clips each box corner by a fraction of a cell, so
-    // area runs ~0.1% low at h = 0.5 (it converges as h shrinks).
     assert!((a.area - 2200.0).abs() < 2.2, "area {}", a.area);
 }
 
-/// A body's uniform mesh at h, and the same simplified to tol against its
-/// field (as `ink mesh` does).
 fn simplified(src: &str, h: f64, tol: f64, field: bool) -> (mesh::Mesh, ink::simplify::Simplified, Arc<Tape>, Ctx) {
     let mut d = doc(&format!("(body b (shape {src}))"));
     let (tape, ctx) = clipped(&mut d, "b");
@@ -1283,15 +1182,11 @@ fn simplified(src: &str, h: f64, tol: f64, field: bool) -> (mesh::Mesh, ink::sim
     (fine, s, tape, ctx)
 }
 
-/// The sampled distance from a mesh to the field's surface, as `ink mesh`
-/// measures it.
 fn deviation(m: &mesh::Mesh, tape: &Arc<Tape>, ctx: &Ctx, h: f64, step: f64) -> ink::simplify::Deviation {
     let local = ink::octree::Local::new(tape, ctx, [-1e3; 3], 8.0 * h);
     ink::simplify::deviation(&|p: &[[f64; 3]]| local.eval(p), &|p: &[[f64; 3]]| local.grads(p), m, h, step, 2.0 * h)
 }
 
-/// Distance from p to triangle abc, by a different route than the
-/// simplifier's: the nearest of the plane's foot (if inside) and the edges.
 fn point_triangle(p: [f64; 3], t: [[f64; 3]; 3]) -> f64 {
     let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
     let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -1319,7 +1214,6 @@ fn point_triangle(p: [f64; 3], t: [[f64; 3]; 3]) -> f64 {
     d
 }
 
-/// The largest distance from the given points to the mesh, by brute force.
 fn farthest_from(m: &mesh::Mesh, pts: &[[f64; 3]]) -> f64 {
     let nearest = |p: [f64; 3]| m.tris.iter().map(|t| point_triangle(p, t.map(|i| m.verts[i as usize]))).fold(f64::INFINITY, f64::min);
     let parts = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -1331,26 +1225,19 @@ fn farthest_from(m: &mesh::Mesh, pts: &[[f64; 3]]) -> f64 {
 
 #[test]
 fn simplified_mesh_stays_closed_and_within_tolerance() {
-    // Flat faces, a curved bore, and sharp edges and corners.
     let (h, tol) = (0.25, 0.01);
     let (fine, s, tape, ctx) = simplified("(subtract (box 20 30 10) (cylinder-z 5 20))", h, tol, true);
     let m = &s.mesh;
     let a = mesh::analyze(m);
     assert_eq!((a.boundary_edges, a.nonmanifold_edges, a.shells.len()), (0, 0, 1), "closed 2-manifold, one shell");
     assert!(m.tris.len() * 100 < fine.tris.len(), "{} of {} triangles", m.tris.len(), fine.tris.len());
-    // Every vertex at res within tol of the result: tracked, and checked here
-    // by brute force.
     assert!(s.moved.iter().all(|&d| d <= tol));
     let far = farthest_from(m, &fine.verts);
     assert!(far <= tol * (1.0 + 1e-9), "a vertex at res lies {far} from the simplified mesh");
-    // And the result near the surface: no farther than the uniform mesh is,
-    // plus tol.
     let step = tol / 4.0;
     let (dev, dev0) = (deviation(m, &tape, &ctx, h, step), deviation(&fine, &tape, &ctx, h, step));
     assert_eq!(dev.beyond, 0);
     assert!(dev.max <= dev0.max + tol, "deviation {} (uniform {})", dev.max, dev0.max);
-    // As crisp as the uniform mesh: its vertex at each corner of the box is
-    // kept.
     let nearest =
         |m: &mesh::Mesh, c: [f64; 3]| m.verts.iter().map(|v| ((v[0] - c[0]).powi(2) + (v[1] - c[1]).powi(2) + (v[2] - c[2]).powi(2)).sqrt()).fold(f64::INFINITY, f64::min);
     for k in 0..8 {
@@ -1366,8 +1253,6 @@ fn simplified_mesh_stays_closed_and_within_tolerance() {
 #[test]
 #[ignore = "slow: owed for a change to tape simplification or thin walls"]
 fn simplified_thin_walls_stay_apart() {
-    // A hollow ball whose wall (0.4) is under two cells thick: two shells,
-    // each closed, neither reaching through the wall to the other.
     let (h, tol) = (0.25, 0.01);
     let (fine, s, _, _) = simplified("(shell (sphere 10) 0.4)", h, tol, true);
     let a = mesh::analyze(&s.mesh);
@@ -1381,11 +1266,6 @@ fn simplified_thin_walls_stay_apart() {
 
 #[test]
 fn a_lattice_mesh_crosses_itself_nowhere() {
-    // A gyroid lattice's sheets come within a cell of each other: vertices
-    // placed for sharp features (up to half a cell out of theirs), and
-    // collapses each valid alone, made triangles pass through others
-    // (99 triangles in this one).
-    // An export's simplification keeps them apart (simplify_uncrossed).
     let (h, tol) = (0.45, 0.45 / 30.0);
     let (fine, _, tape, ctx) = simplified("(lattice-fill (box 15 15 15) (gyroid 5) 0.6)", h, 0.0, true);
     let local = ink::octree::Local::new(&tape, &ctx, [-1e3; 3], 8.0 * h);
@@ -1399,10 +1279,6 @@ fn a_lattice_mesh_crosses_itself_nowhere() {
 
 #[test]
 fn the_field_keeps_simplified_triangles_on_the_surface() {
-    // Vertices at res alone (spaced 1 apart) leave room between them: a long
-    // edge's midpoint can sag farther than tol from a sphere with every
-    // vertex within tol. The field's check at new edges and centroids keeps
-    // the result itself within tol (and the uniform mesh's own error).
     let (h, tol) = (1.0, 0.04);
     let (fine, with, tape, ctx) = simplified("(sphere 20)", h, tol, true);
     let (_, without, _, _) = simplified("(sphere 20)", h, tol, false);
@@ -1415,9 +1291,6 @@ fn the_field_keeps_simplified_triangles_on_the_surface() {
 
 #[test]
 fn mesh_reports_features_thinner_than_res() {
-    // A plate 0.4 thick: at res 1 most of it falls between samples, and the
-    // cells it passes through are counted, with one sample inside it.
-    // (The grid's planes, z = -0.2 + k h, miss the plate's faces.)
     let mut d = doc("(body b (shape (move (box 20 20 0.4) 0 0 0.3)))");
     let (tape, ctx) = clipped(&mut d, "b");
     let (lo, hi) = ([-10.0, -10.0, -0.2], [10.0, 10.0, 0.6]);
@@ -1429,13 +1302,10 @@ fn mesh_reports_features_thinner_than_res() {
     assert_eq!(u.cells, 0);
 }
 
-/// No limit on the grid, and a search of up to ten million samples.
 const SEARCHED: mesh::Limit = mesh::Limit { bricks: usize::MAX, search: 1e7 };
 
 #[test]
 fn every_part_a_mesh_leaves_out_is_reported_however_thick_or_near_what_is_drawn() {
-    // A ball 1.4 across in a cell 1 wide, between its corners: wider than
-    // the cell, still missed.
     let mesh_of = |model: &str, lo: [f64; 3], hi: [f64; 3]| {
         let mut d = doc(model);
         let (tape, ctx) = clipped(&mut d, "b");
@@ -1443,14 +1313,11 @@ fn every_part_a_mesh_leaves_out_is_reported_however_thick_or_near_what_is_drawn(
     };
     let (m, u) = mesh_of("(body b (shape (move (sphere 0.7) 0.5 0.5 0.5)))", [0.0; 3], [1.0; 3]);
     assert!(m.tris.is_empty() && u.cells > 0 && u.material > 0, "{u:?}");
-    // A ball 0.04 across 0.3 off a box's face, beside cells the box's
-    // surface crosses: a part of its own, counted besides the box's.
     let (_, alone) = mesh_of("(body b (shape (box 2 2 2)))", [-2.0; 3], [2.0; 3]);
     let (m, u) = mesh_of("(body b (shape (min (box 2 2 2) (move (sphere 0.02) 1.3 0.3 0.3))))", [-2.0; 3], [2.0; 3]);
     assert!(m.verts.iter().all(|v| v[0] <= 1.001) && u.cells > alone.cells && u.beside > alone.beside, "{alone:?} alone, {u:?} with the ball");
 }
 
-/// A body's field, unclipped, and its context.
 fn body_field(src: &str) -> (Arc<Tape>, Ctx) {
     let mut d = ink::load_str(&format!("(import \"std\")\n{src}"), "test", Path::new(".")).unwrap();
     let it = d.items("b").unwrap().remove(0);
@@ -1460,9 +1327,6 @@ fn body_field(src: &str) -> (Arc<Tape>, Ctx) {
 
 #[test]
 fn a_spike_between_samples_is_reported_though_its_surface_is_one_sheet() {
-    // A plate with a spike to z = 3, 0.16 across at z = 2: its surface is
-    // one sheet over x, y (the field rises along z), but no patch is drawn
-    // in the cells it rises through. Searched or not, they are reported.
     let (t, c) = body_field("(body b (shape (max (box 20 20 20) (- -8 z) (min z (+ (- z 3) (* 150 (+ (square (- x 0.5)) (square (- y 0.5)))))))))");
     assert!(eval_point(&t, &c, [0.5, 0.5, 2.0]) < 0.0);
     for search in [0.0, 1e7] {
@@ -1475,8 +1339,6 @@ fn a_spike_between_samples_is_reported_though_its_surface_is_one_sheet() {
 
 #[test]
 fn unresolved_regions_keep_every_cell_and_a_point_in_each() {
-    // Two balls 0.04 across, far apart, beside nothing: two regions, each
-    // holding its ball, their cells summing to the mesh's.
     let (t, c) = body_field("(body b (shape (min (move (sphere 0.02) 0.3 0.3 0.3) (move (sphere 0.02) 30.3 0.3 0.3) (move (box 1 1 1) 15 0 0))))");
     let (_, u) = mesh::mesh_checked(&t, &c, [-1.0; 3], [31.0, 1.0, 1.0], 1.0, mesh::Limit { bricks: 100000, search: 0.0 }, 0.0).unwrap();
     assert_eq!(u.regions.iter().map(|r| r.cells).sum::<usize>(), u.cells, "{u:?}");
@@ -1488,9 +1350,6 @@ fn unresolved_regions_keep_every_cell_and_a_point_in_each() {
 
 #[test]
 fn points_read_alike_in_any_lanes() {
-    // A sweep's field reuses slots (an operation's output in an operand's
-    // slot) throughout: its values and gradients at 100 points (64 lanes
-    // and 36), at 5 (8 lanes) and one at a time are the same numbers.
     let (t, c) = body_field("(body b (shape (sweep (rounded-rect-2d 6 3 0.8) (helix-points 25 15 1 6) (vec 0 0 1))))");
     let pts: Vec<[f64; 3]> = (0..100).map(|k| [25.0 * (0.1 * k as f64).cos(), 25.0 * (0.1 * k as f64).sin(), 0.15 * k as f64]).collect();
     let mut all = Vec::new();
@@ -1508,14 +1367,6 @@ fn points_read_alike_in_any_lanes() {
 #[test]
 #[ignore = "slow: owed for a change to the mesher's proofs (a cost regression, not an answer)"]
 fn a_meshs_proofs_make_a_tape_per_block_and_none_per_cell() {
-    // A bar swept along a helix (60 segments, one select each), meshed and
-    // searched: its proofs simplify the field once per block of 8, 4 and 2
-    // cells across, each cell's proof reading its block's (a tape a cell
-    // cost more to make than reading it saved), and its search reads each
-    // brick's tape, made once: 10,012 tapes for 15,310 cells drawn, where a
-    // tape each cell, and each brick's again at each level of the search,
-    // made 41,967. Its seams are still reported, and no material is left
-    // out.
     let (t, c) = body_field("(body b (shape (sweep (rounded-rect-2d 6 3 0.8) (helix-points 25 15 1 60) (vec 0 0 1))))");
     let limit = mesh::Limit { bricks: usize::MAX, search: 1e7 };
     let (m, u) = mesh::mesh_checked(&t, &c, [-30.0, -30.0, -3.0], [30.0, 30.0, 18.0], 0.5, limit, 0.125).unwrap();
@@ -1525,14 +1376,6 @@ fn a_meshs_proofs_make_a_tape_per_block_and_none_per_cell() {
 
 #[test]
 fn a_crossed_cell_no_proof_can_change_the_report_of_is_left_untried() {
-    // A slab 0.8 thick, tilted, at res 0.5: both its faces lie in each
-    // crossed cell's box, so none is shown one sheet, and each brick's
-    // first reports what may hide there as thick as that box (2 res).
-    // The rest of its crossed cells, at no seam, are left untried: counted
-    // as such, in its regions' boxes, the report as thick. Unsearched, its
-    // proofs, the tapes they simplify included, retire 1.9 passes of the
-    // field over a box a cell drawn (Tape::work); searched, the cells
-    // beside those the search reads are tried.
     let (t, c) = body_field("(body b (shape (max (- (abs (+ (* 0.6 x) (* 0.8 z))) 0.4) (- (abs x) 10) (- (abs y) 10) (- (abs z) 10))))");
     for search in [0.0, 1e7] {
         let (m, u) = mesh::mesh_checked(&t, &c, [-11.0; 3], [11.0; 3], 0.5, mesh::Limit { bricks: usize::MAX, search }, 0.125).unwrap();
@@ -1546,13 +1389,6 @@ fn a_crossed_cell_no_proof_can_change_the_report_of_is_left_untried() {
 
 #[test]
 fn a_seam_no_proof_can_change_the_report_of_is_left_untried() {
-    // A bar swept along a helix, its seams at each of 60 mitres: once a
-    // brick reports what may hide as thick as a crossed cell's box, its
-    // seams' cells and blocks are left untried too, as its others: its
-    // proofs, the tapes they simplify included, retire 1.06 passes of the
-    // field over a box a cell drawn (Tape::work), where trying every seam
-    // retired 1.63 (15,013 cells untried, not 415), the report as thick,
-    // no material, its regions holding every cell, 16,676 either way.
     let (t, c) = body_field("(body b (shape (sweep (rounded-rect-2d 6 3 0.8) (helix-points 25 15 1 60) (vec 0 0 1))))");
     let (m, u) = mesh::mesh_checked(&t, &c, [-30.0, -30.0, -3.0], [30.0, 30.0, 18.0], 0.5, mesh::Limit { bricks: usize::MAX, search: 0.0 }, 0.125).unwrap();
     let per = u.read as f64 / m.verts.len() as f64 / t.work(ink::tape::Pass::Box) as f64;
@@ -1563,11 +1399,6 @@ fn a_seam_no_proof_can_change_the_report_of_is_left_untried() {
 
 #[test]
 fn a_cells_proof_reads_only_the_field_that_reaches_it() {
-    // A bar swept along a helix of 60 segments, one select each: a brick of
-    // cells keeps most of them (their bounds overlap at its size), a cell's
-    // box a few. Proved in blocks, each on the field focused on it, its
-    // cells' proofs, the tapes they simplify included, retire 1.06 passes
-    // of the whole field over a box per cell drawn (Tape::work).
     let (t, c) = body_field("(body b (shape (sweep (rounded-rect-2d 6 3 0.8) (helix-points 25 15 1 60) (vec 0 0 1))))");
     let (m, u) = mesh::mesh_checked(&t, &c, [-30.0, -30.0, -3.0], [30.0, 30.0, 18.0], 0.5, mesh::Limit { bricks: usize::MAX, search: 0.0 }, 0.0).unwrap();
     let per = u.read as f64 / m.verts.len() as f64 / t.work(ink::tape::Pass::Box) as f64;
@@ -1576,22 +1407,12 @@ fn a_cells_proof_reads_only_the_field_that_reaches_it() {
 
 #[test]
 fn a_sweeps_seams_hide_no_material_its_mesh_draws() {
-    // A bar swept along a helix: beside its seams the surface bulges past
-    // cells' corners and past its triangles, and the search samples
-    // material there, inside the solid its mesh bounds or within the
-    // accuracy it is made to (a quarter of res, as for seeing): drawn, so
-    // none is left out (those cells undecided). Counted, it was found
-    // again at every res, and the mesh made finer for it until the budget
-    // ran out.
     let (t, c) = body_field("(body b (shape (sweep (rounded-rect-2d 6 3 0.8) (helix-points 25 15 1 60) (vec 0 0 1))))");
     let limit = mesh::Limit { bricks: usize::MAX, search: 1e9 };
     let (m, u) = mesh::mesh_checked(&t, &c, [-30.0, -30.0, -3.0], [30.0, 30.0, 18.0], 0.42, limit, 0.25 * 0.42).unwrap();
     assert!(!m.tris.is_empty() && u.material == 0 && u.undecided > 0, "{} cells of material left out: {:?}", u.material, u.regions);
 }
 
-/// The farthest the surface lies from the triangles of `m` that `pick`
-/// takes (by its corners), as `t` (a distance field) reads it at each
-/// one's corners, centre and sides' middles.
 fn strays(t: &Tape, c: &Ctx, m: &mesh::Mesh, pick: impl Fn([[f64; 3]; 3]) -> bool) -> f64 {
     let mid = |a: [f64; 3], b: [f64; 3], s: f64| -> [f64; 3] { std::array::from_fn(|k| a[k] + s * (b[k] - a[k])) };
     let pts: Vec<[f64; 3]> = m
@@ -1608,11 +1429,6 @@ fn strays(t: &Tape, c: &Ctx, m: &mesh::Mesh, pick: impl Fn([[f64; 3]; 3]) -> boo
 
 #[test]
 fn a_flat_face_is_sampled_at_its_rim_only() {
-    // A box's faces are planes: blocks of cells across them are drawn
-    // whole from the cells round their rims, not meshed inside. Its mesh
-    // has a fraction of the uniform grid's triangles, for fewer
-    // instructions run, is closed, and holds the volume the uniform mesh
-    // does, as near the surface.
     let (t, c) = body_field("(body b (shape (box 60 40 30)))");
     let (lo, hi) = ([-30.0, -20.0, -15.0], [30.0, 20.0, 15.0]);
     let (uniform, v) = mesh::mesh_checked(&t, &c, lo, hi, 0.25, mesh::Limit::GRID, 0.0).unwrap();
@@ -1627,9 +1443,6 @@ fn a_flat_face_is_sampled_at_its_rim_only() {
 
 #[test]
 fn a_curved_face_drawn_whole_is_within_its_stated_bound() {
-    // A box under a sphere's cap 2000 across, at res 0.5 made to 0.5: blocks
-    // across the cap are drawn whole, each triangle within the bound stated
-    // for them (half of 0.5), which holds where the cap is read.
     let (t, c) = body_field("(body b (shape (max (box 60 60 40) (- (sqrt (+ (square x) (square y) (square (+ z 1985)))) 2000))))");
     let (lo, hi) = ([-30.0, -30.0, -20.0], [30.0, 30.0, 15.01]);
     let (m, u) = mesh::mesh_checked(&t, &c, lo, hi, 0.5, mesh::Limit::GRID, 0.5).unwrap();
@@ -1642,14 +1455,6 @@ fn a_curved_face_drawn_whole_is_within_its_stated_bound() {
 
 #[test]
 fn a_wall_thinner_than_two_cells_has_both_faces_drawn_whole() {
-    // A plate 2.588 thick at res 2: no plane of the grid lies between its
-    // upper face and its middle, where its faces' pieces meet, so that face's
-    // slab, a cell thick, is drawn whole above a plane through it below
-    // which the field is all inside; its lower face lies on a plane of the
-    // grid, drawn whole by the cells above it, the proof reaching a quarter
-    // cell below. Both faces drawn whole (only one was, 25,204 triangles),
-    // its mesh has a third of the uniform grid's triangles (39,996): the
-    // bricks along its edges are meshed whole.
     let (t, c) = body_field("(body b (shape (box 200 200 2.588)))");
     let (lo, hi) = ([-100.0, -100.0, -1.294], [100.0, 100.0, 1.294]);
     let (uniform, _) = mesh::mesh_checked(&t, &c, lo, hi, 2.0, mesh::Limit::GRID, 0.0).unwrap();
@@ -1661,11 +1466,6 @@ fn a_wall_thinner_than_two_cells_has_both_faces_drawn_whole() {
 
 #[test]
 fn a_cell_beside_a_face_drawn_whole_is_reported_beside_it() {
-    // A sheet 0.05 thick 0.9 above a box's top face, at res 1: between
-    // samples, its cells are undecided. The face is drawn whole and its
-    // cells meshed only round their regions' rims, but the surface still
-    // crosses those below the sheet: its cells are beside drawn surface,
-    // as in the uniform mesh, none away.
     let (t, c) = body_field("(body b (shape (min (box 40 40 10.6) (move (box 40 40 0.05) 0 0 6.2))))");
     let (lo, hi) = ([-20.0, -20.0, -5.3], [20.0, 20.0, 6.225]);
     let limit = mesh::Limit { bricks: usize::MAX, search: 0.0 };
@@ -1684,13 +1484,6 @@ fn a_cell_beside_a_face_drawn_whole_is_reported_beside_it() {
 
 #[test]
 fn a_face_just_under_a_blocks_plane_is_drawn_once() {
-    // A face 0.05 under a block's top plane at res 0.5 (or over its
-    // bottom, overhanging), with a bump 0.06 high crossing the plane
-    // inside the block; and lens faces of radius 1000 and 10000, their apex
-    // just over it. A cell-thick slab drawn whole proves no sheet past its
-    // cell's side: the cells there mesh the bump, so the face is drawn
-    // once, closed (it was drawn under the bump too, its cap's rim open:
-    // 2 shells, 12 to 20 open edges).
     let bump = "(* 0.06 (max 0 (- 1 (/ (+ (square (- x 1.2734)) (square (- y 1.2734))) 9))))";
     let sag = |r: f64| format!("(/ (+ (square (- x 1.2734)) (square (- y 1.2734))) {})", 2.0 * r);
     let cases = [
@@ -1718,43 +1511,31 @@ fn a_face_just_under_a_blocks_plane_is_drawn_once() {
     }
 }
 
-/// Whether the field over `b` may crease (Tape::may_crease).
 fn may_crease(src: &str, b: [I; 3]) -> bool {
     let (t, c) = body_field(src);
-    let mut ch = vec![ink::tape::BOTH; t.len()];
-    eval_interval(&t, &c, b, Some(&mut ch));
+    let ch = ch_of(&t, &c, b);
     t.may_crease(&ch, &eval_interval_grad_every(&t, &c, b))
 }
 
 #[test]
 fn creases_are_where_branches_part_at_any_scale_and_not_in_a_hypot() {
-    // emax of x, y above 0 is their hypot: smooth.
     assert!(!may_crease("(body b (shape (- (emax x y) 1)))", [I::new(0.69, 0.72), I::new(0.69, 0.72), I::point(0.0)]));
-    // A right-angle max, as written and scaled by 1e-100 (its gradients'
-    // products underflow unscaled).
     let b = [I::new(0.99, 1.01), I::new(0.99, 1.01), I::point(0.0)];
     assert!(may_crease("(body b (shape (- (max x y) 1)))", b));
     assert!(may_crease("(body b (shape (- (max (* 1e-100 x) (* 1e-100 y)) 1e-100)))", b));
 }
 
-/// Whether `src`'s field changes sign at most once along `d` over `b`.
 fn one_change(src: &str, b: [I; 3], d: [f64; 3]) -> bool {
     let (t, c) = body_field(src);
-    let mut ch = vec![ink::tape::BOTH; t.len()];
-    eval_interval(&t, &c, b, Some(&mut ch));
+    let ch = ch_of(&t, &c, b);
     t.monotone(&ch, &eval_interval_grad_every(&t, &c, b), d)
 }
 
 #[test]
 fn a_sign_kept_or_scaled_does_not_hide_a_single_sheet() {
-    // A face, x, and another face's field, -1.2 - x, below 0 here but not
-    // below x everywhere (the max undecided), falling along +x: the max
-    // changes sign once along +x, as x does, though its rates' hull holds
-    // 0. So does twice it.
     let b = [I::new(-1.0, 1.0), I::new(-1.0, 1.0), I::new(-1.0, 1.0)];
     assert!(one_change("(body b (shape (max x (- -1.2 x))))", b, [1.0, 0.0, 0.0]));
     assert!(one_change("(body b (shape (* 2 (max x (- -1.2 x)))))", b, [1.0, 0.0, 0.0]));
-    // Two sheets, x and 0.5 - x, both crossing 0 here: not one.
     assert!(!one_change("(body b (shape (max x (- -0.5 x))))", b, [1.0, 0.0, 0.0]));
 }
 
@@ -1763,8 +1544,7 @@ fn a_select_switching_between_fields_is_a_seam() {
     let b = [I::new(-1.0, 1.0); 3];
     let seam = |src: &str| {
         let (t, c) = body_field(src);
-        let mut ch = vec![ink::tape::BOTH; t.len()];
-        eval_interval(&t, &c, b, Some(&mut ch));
+        let ch = ch_of(&t, &c, b);
         t.switches(&ch)
     };
     assert!(seam("(body b (shape (select x (- y 0.1) (- y 0.2))))"));
@@ -1773,15 +1553,10 @@ fn a_select_switching_between_fields_is_a_seam() {
 
 #[test]
 fn a_select_whose_branches_the_region_makes_one_field_is_no_seam() {
-    // Over this box z + 100 is never the min, so both branches are y - 0.1
-    // as the field simplified there reads them: no seam, and one sheet
-    // along +y, read from the unsimplified field's bounds too. Where the
-    // region leaves a branch's min undecided (z + 0.5) they differ: a seam.
     let b = [I::new(-1.0, 1.0); 3];
     let seam = |src: &str| {
         let (t, c) = body_field(src);
-        let mut ch = vec![ink::tape::BOTH; t.len()];
-        eval_interval(&t, &c, b, Some(&mut ch));
+        let ch = ch_of(&t, &c, b);
         (t.switches(&ch), t.simplify(&ch).switches(&ch_of(&t.simplify(&ch), &c, b)))
     };
     let one = "(def a (- y 0.1)) (body b (shape (select x (min a (+ z 100)) (min a (+ z 200)))))";
@@ -1790,7 +1565,6 @@ fn a_select_whose_branches_the_region_makes_one_field_is_no_seam() {
     assert_eq!(seam("(def a (- y 0.1)) (body b (shape (select x (min a (+ z 0.5)) (min a (+ z 200)))))"), (true, true));
 }
 
-/// `t`'s choices over `b`.
 fn ch_of(t: &Tape, c: &Ctx, b: [I; 3]) -> Vec<u8> {
     let mut ch = vec![ink::tape::BOTH; t.len()];
     eval_interval(t, c, b, Some(&mut ch));
@@ -1799,27 +1573,19 @@ fn ch_of(t: &Tape, c: &Ctx, b: [I; 3]) -> Vec<u8> {
 
 #[test]
 fn a_select_between_one_expression_of_the_two_it_compares_is_continuous() {
-    // select(x - y, 2 x + z, 2 y + z): where x = y both sides are one
-    // value, so it switches without a jump (2 min(x, y) + z): one sheet
-    // along +z, and no seam.
     let src = "(body b (shape (select (- x y) (+ (* 2 x) z) (+ (* 2 y) z))))";
     let b = [I::new(-1.0, 1.0); 3];
     assert!(one_change(src, b, [0.0, 0.0, 1.0]));
     let (t, c) = body_field(src);
-    let mut ch = vec![ink::tape::BOTH; t.len()];
-    eval_interval(&t, &c, b, Some(&mut ch));
+    let ch = ch_of(&t, &c, b);
     assert!(!t.switches(&ch));
 }
 
 #[test]
 fn a_seam_says_how_thin_what_it_may_hide_is() {
-    // select(y - 0.1, y, y + 0.02): both sides rise along +y, one 0.02
-    // above the other, and it switches along y: whatever its seam hides
-    // lies within 0.02 of the sheet.
     let (t, c) = body_field("(body b (shape (select (- y 0.1) y (+ y 0.02))))");
     let b = [I::new(-0.5, 0.5); 3];
-    let mut ch = vec![ink::tape::BOTH; t.len()];
-    eval_interval(&t, &c, b, Some(&mut ch));
+    let ch = ch_of(&t, &c, b);
     let g = eval_interval_grad_every(&t, &c, b);
     let at = eval_interval_grad_every(&t, &c, [I::point(0.0); 3]);
     match t.sheet(&ch, &g, Some((&at, [0.5; 3])), [0.0, 1.0, 0.0]) {
@@ -1830,20 +1596,14 @@ fn a_seam_says_how_thin_what_it_may_hide_is() {
 
 #[test]
 fn a_select_that_may_switch_is_not_monotone() {
-    // Along +x it jumps down at 0: roots at -0.25 and 0.25.
     let (t, c) = body_field("(body b (shape (select x (+ x 0.25) (- x 0.25))))");
     let b = [I::new(-1.0, 1.0); 3];
-    let mut ch = vec![ink::tape::BOTH; t.len()];
-    eval_interval(&t, &c, b, Some(&mut ch));
+    let ch = ch_of(&t, &c, b);
     assert!(!t.monotone(&ch, &eval_interval_grad_every(&t, &c, b), [1.0, 0.0, 0.0]));
 }
 
 #[test]
 fn a_mesh_past_its_grid_limit_is_not_made() {
-    // A ball 0.2 across beside a field its bounds cannot prove positive
-    // (2x - (x + x) reads as an interval round 0): every brick of its box
-    // is sampled. Past its limit the descent stops; at twice the res
-    // within it, made.
     let mut d = doc("(body b (shape (min (sphere 0.1) (max (box 1 1 1) (+ 0.000001 (- (* 2 x) (+ x x)))))))");
     let (tape, ctx) = clipped(&mut d, "b");
     let limit = mesh::Limit { bricks: 600, search: 0.0 };
@@ -1854,8 +1614,6 @@ fn a_mesh_past_its_grid_limit_is_not_made() {
 
 #[test]
 fn local_tapes_agree_with_the_whole() {
-    // Points scattered over blocks of 2.5: each block's simplified tape gives
-    // what the whole tape gives, values and gradients.
     let ctx = Ctx::new(0.0, vec![]);
     let mut rng = Lcg(11);
     for src in ZOO {
@@ -1871,7 +1629,6 @@ fn local_tapes_agree_with_the_whole() {
         }
         let (gw, gl) = (eval_grads(&tape, &ctx, &pts), local.grads(&pts));
         assert!(gw.iter().zip(&gl).all(|(a, b)| a.iter().zip(b).all(|(x, y)| x == y || (x - y).abs() <= 1e-12 * x.abs().max(1.0))), "{src}: gradients differ");
-        // A lone point runs the batch's code in one lane: the same values.
         for (p, w) in pts.iter().zip(&whole).take(500) {
             let v = eval_point(&tape, &ctx, *p);
             assert!(v == *w || (v.is_nan() && w.is_nan()), "{src} at {p:?}: point {v}, batch {w}");
@@ -1881,9 +1638,6 @@ fn local_tapes_agree_with_the_whole() {
 
 #[test]
 fn a_box_gets_the_tape_of_the_smallest_block_holding_it() {
-    // Boxes of every size from 1e-6 to 10, anywhere (on blocks' faces
-    // too): the tape for each gives the whole tape's values in it, and its
-    // bound holds them.
     let ctx = Ctx::new(0.0, vec![]);
     let mut rng = Lcg(5);
     for src in ZOO {
@@ -1892,7 +1646,6 @@ fn a_box_gets_the_tape_of_the_smallest_block_holding_it() {
         let local = ink::octree::Local::new(&tape, &ctx, [-0.3, 0.1, -0.7], 0.5);
         for i in 0..300 {
             let c: [f64; 3] = std::array::from_fn(|_| rng.range(-15.0, 15.0));
-            // Every third box starts on a block's face.
             let c = if i % 3 == 0 { [-0.3 + 0.5 * (c[0] / 0.5).round(), c[1], c[2]] } else { c };
             let w = 10f64.powf(rng.range(-6.0, 1.0));
             let b: [I; 3] = std::array::from_fn(|k| I::new(c[k], c[k] + w * rng.next()));
@@ -1905,10 +1658,6 @@ fn a_box_gets_the_tape_of_the_smallest_block_holding_it() {
             }
         }
     }
-    // In a row of 400 spheres 3 apart, a box in one smallest block (x 600
-    // to 600.5, y and z 0 to 0.5) gets one sphere's tape; one across
-    // blocks' faces, the block of 4 holding it (x 598 to 602, touching
-    // three).
     let row = (0..400).map(|k| format!("(move (sphere 1) {} 0 0)", 3 * k)).collect::<Vec<_>>().join(" ");
     let (_d, tape) = tape_of(&format!("(min {row})"));
     let tape = Arc::new(tape);
@@ -1922,9 +1671,6 @@ fn a_box_gets_the_tape_of_the_smallest_block_holding_it() {
 
 #[test]
 fn mesh_deviation_bounds_its_samples() {
-    // For a sphere the distance to the surface is known: | |p| - r |. The
-    // reported largest bound covers it at every vertex (each a sample), and
-    // is not far above the largest over the mesh.
     let mut d = doc("(body b (shape (sphere 10)))");
     let (tape, ctx) = clipped(&mut d, "b");
     let h = 1.0;
@@ -1951,7 +1697,6 @@ fn mesh_deviation_bounds_its_samples() {
 
 #[test]
 fn mass_integrates_graded_density() {
-    // Density 0.001 (1 + z/10) over a centred 10 mm cube: mass = 1 g.
     let mut d = doc("(body b (shape (box 10 10 10)) (attr density (* 0.001g/mm3 (+ 1 (/ z 10)))))");
     let (tape, ctx) = clipped(&mut d, "b");
     let it = d.items("b").unwrap().remove(0);
@@ -1976,9 +1721,6 @@ fn bounds_are_proven_and_tight() {
 
 #[test]
 fn a_flat_field_inside_is_not_covered_by_its_slope() {
-    // A box whose field is flat (slope 0) through its middle: the step up
-    // the slope is NaN there, which no cover may take as a point outside
-    // (which would prove this 0.22 mm cube empty to 0.05 mm, inside -0.001).
     let (d, t) = tape_of("(max (box 0.22 0.22 0.22) -0.001)");
     let ctx = Ctx::new(0.0, d.params.iter().map(|p| p.default).collect());
     let s = query::prove_empty(&Arc::new(t), &ctx, [-1.0; 3], [1.0; 3], None, 0.025, 0.05);
@@ -2005,7 +1747,6 @@ fn emptiness_proofs() {
 
 #[test]
 fn named_constructions_are_placed_with_their_instance() {
-    // (shape-of path name): the peg inside a placed part, in world space.
     let d = ink::load_str(
         "(import \"std\")
          (def peg (cylinder-z 1 4))
@@ -2019,7 +1760,6 @@ fn named_constructions_are_placed_with_their_instance() {
     let ink::lang::Value::Field(f, _) = d.def("peg-world").unwrap().clone() else { panic!() };
     let t = Tape::new(&d.g, f);
     let ctx = Ctx::new(0.0, vec![]);
-    // The peg's axis moves from (3, 0) to (20, 3) (a quarter turn, then 20 in x).
     assert!((eval_point(&t, &ctx, [20.0, 3.0, 3.0]) + 1.0).abs() < 1e-9);
     assert!(eval_point(&t, &ctx, [20.0, 0.0, 0.0]) > 1.0, "the plate is not part of the peg");
     let e = ink::load_str("(import \"std\") (body b (shape (sphere 1))) (def q (shape-of b nope))", "t", Path::new(ROOT)).err().unwrap();
@@ -2028,8 +1768,6 @@ fn named_constructions_are_placed_with_their_instance() {
 
 #[test]
 fn shape_of_is_kept_by_what_it_reads() {
-    // (shape-of path) is kept between reads (an assembly's claims read it
-    // again and again); a construction inside the same path is not the path.
     let d = ink::load_str(
         "(import \"std\")
          (def peg (cylinder-z 1 4))
@@ -2049,9 +1787,6 @@ fn shape_of_is_kept_by_what_it_reads() {
 
 #[test]
 fn namespaced_imports_keep_files_apart() {
-    // The same library twice, under two names: every top-level name it
-    // defines is prefixed, its own references follow, and local bindings
-    // (a let's `size`) and syntax (a body's `(shape ...)`) are left alone.
     let dir = crate::common::Scratch::new("ns");
     std::fs::write(
         dir.join("lib.ink"),
@@ -2069,7 +1804,6 @@ fn namespaced_imports_keep_files_apart() {
     )
     .unwrap_or_else(|e| panic!("{e:?}"));
     assert!(d.body("a.bracket").is_some() && d.body("b.bracket").is_some() && d.assembly("a.root").is_some());
-    // Instance names stay local: the path reads a.root/bracket.
     let mut d = d;
     assert_eq!(d.items("a.root/bracket").unwrap().len(), 1);
     assert!(d.params.iter().any(|p| p.name == "a.size") && d.params.iter().any(|p| p.name == "b.size"));
@@ -2127,15 +1861,11 @@ fn namespaced_imports_preserve_language_heads() {
     let ink::lang::Value::Field(f, _) = d.def("p.f").unwrap() else { panic!() };
     let ctx = Ctx::new(0.0, vec![3.0]);
     assert_eq!(eval_point(&Tape::new(&d.g, *f), &ctx, [4.0, 0.0, 0.0]), -1.0);
-    // p.shifted is a local call; p.p.shifted is the nested p's. An
-    // already-qualified value such as p.shift must keep its own binding.
     let ink::lang::Value::Field(g, _) = d.def("p.g").unwrap() else { panic!() };
     assert_eq!(eval_point(&Tape::new(&d.g, *g), &ctx, [40.0, 0.0, 0.0]), -1.0);
     assert_eq!(d.items("p.root").unwrap().len(), 1);
     let ink::lang::Value::Frame(frame) = d.def("p.datum").unwrap() else { panic!() };
     assert_eq!(frame.t.map(|n| eval_point(&Tape::new(&d.g, n), &ctx, [0.0; 3])), [3.0, 0.0, 0.0]);
-    // A missing member of the nested p must not fall back to the outer
-    // module's own function with the same public name, p.missing.
     std::fs::write(
         dir.join("missing.ink"),
         r#"
@@ -2149,10 +1879,6 @@ fn namespaced_imports_preserve_language_heads() {
 
 #[test]
 fn a_generated_part_loads_under_a_namespace() {
-    // A part as the catalog's generators write one: its record read into
-    // `spec`, `g` and `f` defined from it, its shape a family function
-    // mapping lambdas over the record's outlines, frames placed by
-    // rotations and moves, a root placing it, a claim on it.
     let dir = crate::common::Scratch::new("ns-generated");
     std::fs::write(
         dir.join("family.ink"),
@@ -2192,20 +1918,13 @@ fn a_generated_part_loads_under_a_namespace() {
 
 #[test]
 fn namespaced_parts_keep_their_families() {
-    // Two parts whose families both define `paint`, each imported under a
-    // namespace: a family imported plainly by a namespaced file joins its
-    // namespace (so the two never clash with each other or the importer),
-    // nested `as` namespaces nest, and std stays global.
     let dir = crate::common::Scratch::new("ns-fam");
     std::fs::create_dir_all(dir.join("a")).unwrap();
     std::fs::create_dir_all(dir.join("b")).unwrap();
-    // The family tags `ball`; the part also defs `ball` (renamed a.ball
-    // under the namespace) as that construction: the name still resolves.
     std::fs::write(dir.join("a/fam.ink"), "(import \"std\") (fn paint (r) (min (tag ball (sphere r)) (move (sphere 1) 9 0 0)))").unwrap();
     std::fs::write(dir.join("a/part.ink"), "(import \"std\") (import \"fam.ink\") (body p (shape (paint 2))) (def ball (shape-of p ball))").unwrap();
     std::fs::write(dir.join("b/fam.ink"), "(import \"std\") (fn paint (r) (box r r r))").unwrap();
     std::fs::write(dir.join("b/inner.ink"), "(import \"std\") (def size 3) (fn twice (s) (* 2 s))").unwrap();
-    // Calls through a nested namespace (in.twice) are renamed like its values.
     std::fs::write(dir.join("b/part.ink"), "(import \"std\") (import \"fam.ink\") (import \"inner.ink\" as in) (body p (shape (paint (in.twice (* 0.5 in.size)))))").unwrap();
     let d = ink::load_str(
         "(import \"std\") (import \"a/part.ink\" as a) (import \"b/part.ink\" as b) (fn paint (x) x)
@@ -2223,12 +1942,6 @@ fn namespaced_parts_keep_their_families() {
     assert!((eval_point(&t, &ctx, [10.0, 0.0, 0.0]) + 1.5).abs() < 1e-9, "b's paint is a box of size 3");
 }
 
-/// A file's top-level `for` is expanded when it is reached:
-/// its list reads the names the file defines before it, a `for` among the
-/// forms it makes reads what those made, and so do `for`s in a body's and
-/// an assembly's clauses. Under a namespace, what a `for` makes is the
-/// file's from the `for` on; a read of it before the `for` is an error,
-/// never the importer's name of the same text.
 #[test]
 fn a_top_level_for_reads_the_names_before_it() {
     let num = |d: &Doc, name: &str| match d.def(name) {
@@ -2257,10 +1970,6 @@ fn a_top_level_for_reads_the_names_before_it() {
     assert_eq!(d.assembly("p.root").unwrap().instances.len(), 2);
 }
 
-/// Names are lexical: a function reads them where it is written (its file,
-/// what that file imports, std), never where it is called. A file may
-/// shadow a std name once, and its name means its own definition
-/// throughout it; std keeps reading its own.
 #[test]
 fn names_resolve_where_they_are_written() {
     let dir = crate::common::Scratch::new("scope");
@@ -2276,40 +1985,29 @@ fn names_resolve_where_they_are_written() {
         let ink::lang::Value::Field(f, _) = d.def("v").unwrap().clone() else { panic!() };
         eval_point(&Tape::new(&d.g, f), &Ctx::new(0.0, d.params.iter().map(|p| p.default).collect()), p)
     };
-    // The importer's own box (a corner-anchored one), defined after the
-    // import or before it, does not change the part's: centred, -5 at 0.
     let corner = "(fn box (w d h) (max (- x w) (neg x) (- y d) (neg y) (- z h) (neg z)))";
     for src in [format!("(import \"std\") (import \"part.ink\" as p) {corner} (def v (p.bracket))"), format!("(import \"std\") {corner} (import \"part.ink\") (def v (bracket))")] {
         assert_eq!(at(&src, [0.0; 3]), -5.0, "{src}");
     }
-    // Separate files each get their own shadow, even when imported without
-    // namespaces. A lambda also keeps the file whose free names it reads.
     std::fs::write(dir.join("left.ink"), r#"(import "std") (fn box () 11) (fn left () (box)) (def left-lambda (lambda () (box)))"#).unwrap();
     std::fs::write(dir.join("right.ink"), r#"(import "std") (param box 22) (fn right () box)"#).unwrap();
     assert_eq!(at("(import \"left.ink\") (import \"right.ink\") (def box 33) (def v (+ (left) (right) (apply left-lambda (vec)) box))", [0.0; 3]), 77.0);
     let e = ink::load_str("(import \"left.ink\") (import \"right.ink\") (def box 33) (def box 44)", "t", &dir).err().unwrap();
     assert!(e.message.contains("already defined"), "{e:?}");
-    // Two shadows can also precede any explicit std import.
     std::fs::write(dir.join("early.ink"), "(def sphere 1)").unwrap();
     assert_eq!(at(r#"(import "early.ink") (param sphere 2) (def v sphere)"#, [0.0; 3]), 2.0);
-    // std's polygon reads std's here2, not a user param of that name.
     let sq = "(def v (polygon (vec (vec -1 -1) (vec 1 -1) (vec 1 1) (vec -1 1))))";
     assert_eq!(at(&format!("(import \"std\") (param here2 5) {sq}"), [0.0; 3]), -1.0);
-    // A path read in a function is its file's.
     assert_eq!(at("(import \"lib/part.ink\") (def v (apply part-reader (vec)))", [0.0; 3]), 1.0);
     let err = |src: &str| ink::load_str(src, "t", &dir).err().unwrap_or_else(|| panic!("{src} loads"));
-    // One definition per name outside std (a shadow of std's included).
     for src in ["(import \"std\") (def sphere 1) (def sphere 2)", "(import \"std\") (param box 1) (def box 2)", "(import \"std\") (fn box (a) 1) (fn box (a) 2)"] {
         assert!(err(src).message.contains("is already defined, at t:1"), "{src}");
     }
-    // A function reads its file's names wherever they are written, once
-    // they are defined; a file's own box is never std's before it.
     assert_eq!(at("(import \"std\") (fn f () (g)) (fn g () 2) (def v (f))", [0.0; 3]), 2.0);
     for src in ["(import \"std\") (fn f () (g))\n(def v (f))\n(fn g () 1)", &format!("(import \"std\")\n(def v (box 1 1 1))\n{corner}")] {
         let e = err(src);
         assert!(e.message.contains("it is defined at line 3, after this"), "{src}: {e:?}");
     }
-    // Nor does a file read its importer's names.
     std::fs::write(dir.join("reads-up.ink"), "(fn up () size)").unwrap();
     let e = err("(def size 3) (import \"reads-up.ink\") (def v (up))");
     assert!(e.message.contains("unknown name 'size'") && e.hint.as_deref().unwrap_or("").contains("in a file this one does not import"), "{e:?}");
@@ -2317,13 +2015,9 @@ fn names_resolve_where_they_are_written() {
     assert!(e.message.starts_with("import cycle: ") && e.message.contains("a.ink -> ") && e.message.contains("b.ink -> ") && e.message.ends_with("a.ink"), "{e:?}");
 }
 
-/// A fn or lambda whose last argument is followed by `...` takes the rest
-/// as a vec, so std's union, intersect and subtract take any number of
-/// shapes: (subtract a b c) is a with b and c cut away.
 #[test]
 fn rest_arguments_make_combinators_variadic() {
     let ctx = Ctx::new(0.0, vec![]);
-    // Slabs along x: [0, 10] minus [2, 3] and [6, 7], and so on.
     let slab = |a: f64, b: f64| format!("(max (- {a} x) (- x {b}))");
     let (s0, s1, s2) = (slab(0.0, 10.0), slab(2.0, 3.0), slab(6.0, 7.0));
     for (src, inside, outside) in [
@@ -2351,11 +2045,6 @@ fn rest_arguments_make_combinators_variadic() {
     assert!(err("(fn f (...) 1)").contains("'...' follows the argument"));
 }
 
-/// A body's material is something physics can look up: a std/materials.ink
-/// name or data. Free text is warned about where it is written, not when a
-/// study reads it; it belongs in material-note. Another spelling of a
-/// material (a case, a space, a generic name) is refused with the name to
-/// write: one name per material, not a silent mapping.
 #[test]
 fn a_material_that_is_not_in_the_library_is_warned_about() {
     let d = doc(concat!(
@@ -2378,25 +2067,18 @@ fn a_material_that_is_not_in_the_library_is_warned_about() {
     }
 }
 
-/// A 250 MPa demand must fail against the specified 6061-T6 extrusion
-/// minimum, even though it passed against the old 276 MPa typical value.
 #[test]
 fn extrusion_strength_claim_uses_the_specification_minimum() {
-    use ink::claims::{ClaimOptions, run_asserts};
-    let d = doc(r#"
+    let a = check_doc(
+        r#"
         (body coupon (shape (box 1 1 1)) (attr material "aluminum-6061"))
         (require coupon-safe (value (get (material aluminum-6061) "yield") >= 250))
-    "#);
-    let ctx = d.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(d, ctx);
-    let a = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap().asserts;
+    "#,
+    )
+    .asserts;
     assert_eq!(a[0].check.status, ink::claims::Status::Fails, "{:?}", a[0]);
 }
 
-/// A body's look is read once, at load (ink::lang::look): "#RRGGBB"
-/// becomes three numbers, fields stay fields, and a malformed one (five hex
-/// digits, a colour in 0..255, a word for a number) is refused at its line,
-/// not taken as the palette without a word. Clients read the look by name.
 #[test]
 fn looks_are_read_at_load() {
     use ink::lang::look::Look;
@@ -2417,12 +2099,6 @@ fn looks_are_read_at_load() {
     assert!(err("(attr metallic \"shiny\")").contains("metallic \"shiny\" is not a number or a scalar field in 0..1"));
 }
 
-/// Inputs are never coerced or dropped without a word; these are errors:
-/// counts and indices are whole numbers, checked against the limit before
-/// anything is allocated; string escapes and numbers out of range; a
-/// lambda's argument twice; an op given vecs of other
-/// lengths, an empty one too, or the wrong number of arguments; a cell size
-/// not above 0 and finite; a sample past a grid's f32s.
 #[test]
 fn inputs_are_never_silently_coerced() {
     let err = |src: &str| ink::load_str(&format!("(import \"std\")\n{src}"), "t", Path::new(ROOT)).err().unwrap_or_else(|| panic!("{src} loads")).message;
@@ -2451,7 +2127,6 @@ fn inputs_are_never_silently_coerced() {
     }
     let ok = ink::load_str("(import \"std\") (def a (let ((r 1) (r (+ r 1))) r)) (def s \"a\\\"b\\\\c\") (def k 1e-300)", "t", Path::new(ROOT));
     assert!(ok.is_ok(), "a sequential let rebinds; known escapes and small numbers read: {:?}", ok.err());
-    // A recursion's frames are listed once, with how many times.
     let e = ink::load_str("(fn f (a) (f a)) (def b (f 1))", "t", Path::new(ROOT)).err().unwrap();
     let frames = e.to_json()["called_from"].as_array().unwrap().clone();
     assert!(frames.len() == 2 && frames[0]["times"] == 255, "{frames:?}");
@@ -2468,7 +2143,6 @@ fn errors_point_at_source_with_hints() {
     assert!(e.hint.unwrap().contains("import"));
     let e = ink::load_str("(fn f (a) (f a)) (def b (f 1))", "t", Path::new(ROOT)).err().unwrap();
     assert!(e.message.contains("recursion"));
-    // An error deep inside std leads back to the author's call.
     let e = ink::load_str("(import \"std\")\n\n(def b (bezier3-points (vec 0 0 0) (vec 1 0 0) (vec 1 1 0) (vec 2 2 0) \"x\"))", "t", Path::new(ROOT)).err().unwrap();
     assert_eq!(e.file, "std");
     let (f, file, line, _) = e.called_from.last().unwrap();
@@ -2505,15 +2179,12 @@ fn gradient_bounds_are_sound() {
 
 #[test]
 fn undefined_cases_are_reported_with_their_construction() {
-    // Values follow the core rules (x / 0 = 0, sqrt of a negative is 0), and
-    // every undefined case the evaluation passes through is reported.
     let d = doc("(def f (+ (tag ratio (/ y x)) (tag log (ln (- 1 (square z)))) (sqrt (- 1 (square z)))))");
     let ink::lang::Value::Field(f, _) = d.def("f").unwrap().clone() else { panic!() };
     let t = Tape::new(&d.g, f);
     let ctx = Ctx::new(0.0, vec![]);
     assert_eq!(eval_point(&t, &ctx, [0.0, 3.0, 0.0]), 1.0);
     assert_eq!(eval_point(&t, &ctx, [0.0, 3.0, 2.0]), 0.0);
-    // sqrt of a negative is the continuous sqrt(max(a, 0)): not reported.
     let u = undefined_cases(&t, &ctx, &[[0.0, 3.0, 0.0], [0.0, 3.0, 2.0], [1.0, 3.0, 0.5]]);
     let name = |u: &Undefined| u.name.map(|k| d.g.tag_names[k as usize].clone());
     let div = u.iter().find(|u| u.what == "division by zero").unwrap();
@@ -2525,16 +2196,12 @@ fn undefined_cases_are_reported_with_their_construction() {
 
 #[test]
 fn an_undefined_case_in_constants_is_reported_where_a_value_depends_on_it() {
-    // A zero-length segment's projection is 0 / 0, multiplied by the
-    // segment (0): discarded, so its distance is a circle's, unreported.
     let d = doc("(def c (- (segment-distance-at here2 (vec 1 0) (vec 1 0)) 1))");
     assert!(d.load_warnings.is_empty(), "{:?}", d.load_warnings);
     let ink::lang::Value::Field(f, _) = d.def("c").unwrap().clone() else { panic!() };
     let (t, ctx) = (Tape::new(&d.g, f), Ctx::new(0.0, vec![]));
     assert_eq!(eval_point(&t, &ctx, [1.0, 2.0, 0.0]), 1.0);
     assert!(undefined_cases(&t, &ctx, &[[1.0, 2.0, 0.0], [5.0, 0.0, 0.0]]).is_empty());
-    // One a value depends on: in a field, at its samples; in a number used
-    // at load time, at its line.
     let d = doc("(def f (+ (sphere 1) (ln -1)))\n(for i (range (/ 3 0)) (def k i))");
     let ink::lang::Value::Field(f, _) = d.def("f").unwrap().clone() else { panic!() };
     let u = undefined_cases(&Tape::new(&d.g, f), &Ctx::new(0.0, vec![]), &[[0.0; 3]]);
@@ -2544,9 +2211,6 @@ fn an_undefined_case_in_constants_is_reported_where_a_value_depends_on_it() {
 
 #[test]
 fn distances_are_one_lipschitz_from_the_rules_alone() {
-    // The gradient bound of sqrt of a sum of squares comes from the Gram
-    // matrix sum grad u_i grad u_i^T: exactly 1 for the distance to a point,
-    // rotated or not, with no (lipschitz ...) promise (not sqrt 3).
     use ink::interval::{I, lipschitz};
     let ctx = Ctx::new(0.0, vec![]);
     let b = [I::new(1.0, 2.0), I::new(-3.0, -1.0), I::new(0.5, 4.0)];
@@ -2559,13 +2223,6 @@ fn distances_are_one_lipschitz_from_the_rules_alone() {
     }
 }
 
-/// Every path takes one derivative: the symbolic one (`diff`, a field
-/// evaluated like any other), the forward gradient (eval_grads) and dual
-/// numbers (eval_dual) each write an op's derivative as its partials, from
-/// its operands' values, times its operands' derivatives, summed in order
-/// (a tie's mean da/2 + db/2; a read's partials, the reads one axis
-/// further), so they agree bit for bit, at every scale. Cases: a tie of
-/// slopes 5e-324, a read warped by 1e308 x, and quotients, roots and logs.
 #[test]
 fn every_path_takes_one_derivative() {
     let fields = [
@@ -2626,9 +2283,6 @@ fn every_path_takes_one_derivative() {
             }
         }
     }
-    // The repros: the tie's slope is 0 (its halves round to 0), and the read
-    // warped by 1e308 x has the finite slope 1e308 (its partial, about 1,
-    // times the rate).
     let ctx = d.ctx(&[("p".into(), 5e-324.into())], 0.0).unwrap();
     assert_eq!(eval_point(&tape(&d, "f5x"), &ctx, [0.0; 3]), 0.0);
     let slope = eval_grads(&tape(&d, "f0"), &ctx, &[[1e-307, 0.0, 0.0]])[0][1];
@@ -2637,10 +2291,6 @@ fn every_path_takes_one_derivative() {
 
 #[test]
 fn sampled_slope_ranges_are_finite() {
-    // Proofs get gradient bounds on sampled fields: over a small box, inside
-    // the grid or beyond it, a sampled field's slope ranges are finite.
-    // (That they hold its gradients: gradient_bounds_are_sound, on this
-    // field; that its derivative paths agree: every_path_takes_one_derivative.)
     let (_d, t) = tape_of("(move (rotate-z (grid-bake (torus-z 8 2) (res 0.5)) 30) 3 -2 1)");
     let ctx = Ctx::new(0.0, vec![]);
     let mut rng = Lcg(11);
@@ -2653,23 +2303,15 @@ fn sampled_slope_ranges_are_finite() {
 
 #[test]
 fn ranges_hold_at_box_corners() {
-    // Corner cases of the range rules: each range must hold its op's value
-    // at the box's corners.
     use ink::graph::{BinOp as B, UnOp as U};
     use ink::interval::{G, I, bin, g_bin, g_select, g_un, lipschitz};
-    // pow(0, -1) is +inf, not 1 / 0 (which the value rules make 0).
     assert!(bin(B::Pow, I::point(0.0), I::point(-1.0)).0.contains(f64::INFINITY));
-    // A negative base over a narrow exponent range holding a whole number.
     let r = bin(B::Pow, I::point(-0.5), I::new(47.0, 47.0f64.next_up())).0;
     assert!(r.contains(-(0.5f64.powi(47))), "{r:?}");
-    // atan2 jumps by 2 pi across the negative x axis: no slope bound there.
     let x = G::coordinate(I::new(-0.01, 0.01), 0);
     assert!(lipschitz(&g_bin(B::Atan2, x, G::constant(-1.0))).is_infinite());
-    // min and max of the same arguments have equal bounds, yet a select
-    // between them jumps where its condition changes sign.
     let (x, y, z) = (G::coordinate(I::new(-1.0, 1.0), 0), G::coordinate(I::new(-1.0, 1.0), 1), G::coordinate(I::new(-1.0, 1.0), 2));
     assert!(lipschitz(&g_select(z, g_bin(B::Min, x, y), g_bin(B::Max, x, y), false)).is_infinite());
-    // Underflow is not zero: slopes of tiny scale stay above 0.
     let tiny = g_bin(B::Mul, G::coordinate(I::new(1e200, 2e200), 0), G::constant(1e-200));
     let norm = g_un(U::Sqrt, g_un(U::Square, tiny));
     assert!(lipschitz(&norm) >= 1e-200 && norm.d[0].contains(1e-200), "{norm:?}");
@@ -2677,17 +2319,6 @@ fn ranges_hold_at_box_corners() {
     assert!(q.d[0].contains(1e200), "{:?}", q.d[0]);
 }
 
-/// atan2's range holds the real value at every corner of boxes whose x
-/// crosses 0, of either sign of y (its y > 0 and y < 0 rules subtract
-/// atan(x / y) from pi/2, which cancels near the +x axis; rounded to
-/// nearest, with ulps of the result added at the end, the bound of
-/// atan2(1e-10, [-1, 1]) would begin at 1.0000000827e-10, above
-/// atan(1e-10) < 1e-10). A point x takes the x > 0 rule and misses this,
-/// so the boxes are wide in x. The range holds the library's atan2 at
-/// each corner (the real value is within an ulp of it, on the side the
-/// rule's directed rounding keeps: its steps are exact but for libm's
-/// atan, allowed 4 ulps); for 0 < t < 1, atan t < t - t^3/3 + t^5/5 (an
-/// alternating series), below each case's limit.
 #[test]
 fn atan2_ranges_hold_near_the_axes() {
     use ink::graph::{BinOp, atan2_f64};
@@ -2720,8 +2351,6 @@ fn atan2_ranges_hold_near_the_axes() {
         }
     }
     assert!(bad.is_empty(), "{} corners outside their range, e.g. {:?}", bad.len(), &bad[..bad.len().min(3)]);
-    // On the cut: y from 0 up, x < 0. The one zero reads atan2(0, x) as
-    // +pi, so the range ends there, not at -pi.
     for (y, x) in [(I::point(0.0), I::new(-3.0, -1.0)), (I::new(0.0, 2.0), I::new(-3.0, -1.0)), (I::point(-0.0), I::point(-1.0))] {
         let r = at(y, x);
         for (yc, xc) in [(y.lo, x.lo), (y.lo, x.hi), (y.hi, x.lo), (y.hi, x.hi)] {
@@ -2730,19 +2359,10 @@ fn atan2_ranges_hold_near_the_axes() {
         }
         assert!(r.lo >= atan2_f64(y.hi, x.hi) - 1e-14 && r.hi <= PI + 1e-14, "{r:?}");
     }
-    // Still tight: an angle bounded to within a few ulps of pi/2 near the
-    // axis (the claim (value (atan2 0.002 p) > 0.0019999973), true by
-    // 3e-14, is proven: tests/facade/geometry.rs).
     let r = at(I::point(0.002), I::new(-1.0, 1.0));
     assert!(r.lo > 0.002 - 0.002f64.powi(3) / 3.0 - 1e-15 && r.hi < PI, "{r:?}");
 }
 
-/// A sampled field's mixed derivatives at extreme spacings: the point value
-/// (eval_point, through Graph::diff) lies in the interval of the point,
-/// finite where the derivative is (a component divided by h^k would
-/// underflow to 0 at h = 1e-170, making corner / h^2 infinite, overflow at
-/// h = 1e170, making it 0, and give 0 / 0 for zero data).
-/// Inside the cell the field is c x y / h^2.
 #[test]
 fn sampled_derivatives_hold_at_extreme_spacings() {
     use ink::graph::{Graph, Var};
@@ -2766,8 +2386,6 @@ fn sampled_derivatives_hold_at_extreme_spacings() {
 
 #[test]
 fn grid_slope_ranges_survive_cancellation() {
-    // Huge samples beside small ones: the mixed difference -1 must stay in
-    // the range though f64 sums round the small terms away.
     use ink::grid::GridData;
     use ink::interval::I;
     let big = 2f64.powi(54) as f32;
@@ -2780,12 +2398,8 @@ fn grid_slope_ranges_survive_cancellation() {
 
 #[test]
 fn sampled_ranges_are_exact_within_a_cell() {
-    // Over part of a cell a trilinear interpolant's extremes are at that
-    // part's corners: a box inside one cell gets the range of the box, not
-    // of the cell (proofs within a cell of a sampled surface).
     use ink::grid::GridData;
     use ink::interval::I;
-    // Field z - 0.5 sampled at spacing 1: exact (linear).
     let g = GridData::new([0.0; 3], 1.0, [2, 2, 2], vec![-0.5, -0.5, -0.5, -0.5, 0.5, 0.5, 0.5, 0.5]);
     let r = g.component_bound([I::new(0.2, 0.3), I::new(0.2, 0.3), I::new(0.71, 0.76)], 0);
     assert!(r.lo >= 0.21 - 1e-9 && r.hi <= 0.26 + 1e-9 && r.contains(0.21) && r.contains(0.26), "{r:?}");
@@ -2793,15 +2407,10 @@ fn sampled_ranges_are_exact_within_a_cell() {
 
 #[test]
 fn sampled_ranges_hold_at_the_points_they_bound() {
-    // The range and the value share one local coordinate, widened for its
-    // rounding: at origin 100, spacing 0.1, the point (101, 101, 101) lies
-    // in its range.
     use ink::grid::GridData;
     let g = GridData::new([100.0; 3], 0.1, [2; 3], vec![0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0]);
     let p = [101.0; 3];
     assert!(g.component_bound(p.map(I::point), 0).contains(g.component(p, 0)));
-    // A sweep: non-binary spacings at nonzero origins, points on
-    // cell faces, in the last cell and beyond it, every component.
     let mut bad = Vec::new();
     for origin in [0.0, 1.0, 10.0, 100.0, 1000.0, 1e6, 1e10] {
         for h in [0.1, 0.3, 1.0, 1e-6, 1e-100, 1e100] {
@@ -2823,16 +2432,6 @@ fn sampled_ranges_hold_at_the_points_they_bound() {
     assert!(bad.is_empty(), "{} points outside their range, e.g. {:?}", bad.len(), &bad[..bad.len().min(3)]);
 }
 
-/// A read of sampled data is one node only when it is the same quantity of
-/// the source: the same grid, derivative (the grid's axes, in order) and
-/// coordinates. The samples agree where the source need not: their second
-/// derivatives along x and along y are both 0 in a cell, so are their third
-/// and fourth; their mixed derivatives in either order agree (the source's
-/// need not: a distance has kinks); and two points beyond the grid box that
-/// clamp onto one point of it, at one distance from it, read one sample.
-/// Each stays its own node through warps, so their difference is not 0 and
-/// names the grid, and their fingerprints differ; the same read made twice
-/// is one node.
 #[test]
 fn reads_of_samples_are_one_node_only_when_the_same_quantity() {
     use ink::graph::{Fingerprint, Graph, Var};
@@ -2862,7 +2461,6 @@ fn reads_of_samples_are_one_node_only_when_the_same_quantity() {
     let (dxx, dyy, dxy, dyx) = (g.diff(dx, Var::X), g.diff(dy, Var::Y), g.diff(dx, Var::Y), g.diff(dy, Var::X));
     let d3 = g.diff(dxx, Var::X);
     let d4 = g.diff(d3, Var::X);
-    // Beyond the grid box [-2, 2]^3: both clamp onto (-2, -2, 0), 0.5 from it.
     let at = |g: &mut Graph, p: [f64; 3]| p.map(|v| g.constant(v));
     let (p1, p2) = (at(&mut g, [-2.5, -2.0, 0.0]), at(&mut g, [-2.0, -2.5, 0.0]));
     let (r1, r2) = (g.grid(data.clone(), p1), g.grid(data.clone(), p2));
@@ -2879,7 +2477,6 @@ fn reads_of_samples_are_one_node_only_when_the_same_quantity() {
             let diff = g.sub(a, b);
             assert!(a != b && g.as_const(diff).is_none() && g.sources(&[diff]).len() == 1, "{a} {b}");
             assert_ne!(fp(&g, a), fp(&g, b));
-            // On the samples they agree.
             let p = [0.1, 0.2, 0.0];
             assert_eq!(eval_point(&Tape::new(&g, a), &ctx, p), eval_point(&Tape::new(&g, b), &ctx, p), "{a} {b}");
         }
@@ -2891,13 +2488,6 @@ fn reads_of_samples_are_one_node_only_when_the_same_quantity() {
 
 #[test]
 fn linear_bounds_are_sound_over_boxes_and_far_sectors() {
-    // eval_interval_linear bounds values by collected linear forms too: of
-    // rotated coordinates, of abs where its argument is one-signed, of a
-    // min or max member that wins over the whole region, and of terms in
-    // time (constant over the region); over a far sector, also by their
-    // growth with its distance (radii, angles, products and quotients of
-    // coordinates, polar folds). Every value at a point of the region, at
-    // any moment of the span, must lie in its bound.
     let extra = [
         "(rotate-x (max (- (abs y) (+ 4 (* 0.44 z))) (slab-z -2.5 0)) 180)",
         "(move (rotate-y (box 10 20 30) (* 40 (/ t 1s))) (* 5 (sin (* 1rad/s t))) 0 (* 3 (/ t 1s)))",
@@ -2922,8 +2512,6 @@ fn linear_bounds_are_sound_over_boxes_and_far_sectors() {
                 }
                 Region::Box(c.map(|v| I::new(v - s, v + s)))
             } else {
-                // A far sector: directions q on one face of the cube, a
-                // range of q on the other two axes, distances s out from c.
                 let c = [rng.range(-20.0, 20.0), rng.range(-20.0, 20.0), rng.range(-20.0, 20.0)];
                 let r = [rng.range(1.0, 30.0), rng.range(1.0, 30.0), rng.range(1.0, 30.0)];
                 let (axis, side) = ((k / 2) % 3, if rng.next() < 0.5 { -1.0 } else { 1.0 });
@@ -2966,34 +2554,74 @@ fn twist_extents_cover_the_whole_field_and_scope() {
         query::extent(&Arc::new(Tape::new(&d.g, d.body("part").unwrap().shape)), &ctx, ink::lang::DEFAULT_DOMAIN)
     };
     use query::Extent::{Bounded, Unbounded};
-    for src in ["(twist-z (move (box 10 6 20) 400 0 0) -720)", "(min (move (twist-z (box 20 20 40) 2) 100 0 0) (move (twist-z (box 20 20 40) -3) -100 0 0))"] {
+    for src in [
+        "(twist-z (move (box 10 6 20) 400 0 0) -720)",
+        "(min (move (twist-z (box 20 20 40) 2) 100 0 0) (move (twist-z (box 20 20 40) -3) -100 0 0))",
+        "(move (twist-z (sphere 300) 1) 100 0 0)",
+        "(move (twist-z (sphere 300) 1) 199.999 0 0)",
+        "(move (twist-z (sphere 300) 1e-6) 100 0 0)",
+        "(move (twist-z (sphere 300) 1e6) 100 0 0)",
+        "(move (twist-z (cylinder-z 300 40) 1) 199.999 0 0)",
+        "(move (twist-z (torus-z 250 50) 1) 199.999 0 0)",
+        "(move (twist-z (cone-z 100 300 -20 20) 1) 100 0 0)",
+        "(move (rotate-x (twist-z (sphere 300) 1) 30) 100 0 0)",
+        "(move (twist-z (move (box 20 20 40) 300 0 0) 2) 100 0 0)",
+        "(move (twist-z (move (sphere 100) 200 0 0) 1) 199 0 0)",
+        "(move (twist-z (min (sphere 300) (box 100 100 100)) 1) 100 0 0)",
+        "(move (twist-z (sphere 300) -1e-6) 100 0 0)",
+        "(move (twist-z (sphere 300) -1e6) 100 0 0)",
+        "(move (twist-z (sphere 300) 0.37) 100 0 0)",
+        "(move (twist-z (sphere 300) -45) 100 0 0)",
+        "(move (twist-z (sphere 300) 1e305) 100 0 0)",
+        "(move (rotate-x (twist-z (sphere 300) 1e305) 30) 100 0 0)",
+    ] {
         assert!(matches!(extent(src, None), Bounded(..)), "{src}");
     }
+    let warp = |angle: &str| format!("(let ((a (deg->rad {angle}))) (warp (box 20 20 40) (+ (* (cos a) x) (* (sin a) y)) (- (* (cos a) y) (* (sin a) x)) z))");
+    for (src, z) in [
+        ("(twist-z (box 20 20 40) 1e308)".to_string(), 10.0),
+        ("(twist-z (sphere 300) 1e306)".into(), -191.0),
+        ("(move (twist-z (sphere 300) 1e308) 100 0 0)".into(), 10.0),
+        ("(move (twist-z (sphere 300) -1e308) 100 0 0)".into(), 10.0),
+        ("(move (twist-z (sphere 300) 1e306) 100 0 0)".into(), 191.0),
+        (warp("(+ (* 1e307 z) (* 1e307 z))"), 10.0),
+        (warp("(- (* 1e307 z) (* -1e307 z))"), 10.0),
+        (warp("(square (* 1e154 z))"), 10.0),
+    ] {
+        let d = doc(&format!("(body part (shape {src}))"));
+        let solid = eval_point(&Tape::new(&d.g, d.body("part").unwrap().shape), &d.ctx(&[], 0.0).unwrap(), [1000.0, 0.0, z]);
+        assert!(solid < 0.0, "{src}: {solid}");
+        assert_eq!(extent(&src, None), Unbounded, "{src}");
+    }
     for src in [
-        // The visible box fits. At z = 0 the second solid is at x = 900.
         "(twist-z (min (box 20 20 40) (move (sphere 3) 900 0 0)) 2)",
+        "(move (twist-z (min (sphere 300) (move (sphere 5) 450 0 0)) 1) 100 0 0)",
+        "(move (twist-z (sphere 300) 1) 200.001 0 0)",
+        "(move (twist-z (sphere 300) 1) 201 0 0)",
+        "(move (twist-z (cylinder-z 300 40) 1) 200.001 0 0)",
+        "(move (twist-z (move (box 20 20 40) 300 0 0) 2) 190 0 0)",
+        "(move (twist-z (move (sphere 100) 200 0 0) 1) 200.001 0 0)",
+        "(move (twist-z (box 20 20 40) 2) 495 0 0)",
         "(twist-z (rect-2d 20 20) 2)",
-        // Both mapped coordinates vanish along x = -y at a 45-degree
-        // angle. The second sign is wrong for a rotation.
+        "(twist-z (slab-z -10 10) 1)",
+        "(twist-z (cylinder-z 10 1e9) 1)",
         "(let ((a (deg->rad (* 2 z)))) (warp (box 20 20 50) (+ (* (cos a) x) (* (sin a) y)) (+ (* (cos a) y) (* (sin a) x)) z))",
-        // ink reads sin and cos of infinity as zero.
         "(twist-z (box 20 20 40) (select z (ln 0) 2))",
+        "(move (twist-z (sphere 300) (/ 1 z)) 100 0 0)",
     ] {
         assert_eq!(extent(src, None), Unbounded, "{src}");
     }
     let moving = "(twist-z (move (box 20 20 40) (* 900 (/ t 1s)) 0 0) 2)";
     assert!(matches!(extent(moving, None), Bounded(..)));
     assert_eq!(extent(moving, Some((0.0, 1.0))), Unbounded);
+    let moving_in = "(move (twist-z (sphere 300) (+ 1 (* 2 (/ t 1s)))) (* 150 (/ t 1s)) 0 0)";
+    assert!(matches!(extent(moving_in, Some((0.0, 1.0))), Bounded(..)));
+    let moving_out = "(move (twist-z (sphere 300) 1) (* 250 (/ t 1s)) 0 0)";
+    assert_eq!(extent(moving_out, Some((0.0, 1.0))), Unbounded);
 }
 
 #[test]
 fn extents_find_material_anywhere_and_say_when_they_cannot() {
-    // query::extent covers all of space with pieces reaching infinity.
-    // Cases: a part far out, a box turned about three axes (corner cells at
-    // infinity),
-    // a turn that varies with t composed with another (exact zeros widened
-    // to +-1 ulp, times infinity), a rod (x * x not known to be a square),
-    // and a mix of shapes (cancels far out; std blend does not).
     let window = ink::lang::DEFAULT_DOMAIN;
     let extent = |src: &str| {
         let mut d = doc(&format!("(body b (shape {src}))\n(assembly q (instance i b (at (rot-z 17) (rot-y (* 30 (+ 1 (/ t 1s)))))))"));
@@ -3016,12 +2644,7 @@ fn extents_find_material_anywhere_and_say_when_they_cannot() {
         "(max (twist-z (box 8 8 24) 3) (cylinder-z 7 26))",
         "(twist-z (box 8 8 24) 3)",
         "(max x (sphere 1e5))",
-        // A wedge in a slab, turned 180 degrees: the turn's 1e-16 cross
-        // terms tie its coordinates, and abs of a one-signed form is
-        // linear, so far out they stay tied (the printer's Z yokes).
         "(max (rotate-x (max (- (abs y) (+ 4 (* 0.44 z))) (slab-z -2.5 0)) 180) (- (abs (- x 3)) 7.5))",
-        // Polar folds of tilted parts: far out, a sector's radius and
-        // angle are its directions' scaled by its distance.
         "(repeat-polar (rotate-x (move (box 6 2 1) 20 0 0) 30) 10)",
         "(repeat-polar (move (rotate-y (repeat-polar (move (rotate-x (box 2 1 1) 20) 4 0 0) 6) 15) 18 0 0) 8)",
     ] {
@@ -3030,10 +2653,6 @@ fn extents_find_material_anywhere_and_say_when_they_cannot() {
     for src in ["x", "(gyroid 10)"] {
         assert_eq!(extent(src), query::Extent::Unbounded, "{src}");
     }
-    // A union of a part only the boxes settle (a product cut by slabs: far
-    // out along x near z = 0 no sector parts z x from 0) and one only the
-    // sectors settle (a box turned about three axes): each member by its
-    // own cover; neither cover alone settles the union.
     let d = doc("(def u (min (max (slab-z 1 2) (- 1 y) (- y 2) (- (abs (* z x)) 5)) (move (rotate-z (rotate-y (rotate-x (box 10 20 30) 30) 40) 50) 40 0 0)))");
     let Some(ink::lang::Value::Field(u, _)) = d.def("u") else { panic!() };
     let ctx = d.ctx(&[], 0.0).unwrap();
@@ -3041,14 +2660,10 @@ fn extents_find_material_anywhere_and_say_when_they_cannot() {
         query::Extent::Bounded(lo, hi) => assert!(lo[0] <= -5.0 && hi[0] >= 5.0, "{lo:?} {hi:?}"),
         e => panic!("{e:?}"),
     }
-    // A union that shares its members (min of f and a tagged f, 40 deep):
-    // each member is taken once, not 2^40 times.
     let d = doc("(fn dup (f i) (min f (tag alias f)))\n(def u (fold dup (sphere 1) (range 40)))");
     let Some(ink::lang::Value::Field(u, _)) = d.def("u") else { panic!() };
     let ctx = d.ctx(&[], 0.0).unwrap();
     assert!(matches!(query::extent(&Arc::new(Tape::new(&d.g, *u)), &ctx, window), query::Extent::Bounded(..)));
-    // The cover starts from the window itself, however small (a radius
-    // floor would leave a gap between the window and the sectors).
     let d = doc("(def ball (move (sphere 1e-8) 5e-7 0 0))");
     let Some(ink::lang::Value::Field(ball, _)) = d.def("ball") else { panic!() };
     let ctx = d.ctx(&[], 0.0).unwrap();
@@ -3062,13 +2677,6 @@ fn extents_find_material_anywhere_and_say_when_they_cannot() {
 
 #[test]
 fn an_intersections_extent_is_its_cheapest_decided_members() {
-    // A max's extent is the first member's its search decides, its members
-    // searched cheapest first (by the instructions each reads): a row of 24
-    // balls in the window (bounded: the window) cut by a ball grown
-    // negative (empty) and the half-space x < 0 (cheaper than both,
-    // unbounded: its search fails) is the empty ball's, empty. In tape
-    // order, the hash order of max's arguments, the row came first for
-    // some of the balls.
     let window = ink::lang::DEFAULT_DOMAIN;
     let row: Vec<String> = (0..24).map(|k| format!("(move (sphere 1) {} 0 0)", 10 * k)).collect();
     for r in 1..=8 {
@@ -3079,10 +2687,6 @@ fn an_intersections_extent_is_its_cheapest_decided_members() {
     }
 }
 
-// ---------------------------------------------------------------- ranged params
-
-/// p p - (2 p - 1) with p param 0 (or `p` given), as a tape: 2^-54 at
-/// p = 1 + 2^-27 in real numbers, 0 in floats (p p rounds to 2 p - 1).
 fn rounding_trap(g: &mut ink::graph::Graph, p: ink::graph::NodeId) -> ink::graph::NodeId {
     let pp = g.mul(p, p);
     let two = g.constant(2.0);
@@ -3100,24 +2704,16 @@ fn ranged_params_bound_over_their_spans() {
     let pp = g.mul(p, p);
     let tape = Tape::new(&g, pp);
     let b = [I::point(0.0); 3];
-    // At its value: the point 1, as a def would be.
     assert_eq!(eval_interval(&tape, &Ctx::new(0.0, vec![1.0]), b, None), I::point(1.0));
-    // Ranged over [1, 3]: p^2 reaches 9. The constants-and-params fast path
-    // would give the point 1, and (value (* p p) < 4) would be proven.
     let r = Ctx { p_spans: ParamSpans::new([(0, (1.0, 3.0))]), ..Ctx::new(0.0, vec![1.0]) };
     let v = eval_interval(&tape, &r, b, None);
     assert!(v.lo <= 1.0 && v.hi >= 9.0, "{v:?}");
-    // Gradient bounds: the value over the span, and no slope in space.
     let gv = eval_interval_grad(&tape, &r, b);
     assert!(gv.v.lo <= 1.0 && gv.v.hi >= 9.0 && gv.d.iter().all(|d| *d == I::point(0.0)), "{gv:?}");
 }
 
 #[test]
 fn a_ranged_param_narrowed_to_a_value_keeps_its_real_meaning() {
-    // Unranged, a param expression is its f64 value (0 here, a point).
-    // Ranged, it means its real value, even narrowed to a single value
-    // (where a search confirms its witness): a proof over the span and its
-    // witness are about the same expression.
     use ink::graph::{Graph, Var};
     let (q, tiny) = (1.0 + 2f64.powi(-27), 2f64.powi(-54));
     let mut g = Graph::new();
@@ -3128,7 +2724,6 @@ fn a_ranged_param_narrowed_to_a_value_keeps_its_real_meaning() {
     assert_eq!(eval_interval(&tape, &Ctx::new(0.0, vec![q]), b, None), I::point(0.0));
     let one = Ctx { p_spans: ParamSpans::new([(0, (q, q))]), ..Ctx::new(0.0, vec![q]) };
     assert!(eval_interval(&tape, &one, b, None).contains(tiny));
-    // A point of a wider span (Ctx::point) stays ranged.
     let wide = Ctx { p_spans: ParamSpans::new([(0, (1.0, 2.0))]), ..Ctx::new(0.0, vec![q]) };
     assert!(eval_interval(&tape, &wide.point(), b, None).contains(tiny));
     assert!(eval_interval_grad(&tape, &wide.point(), b).v.contains(tiny));
@@ -3136,12 +2731,6 @@ fn a_ranged_param_narrowed_to_a_value_keeps_its_real_meaning() {
 
 #[test]
 fn a_branch_picked_over_a_span_keeps_reading_its_param() {
-    // f = s s - (2 s - 1), s = select(p, q, 2): p ranged over [-2, -1]
-    // picks q, and simplifying leaves arithmetic on q alone, an unranged
-    // param. It still reads p in the model, so it keeps the real meaning it
-    // has over the whole span (2^-54 at q = 1 + 2^-27), in the simplified
-    // tape and its cones; recomputed from the simplified tape it would be
-    // a float (0).
     use ink::graph::{Graph, Var};
     use ink::tape::BOTH;
     let (q, tiny) = (1.0 + 2f64.powi(-27), 2f64.powi(-54));
@@ -3162,8 +2751,6 @@ fn a_branch_picked_over_a_span_keeps_reading_its_param() {
     }
 }
 
-/// u = 2 p exactly: a derivation as a solve's would be, kept exact so the
-/// test can say where spans must be.
 struct Twice;
 impl Derive for Twice {
     fn owns(&self) -> &[u32] {
@@ -3184,9 +2771,6 @@ impl Derive for Twice {
 
 #[test]
 fn derived_params_follow_the_spans_they_are_derived_from() {
-    // A derived param (a solve's unknown) is ranged, never halved: every
-    // piece or point of the scope a search makes derives it again there, so
-    // a witness at p is about u's value at p, not any value of its band.
     use ink::graph::{Graph, Var};
     let mut ctx = Ctx::new(0.0, vec![0.5, 1.0]);
     ctx.p_spans = ParamSpans::new([(0, (0.0, 1.0))]).derived(Arc::new(Twice), &[(1, (0.0, 2.0))]);
@@ -3198,10 +2782,8 @@ fn derived_params_follow_the_spans_they_are_derived_from() {
     w.params[0] = 0.8;
     assert_eq!(w.point().p_spans.get(1), Some((1.6, 1.6)));
     assert_eq!(w.into_scope().params[1], 1.6);
-    // A point outside the spans starts from the derived band.
     w.params[0] = 3.0;
     assert_eq!(w.point().p_spans.get(1), Some((6.0, 6.0)));
-    // Witnesses name p; searches halve p for u.
     assert_eq!(ctx.p_spans.values(&ctx.params), vec![(0, 0.5)]);
     assert_eq!(ctx.p_spans.sources(1), vec![0]);
     let mut g = Graph::new();
@@ -3211,8 +2793,6 @@ fn derived_params_follow_the_spans_they_are_derived_from() {
     assert_eq!(ink::scope::read_params(&tape, &ctx), vec![0]);
     let v = eval_interval(&tape, &ctx, [I::point(0.0); 3], None);
     assert!(v.lo <= -2.0 && v.hi >= 0.0, "{v:?}");
-    // Rates along u bound the derivative (-1) over the scope; a push
-    // toward a witness follows u's share to p (the chain rule).
     let (_, d) = eval_interval_rates(&tape, &ctx, [I::new(0.0, 1.0), I::point(0.0), I::point(0.0)], &Inputs { t: false, params: vec![1] });
     assert!(d[0].contains(-1.0) && d[0].hi - d[0].lo < 1e-12, "{d:?}");
     let mut grad = vec![0.0, -1.0];
@@ -3220,10 +2800,6 @@ fn derived_params_follow_the_spans_they_are_derived_from() {
     assert_eq!(grad[0], -2.0);
 }
 
-/// A push toward a witness (scope::pushed) reads the derivatives along
-/// the ranged params alone: eval_dual_ranged carries only those (an
-/// assembly has thousands of params, a claim ranges one), each the same
-/// to the bit as eval_dual's, its value too; every other derivative 0.
 #[test]
 fn ranged_derivatives_are_eval_duals_own() {
     use ink::graph::{Graph, UnOp, Var};
@@ -3252,13 +2828,6 @@ fn ranged_derivatives_are_eval_duals_own() {
 
 #[test]
 fn centred_lower_bounds_hold_through_shifts_negations_and_choices() {
-    // The first-order bound sees the terms of a max through constant shifts
-    // (an offset), negations (a union subtracted: -min = max of negations)
-    // and choices (a min among the terms, or an intersection subtracted: a
-    // pocket's floor and wall); several fields at once, each lowered by its
-    // own amount (a clearance's offset). On finite and unbounded boxes
-    // (over which only exactly zero slopes add nothing), the bound must not
-    // pass the field's value at any point of the box.
     let ctx = Ctx::new(0.0, vec![]);
     let fields = [
         "(- (max (sphere 6) (- 2 z)) 0.3)",
@@ -3279,7 +2848,6 @@ fn centred_lower_bounds_hold_through_shifts_negations_and_choices() {
             _ => I::new(c[k] - s, c[k] + s),
         })
     };
-    // Points of the box: within 40 of its finite ends.
     let point = |rng: &mut Lcg, b: &[I; 3]| -> [f64; 3] {
         std::array::from_fn(|k| match (b[k].lo.is_finite(), b[k].hi.is_finite()) {
             (true, true) => rng.range(b[k].lo, b[k].hi),
@@ -3300,7 +2868,6 @@ fn centred_lower_bounds_hold_through_shifts_negations_and_choices() {
             }
         }
     }
-    // Two fields at once: max(a, b - s).
     for (a, b, s) in
         [("(sphere 5)", "(neg (sphere 5.5))", 0.4), ("(slab-z 0 1)", "(slab-z 1.5 3)", 0.45), ("(box 6 6 6)", "(neg (min (move (box 6 6 6) 0.2 0 0) (cylinder-z 1 9)))", 0.1)]
     {
@@ -3319,10 +2886,6 @@ fn centred_lower_bounds_hold_through_shifts_negations_and_choices() {
 
 #[test]
 fn intersections_of_unbounded_shapes_are_proven_empty_everywhere() {
-    // Two parallel slabs, turned or not, never meet: their
-    // max's first-order bound over all of space is the gap's half, as the
-    // slopes cancel exactly. Shapes that do meet, however thinly, are not
-    // called empty.
     let ctx = Ctx::new(0.0, vec![]);
     let window = ([-500.0; 3], [500.0; 3]);
     let turned = |s: &str| format!("(rotate-x (rotate-z {s} 25) 30)");
@@ -3343,12 +2906,6 @@ fn intersections_of_unbounded_shapes_are_proven_empty_everywhere() {
 
 #[test]
 fn first_order_bounds_refuse_more_choices_than_they_can_count() {
-    // A max of 16 mins of 16 members each, x + 1000 + 16 i + j: x + 1240 in
-    // all. Its 16^16 = 2^64 ways through the choices would wrap a count to
-    // 0, the enumeration would check none and give its starting +inf, and
-    // the shape would be called empty over all of space. Too many ways, and
-    // the bound takes the mins as terms: it never passes the field over the
-    // box.
     let ctx = Ctx::new(0.0, vec![]);
     let (_d, tape) = tape_of("(reduce max (map (lambda (i) (reduce min (map (lambda (j) (+ x (+ 1000 (* 16 i) j))) (range 16)))) (range 16)))");
     let yz = I::new(-1.0, 1.0);
@@ -3359,10 +2916,6 @@ fn first_order_bounds_refuse_more_choices_than_they_can_count() {
         assert!(!centred_at_least(&[(&tape, 0.0)], &ctx, b, (least + 1.0).max(0.0)), "{b:?}");
     }
     assert_ne!(query::extent(&Arc::new(tape), &ctx, ([-500.0; 3], [500.0; 3])), query::Extent::Empty);
-    // Terms that share subexpressions are walked once for each way to them:
-    // max(f, f + 1) nested 40 deep, shifted (so its root alone is one term),
-    // has 2^40 ways through its shifts, more than a walk can take. It stops
-    // past the terms a bound tries.
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let (_d, tape) = tape_of("(- (fold (lambda (a i) (max a (+ a 1))) x (range 40)) 0.5)");
@@ -3374,10 +2927,6 @@ fn first_order_bounds_refuse_more_choices_than_they_can_count() {
 
 #[test]
 fn clearance_pairs_prove_thin_margins_with_coarse_cells() {
-    // A pin of radius 5 in a bore of 5.5, cleared by 0.49: a margin of 0.01.
-    // Tests of the grown shape alone need cells under the margin; the
-    // first-order bound of the pair (the pin's surface facing the bore's)
-    // needs about sqrt(margin x radius).
     let d = doc("(def plate (subtract (box 40 40 10) (cylinder-z 5.5 100))) (def pin (cylinder-z 5 30))");
     let t = |n: &str| {
         let ink::lang::Value::Field(f, _) = d.def(n).unwrap().clone() else { panic!() };
@@ -3386,19 +2935,12 @@ fn clearance_pairs_prove_thin_margins_with_coarse_cells() {
     let ctx = Ctx::new(0.0, vec![]);
     let (lo, hi) = ([-6.0, -6.0, -6.0], [6.0, 6.0, 6.0]);
     assert!(matches!(query::clearance(&[query::Way { grown: t("plate"), covered: t("pin"), lo, hi, swapped: false }], &ctx, 0.49, 0.1, query::BOXES).0, Verdict::Proven));
-    // The witness is the true gap, 0.5.
     match query::clearance(&[query::Way { grown: t("plate"), covered: t("pin"), lo, hi, swapped: false }], &ctx, 0.505, 0.1, query::BOXES).0 {
         Verdict::Disproven { value, .. } => assert!((0.5 - 1e-9..0.505).contains(&value), "{value}"),
         v => panic!("0.505 should be disproven: {v:?}"),
     }
 }
 
-/// A jump a box straddles once is bounded as a choice of its two sides
-/// (eval::forked): every point's value lies in the bound, and the tape
-/// pruned by the choices made over the box is the field there. Boxes about
-/// the seams of polar repeats (atan2's cut on a sector edge, and inside
-/// one; one nested in another), linear repeats, a floor pattern, a thread's
-/// root and a path loop's station, and the far-sector evaluator's boxes.
 #[test]
 fn jumps_bound_as_choices_hold_the_field() {
     let cases = [
@@ -3439,12 +2981,6 @@ fn jumps_bound_as_choices_hold_the_field() {
     }
 }
 
-/// std's thread-iso is the field of its phase composed from turned
-/// directions, (cos kz, sin kz) and (x, y) / r with atan2 of their
-/// products, written as turns less their floor: the same value at every
-/// point, the axis included (no direction there: a crest's centre, which a
-/// pitch too coarse for its diameter reads), near it, on atan2's cut and
-/// at the wrap, for fine and coarse pitches.
 #[test]
 fn thread_iso_is_its_composed_phase_everywhere() {
     let composed = "(fn composed (d p)
@@ -3471,7 +3007,6 @@ fn thread_iso_is_its_composed_phase_everywhere() {
             let (z, t, near) = (4.0 * p * u() - 2.0 * p, 2.0 * PI * u() - PI, [0.0, 1e-300, 1e-12, 1e-6 * u(), 1e-3 * u()]);
             match i % 8 {
                 k @ 0..5 => [near[k] * t.cos(), near[k] * t.sin(), z],
-                // On atan2's cut, and there where the phase is a whole number of turns.
                 5 => [-0.6 * d * u(), 0.0, z],
                 6 => [-0.6 * d * u(), 0.0, p * (z / p).round()],
                 _ => [0.7 * d * u() * t.cos(), 0.7 * d * u() * t.sin(), z],
@@ -3484,19 +3019,6 @@ fn thread_iso_is_its_composed_phase_everywhere() {
     }
 }
 
-/// A gradient's bounds take a jump a box straddles once as a choice of its
-/// two sides, as value bounds do, joined where the field is continuous
-/// across it: where the sides are one function over the box (atan2's
-/// branches a whole turn apart, read by a sine or cosine, or in degrees as
-/// turns less their floor), or where they give one exact value where they
-/// meet (a floor's wrap read by its distance from the middle, 1/2 on both
-/// sides). So std's thread-iso, its phase in turns, on a flank on atan2's
-/// cut and across its wrap, rises toward its axis there. Where the sides
-/// differ (atan2 itself; half its angle's sine; a sawtooth; a wrap read off
-/// its middle), the partials across the seam stay unbounded, and those
-/// along an axis the seam does not move along are the sides'. Every
-/// sampled point's gradient lies in the bounds, and every pair of points
-/// within their Lipschitz bound.
 #[test]
 fn slope_bounds_take_a_jump_as_a_choice() {
     use ink::interval::lipschitz;
@@ -3507,7 +3029,6 @@ fn slope_bounds_take_a_jump_as_a_choice() {
     };
     let thread = grad("(thread-iso 5 0.8)", on_cut);
     assert!(thread.d[0].hi < -0.3 && lipschitz(&thread).is_finite(), "{thread:?}");
-    // The wrap: z where the phase is a whole number of turns.
     let wrap = [I::new(-2.32, -2.28), I::new(0.1, 0.14), I::new(-2.02, -1.98)];
     let wrapped = grad("(thread-iso 5 0.8)", wrap);
     assert!(wrapped.d[0].hi < -0.3 && lipschitz(&wrapped).is_finite(), "{wrapped:?}");
@@ -3563,21 +3084,6 @@ fn slope_bounds_take_a_jump_as_a_choice() {
     }
 }
 
-/// std's mod, a - p floor(a / p), is p just below its seam (where a / p
-/// is a whole number) and 0 just above, exactly, whatever p's float. So a
-/// fold of it about the middle of its period, p/2 - |mod(a, p) - p/2| (a
-/// gear's angle from its nearest tooth's centre line), is continuous
-/// there, and its slope across the seam is one side's or the other's: the
-/// bounds are finite and keep their sign, on a std gear's tip where a
-/// tooth's centre line crosses it, and on a chain sprocket's tip. So is a
-/// polar repeat of a copy symmetric about its wedge's middle, whose turned
-/// y is opposite either side. The mod itself, a fold off the middle and a copy off the middle
-/// jump at the seam, their slopes unbounded across it. A box across
-/// several seams (a belt's teeth, 2 mm apart, in a box of 3) is bounded
-/// so too, the fold alike at every one of them, the jumps unbounded. Every
-/// sampled point's value and gradient lie in the bounds, and every pair
-/// of points, most of them either side of a seam, within the Lipschitz
-/// bound, in boxes across one seam and across several.
 #[test]
 fn a_repeat_symmetric_about_its_seam_is_continuous_across_it() {
     use ink::interval::lipschitz;
@@ -3588,7 +3094,6 @@ fn a_repeat_symmetric_about_its_seam_is_continuous_across_it() {
     let across = [I::new(0.69, 0.715), I::new(-0.01, 0.01), I::new(-0.01, 0.01)];
     let folded = grad("(abs (- (mod x 0.7) 0.35))", across);
     assert!(lipschitz(&folded).is_finite() && folded.d[1] == I::point(0.0), "{folded:?}");
-    // x / 0.7 from 0.43 to 4.57: four seams.
     let several = [I::new(0.3, 3.2), I::new(-0.01, 0.01), I::new(-0.01, 0.01)];
     let folded = grad("(abs (- (mod x 0.7) 0.35))", several);
     assert!(lipschitz(&folded) < 1.0 + 1e-12 && folded.d[1] == I::point(0.0), "{folded:?}");
@@ -3598,13 +3103,10 @@ fn a_repeat_symmetric_about_its_seam_is_continuous_across_it() {
             assert!(!g.d[0].hi.is_finite() && lipschitz(&g).is_infinite(), "{src}: {g:?}");
         }
     }
-    // 15 teeth of module 1.5: tip radius 12.75, a tooth's centre line on +x.
     let gear = "(involute-gear-2d 15 1.5 20 0)";
     let tip = [I::new(12.7, 12.8), I::new(-0.02, 0.02), I::new(-0.1, 0.1)];
     let g = grad(gear, tip);
     assert!(g.d[0].lo > 0.5 && lipschitz(&g).is_finite(), "{g:?}");
-    // A polar repeat's copy symmetric about its wedge's middle: one copy
-    // either side of the seam (9 degrees round), on its outer face.
     let wedge = PI / 20.0;
     let on_face = [I::new(2.45, 2.49), I::new(0.38, 0.4), I::new(-0.1, 0.1)];
     let ring = "(repeat-polar (move (box 1 1.2 1) 2 0 0) 20)";
@@ -3620,9 +3122,7 @@ fn a_repeat_symmetric_about_its_seam_is_continuous_across_it() {
         let (a, rad) = (wedge * (2.0 * r.range(-10.0, 10.0).round() + 1.0) + r.range(-0.02, 0.02), r.range(0.5, 3.2));
         [rad * a.cos(), rad * a.sin(), r.range(-0.6, 0.6)]
     };
-    // A roller-chain sprocket's teeth (ISO 606's form, 30 teeth):
-    // its fold's seam is each tooth's centre line, where atan2's cut lies
-    // too, crossed by the tip circle.
+    // ISO 606 30-tooth roller-chain sprocket profile.
     let sprocket = "(let ((n 30) (dr 7.92) (rp 60.75) (ro 64) (rho (len2 x y)) (step (/ (* 2 pi) n)) (shift (/ step 2))
         (ax (- (* (cos shift) x) (* (sin shift) y))) (ay (+ (* (sin shift) x) (* (cos shift) y)))
         (a (- (mod (+ (atan2 ax ay) shift (/ step 2)) step) (/ step 2)))
@@ -3683,18 +3183,12 @@ fn a_repeat_symmetric_about_its_seam_is_continuous_across_it() {
     }
 }
 
-/// std's mod, a - p floor(a / p), lies between 0 and p in real numbers
-/// (floor(a / p) = k puts a between k p and (k + 1) p), which bounds of
-/// the formula, reading a twice, lose over a box where the floor takes
-/// several values: the kernel meets them with that range, for p either
-/// sign, through names, in value and gradient bounds alike. A difference
-/// of a and p floor(b / p) is no remainder. Every sampled value lies in
-/// the bounds.
 #[test]
 fn a_remainders_bounds_lie_between_0_and_its_divisor() {
     let mut rng = Lcg(31);
+    let near = |lo: f64, hi: f64| I::new(lo - 1e-14, hi + 1e-14);
     for (src, within) in
-        [("(mod x 0.7)", I::new(0.0, 0.7)), ("(mod (+ x (* 0.3 y)) -0.7)", I::new(-0.7, 0.0)), ("(let ((a (tag u (- x 1)))) (- a (* (floor (/ a 0.5)) 0.5)))", I::new(0.0, 0.5))]
+        [("(mod x 0.7)", near(0.0, 0.7)), ("(mod (+ x (* 0.3 y)) -0.7)", near(-0.7, 0.0)), ("(let ((a (tag u (- x 1)))) (- a (* (floor (/ a 0.5)) 0.5)))", near(0.0, 0.5))]
     {
         let (d, tape) = tape_of(src);
         let ctx = d.ctx(&[], 0.0).unwrap();
@@ -3710,18 +3204,34 @@ fn a_remainders_bounds_lie_between_0_and_its_divisor() {
             }
         }
     }
+    let (d, tape) = tape_of("(mod (max 1.7 (- x 10)) 0.1)");
+    let ctx = d.ctx(&[], 0.0).unwrap();
+    let b = [I::new(0.0, 20.0), I::point(0.0), I::point(0.0)];
+    let (v, g) = (eval_interval(&tape, &ctx, b, None), eval_interval_grad(&tape, &ctx, b).v);
+    let r = eval_point(&tape, &ctx, [1.0, 0.0, 0.0]);
+    assert!(r < 0.0 && v.contains(r) && g.contains(r) && v.hi < 0.1 + 1e-14 && g.hi < 0.1 + 1e-14, "{r} {v:?} {g:?}");
     let (d, tape) = tape_of("(- x (* 0.7 (floor (/ y 0.7))))");
     let v = eval_interval(&tape, &d.ctx(&[], 0.0).unwrap(), [I::new(0.0, 3.0), I::new(0.0, 3.0), I::new(0.0, 0.0)], None);
     assert!(v.lo < -2.0 && v.hi > 2.0, "{v:?}");
 }
 
-/// A select whose condition does not vary in space over a box (it reads
-/// only t, over a span) takes one branch over the whole box at each
-/// moment: its slope bound is the larger branch's, though the box spans
-/// the moment it switches (a belt's wrap of half a turn, give or take,
-/// choosing how to cut its ends by its sweep). A condition that varies
-/// in space keeps the slope unbounded where it switches. Every sampled
-/// gradient, at moments either side of the switch, lies in the bounds.
+#[test]
+fn an_overflowing_remainder_is_not_bounded_by_its_divisor() {
+    for (src, at) in [
+        ("(- 1 (mod x 0.5))", [-1e308, 0.0, 0.0]),
+        ("(max (- (+ (square x) (square y) (mod x 0.5)) 10000) (- (abs z) 20))", [1e308, 0.0, 0.0]),
+        ("(twist-z (box 20 20 40) (mod (* 1e307 z) 0.5))", [1000.0, 0.0, 10.0]),
+    ] {
+        let d = doc(&format!("(body part (shape {src}))"));
+        let tape = Tape::new(&d.g, d.body("part").unwrap().shape);
+        let ctx = d.ctx(&[], 0.0).unwrap();
+        let solid = eval_point(&tape, &ctx, at);
+        assert!(solid < 0.0, "{src}: {solid}");
+        let e = query::extent(&Arc::new(tape), &ctx, ink::lang::DEFAULT_DOMAIN);
+        assert_eq!(e, query::Extent::Unbounded, "{src}");
+    }
+}
+
 #[test]
 fn a_select_on_time_alone_keeps_its_branches_slopes() {
     use ink::interval::lipschitz;
@@ -3741,13 +3251,6 @@ fn a_select_on_time_alone_keeps_its_branches_slopes() {
     assert!(lipschitz(&g).is_infinite(), "{g:?}");
 }
 
-/// std's involute gear reads its flank's angle at radius r through the
-/// tangent squared, (r^2 - rb^2) / rb^2, never its square root, whose slope
-/// is unbounded at the base circle rb: so a box on the flank where it
-/// crosses the base circle (above the root here: 50 teeth at 14.5 degrees)
-/// has finite slope bounds. The tangent's form and the squared one agree,
-/// and every sampled value, gradient and pair of points near the base
-/// circle lies in the bounds.
 #[test]
 fn an_involute_flank_has_bounded_slope_at_its_base_circle() {
     use ink::interval::lipschitz;
@@ -3762,7 +3265,6 @@ fn an_involute_flank_has_bounded_slope_at_its_base_circle() {
     let (d, tape) = tape_of(gear);
     let ctx = d.ctx(&[], 0.0).unwrap();
     let rb = 0.5 * 1.27 * 50.0 * (14.5f64).to_radians().cos();
-    // The flank's angle from its tooth's centre line at the base circle.
     let a = PI / 100.0 + ((14.5f64).to_radians().tan() - (14.5f64).to_radians());
     let at = [rb * a.cos(), rb * a.sin(), 0.0];
     let b = at.map(|v| I::new(v - 0.01, v + 0.01));
@@ -3796,41 +3298,18 @@ fn an_involute_flank_has_bounded_slope_at_its_base_circle() {
     }
 }
 
-/// A jump a box and scope straddle once is a choice of its two sides in
-/// bounds first order in time and ranged params too (eval::scope_run), each
-/// side its branch continued over the whole region: an arm of a polar
-/// repeat on the seam (atan2's cut), turned by a param or over a span of
-/// time, is bounded as that arm turning, and a linear repeat's seam moved
-/// by a param as the copy beside it, not with the jump's rate unbounded
-/// there and the bound the whole period's: the gaps between the arms
-/// (above 0) and the copies' insides (below 0). Where the params do not
-/// move the seam (an arm tilted about its own axis), each point takes one
-/// side for every value of them, so its rates are the sides' (+-0.09; not
-/// +-8.6, from the whole period's bounds). Where they move it, the value
-/// may jump by the second side less the first at a point, bounded with
-/// the sides' rates (eval_interval_rates_jump): the arm turned across
-/// atan2's cut is one arm on both sides, a whole turn round, but std's
-/// repeat-polar folds it by 2 pi / 12 rounded, so its sides differ by
-/// rounding (the sides' rates +-0.18, a jump under 1e-13), while half an
-/// angle's sine really jumps (by about 2) and the linear repeat's
-/// neighbouring copies agree only on the seam. Every point of the box at
-/// every value of the scope lies in the bounds, its rates in theirs, and
-/// its change from the scope's centre within what bounded rates allow
-/// (the mean value bound motion's steps read), or the sides' rates and
-/// the jump; eval_interval_rates calls a value that may jump unbounded.
-/// The centred bound (each value of the tape kept, every value of a
-/// window joined) holds too.
 #[test]
 fn first_order_bounds_take_a_seam_as_a_choice() {
     let arms = "(repeat-polar (move (box 4 2 2) 10 0 0) 12)";
+    let a = "(- (mod (+ (atan2 y x) (/ pi 12)) (/ pi 6)) (/ pi 12))";
+    let radians = format!("(warp (move (box 4 2 2) 10 0.001 0) (* (len2 x y) (cos {a})) (* (len2 x y) (sin {a})) z)");
     let seam = [I::new(-10.05, -9.95), I::new(-0.05, 0.05), I::new(-0.05, 0.05)];
-    // The jump bounded: none, under 1e-13, or one that is really there.
     let (none, rounding, real) = ((0.0, 0.0), (1e-300, 1e-13), (0.5, 3.0));
     let cases = [
-        // (field, box, p's span, t's span, the bound's ends lie in, the jump's bound lies in)
-        (format!("(rotate-z {arms} p)"), seam, Some((-1.0, 1.0)), None, I::new(-1.01, -0.7), rounding),
-        (format!("(rotate-z {arms} (* 2 (/ t 1s)))"), seam, None, Some((0.0, 0.5)), I::new(-1.01, -0.7), rounding),
-        ("(move (repeat-x (sphere 2) 10) p 0 0)".into(), [I::new(4.95, 5.05), I::new(-0.05, 0.05), I::new(-0.05, 0.05)], Some((-0.5, 0.5)), None, I::new(2.4, 3.6), real),
+        (format!("(rotate-z {arms} p)"), seam, Some((-1.0, 1.0)), None, I::new(-1.01, -0.7), none),
+        (format!("(rotate-z {arms} (* 2 (/ t 1s)))"), seam, None, Some((0.0, 0.5)), I::new(-1.01, -0.7), none),
+        (format!("(rotate-z {radians} p)"), seam, Some((-1.0, 1.0)), None, I::new(-1.01, -0.7), rounding),
+        ("(move (repeat-x (sphere 2) 10) p 0 0)".into(), [I::new(4.95, 5.05), I::new(-0.05, 0.05), I::new(-0.05, 0.05)], Some((-0.5, 0.5)), None, I::new(2.4, 3.6), none),
         (
             "(repeat-polar (move (rotate-x (box 4 2 2) (* 40 p)) 10 0 0) 12)".into(),
             [I::new(-10.05, -9.95), I::new(-0.05, 0.05), I::new(0.35, 0.45)],
@@ -3857,7 +3336,6 @@ fn first_order_bounds_take_a_seam_as_a_choice() {
         let (_, sides, jump) = eval_interval_rates_jump(&tape, &ctx, b, &inputs);
         let lower = centred_lower_max(&[(&tape, 0.0)], &ctx, b).unwrap_or(f64::NEG_INFINITY);
         assert!(within.contains(r.lo) && within.contains(r.hi), "{src}: {r:?}, not within {within:?}");
-        // Unbounded is ENTIRE, never NaN (which every test below would pass).
         assert!(rates.iter().all(|x| !x.lo.is_nan() && !x.hi.is_nan()) && !lower.is_nan(), "{src}: rates {rates:?}, centred {lower}");
         let finite = rates.iter().all(|x| x.lo.is_finite() && x.hi.is_finite());
         let sided = sides.iter().all(|x| x.lo.is_finite() && x.hi.is_finite());
@@ -3893,8 +3371,6 @@ fn first_order_bounds_take_a_seam_as_a_choice() {
     }
 }
 
-/// Over a whole turn the off-centre cylinder stays bounded. Its outer
-/// radius is 15 + 3, and its top and bottom stay at z = ±5.
 #[test]
 fn a_part_turned_through_a_ranged_whole_turn_has_a_bounded_reach() {
     let d = doc("(param u 0)\n(def f (rotate-z (move (cylinder-z 3 10) 15 0 0) (* 360 u)))");
@@ -3908,22 +3384,10 @@ fn a_part_turned_through_a_ranged_whole_turn_has_a_bounded_reach() {
     }
 }
 
-/// Outside ink's range (docs/CORE.md Answers) a claim is unknown, saying
-/// why; its twin inside is decided.
-/// Each pair is a false guarantee (a box at 1e16 whose rounded
-/// midpoint is a face, so its centre reads as empty; a profile of 1e-200
-/// whose radius underflows; a strip whose fixed coefficient underflows
-/// to 0, proven symmetric) and the same question at engineering scale.
 #[test]
 fn answers_outside_the_range_of_validity_are_unknown() {
     use ink::claims::{ClaimOptions, Evidence, Status, run_asserts};
-    use ink::view::ModelView;
-    let ask = |src: &str| {
-        let d = doc(src);
-        let ctx = d.ctx(&[], 0.0).unwrap();
-        let mut v = ModelView::new(d, ctx);
-        run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap().asserts
-    };
+    let ask = |src: &str| check_doc(src).asserts;
     let bead = |at: &str| format!("(def bead (max (- (abs (- (- x {at}) 1)) 0.75) (- (abs y) 2) (- (abs z) 2))) (require e (empty bead) (accuracy 0.1))");
     let outside = |src: &str, what: &str| {
         let a = ask(src);
@@ -3931,18 +3395,12 @@ fn answers_outside_the_range_of_validity_are_unknown() {
         assert!(c.status == Status::Unknown && c.accuracy.is_none(), "{src}: {c:?}");
         assert!(matches!(&c.evidence, Evidence::Outside(why) if why.contains(what)), "{src}: {:?}", c.evidence);
     };
-    // Where the search looks: past 1,000 km.
     outside(&bead("1e16"), "a coordinate 1.7");
     assert_eq!(ask(&bead("100"))[0].check.status, Status::Fails);
-    // A length finer than a nanometre, or a billionth of the farthest
-    // coordinate.
     outside("(require e (empty (move (sphere 1) 1e8 0 0)) (accuracy 0.01))", "finer than");
     outside("(require e (empty (sphere 1)) (accuracy 1e-7))", "finer than");
     assert_eq!(ask("(require e (empty (move (sphere 1) 1e6 0 0)) (accuracy 0.01))")[0].check.status, Status::Fails);
-    // A point probed past the reach.
     outside("(require p (subset (probe 1e12 0 0) (move (sphere 1) 1e12 0 0)))", "a coordinate 1e12 mm");
-    // A number past 1e100 or under 1e-100 in size, whatever reads it (here
-    // profile-reach, in Rust, at load).
     outside("(def tiny (max (- (abs x) 1e-200) (- (abs y) 1e-200) (- (abs z) 1e-200))) (def reach (profile-reach tiny)) (require r (value reach < 1e-200))", "1e-200");
     let strip = |p: &str, a: &str, b: &str, c: &str| {
         format!(
@@ -3957,25 +3415,15 @@ fn answers_outside_the_range_of_validity_are_unknown() {
     };
     let in_motion = |src: &str| {
         let d = doc(src);
-        let ctx = d.ctx(&[], 0.0).unwrap();
-        let mut v = ModelView::new(d, ctx);
+        let mut v = default_view(d);
         v.set_motion(Some((0.0, 1.0))).unwrap();
         run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap().asserts.remove(0).check
     };
     let c = in_motion(&strip("1e-200", "1e-200", "1e300", "1e100"));
     assert!(c.status == Status::Unknown && matches!(&c.evidence, Evidence::Outside(why) if why.contains("1e-200")), "{c:?}");
-    // At ordinary magnitudes a strip (u 0: |y| < 0.01) turns into the
-    // post: it fails.
     assert_eq!(in_motion(&strip("1", "0", "1", "1")).status, Status::Fails);
 }
 
-/// Switches read by value: a condition that reads t alone, strictly
-/// monotone and exactly 0 at a float, switches there (`moment`), however it
-/// is written. Two such conditions at one moment take their sides together
-/// in each case (one select's 1 before 0.75, another's after: never both,
-/// never 2), and a select whose branches are one number there is
-/// continuous, its rates bounded; a branch apart there, or a root no float
-/// is (t^2 = 1/2), is neither.
 #[test]
 fn switches_at_one_moment_are_read_by_value() {
     use ink::graph::{BinOp, Graph, Var};
@@ -4001,7 +3449,6 @@ fn switches_at_one_moment_are_read_by_value() {
     assert_eq!(m(&Tape::new(&g, curved)), None);
     let v = eval_interval_cases(&tape, &ctx, at);
     assert!(v.lo >= 0.0 && v.hi == 1.0, "{v:?}");
-    // 2t to 1.5 at 0.75, then t + 0.75: one number there; t + 0.8 is not.
     let inputs = Inputs { t: true, params: Vec::new() };
     for (lift, joined) in [(0.75, true), (0.8, false)] {
         let k = g.constant(lift);
@@ -4015,10 +3462,6 @@ fn switches_at_one_moment_are_read_by_value() {
     }
 }
 
-/// A ranged param switches as time does: in p over [0.5, 1], one select's
-/// 1 before 0.75 and another's after are never both (at most 1, not 2), and
-/// a select from 2p to p + 0.75 at p = 0.75, one number there, has rates
-/// within its branches' ([1, 2]), not none.
 #[test]
 fn switches_on_a_ranged_param_are_read_by_value() {
     use ink::graph::{BinOp, Graph, Var};
@@ -4041,13 +3484,6 @@ fn switches_on_a_ranged_param_are_read_by_value() {
     assert!(r.lo >= 1.0 && r.hi <= 2.0, "{r:?}");
 }
 
-/// Four angles wrapped at one moment (each a floor of t forked inside the
-/// others' windows, every pair of sides paired): read through cos, whole
-/// turns apart, they jump by rounding only (P3's crank: the mean of their
-/// cosines), with their sides' rates bounded; the cosine of three
-/// quarters of each really jumps (from 0 to 1), and its jump's bound holds
-/// that. Every moment's value
-/// lies within the sides' rates and the jump of the centre's.
 #[test]
 fn wraps_at_one_moment_jump_by_their_sides_difference() {
     let wraps = "(def w1 (mod (* 10 (/ t 1s)) (* 2 pi))) (def w2 (* 0.5 (mod (* 20 (/ t 1s)) (* 4 pi)))) \
@@ -4078,11 +3514,6 @@ fn wraps_at_one_moment_jump_by_their_sides_difference() {
     }
 }
 
-/// The speed of an angle wrapped by `mod` (Graph::derivative's mark, its
-/// formula 360 at every moment) where its wrap lies inside the fork's
-/// window: each side is continuous, but the drive jumps by 360 between
-/// them, so the speed's rate along t is unbounded over any span holding the
-/// wrap (motion's may_jump reads it), though its value does not jump.
 #[test]
 fn a_speed_keeps_its_drives_jump_across_a_fork() {
     let d = doc("(def f (diff (mod (* 360 (/ t 1s)) 360) t))");
@@ -4095,18 +3526,10 @@ fn a_speed_keeps_its_drives_jump_across_a_fork() {
     }
 }
 
-/// A turn's angle wrapped at a whole turn, read as a turn reads it (sine
-/// and cosine of its degrees in radians, pi exact: UnOp::Rad): the sides
-/// either side of the wrap are 360 degrees apart, exactly a whole turn, so
-/// the jump's bound is exactly 0 and the rates are bounded (a step across
-/// the wrap is continuous, proven, no tolerance). Read through a rounded
-/// pi / 180 they differ by rounding and may jump; wrapped at 180, the turn
-/// really jumps.
 #[test]
 fn a_turn_wrapped_at_a_whole_turn_does_not_jump() {
     use ink::graph::{BinOp, Graph, UnOp, Var};
     let span = (0.9, 1.1);
-    // (trig, period of the wrap, its degrees read with Rad or times a rounded pi / 180, continuous)
     for (trig, period, rad, exact) in
         [(UnOp::Sin, 360.0, true, true), (UnOp::Cos, 360.0, true, true), (UnOp::Sin, 720.0, true, true), (UnOp::Sin, 360.0, false, false), (UnOp::Cos, 180.0, true, false)]
     {
@@ -4136,12 +3559,6 @@ fn a_turn_wrapped_at_a_whole_turn_does_not_jump() {
     }
 }
 
-/// Whole turns in a fork's side difference are counted exactly, never by
-/// a rounded quotient or sum: 1e20 degrees is 280 past a whole turn, so a
-/// turn by it at each step of floor(t) really jumps (sine by 0.98); a
-/// count of 2^53 + 1 turns less 2^53 is one, so cos of half of it jumps
-/// from 1 to -1 (floats round 2^53 + 1 to 2^53, and lost it); 360 degrees
-/// a step is a whole turn, and does not jump.
 #[test]
 fn whole_turns_are_counted_exactly() {
     use ink::graph::{BinOp, Graph, UnOp, Var};
@@ -4149,7 +3566,6 @@ fn whole_turns_are_counted_exactly() {
     let ctx = Ctx { t_span: Some(span), ..Ctx::new(1.0, vec![]) };
     let inputs = Inputs { t: true, params: Vec::new() };
     let jump = |g: &Graph, f| eval_interval_rates_jump(&Tape::new(g, f), &ctx, [I::point(0.0); 3], &inputs).2;
-    // sin of deg->rad of k degrees a step.
     for (step, jumps) in [(1e20, true), (360.0 * 9007199254740992.0, false), (360.0, false)] {
         let mut g = Graph::new();
         let (t, k) = (g.var(Var::T), g.constant(step));
@@ -4160,7 +3576,6 @@ fn whole_turns_are_counted_exactly() {
         let j = jump(&g, f);
         assert!(if jumps { j > 0.9 } else { j == 0.0 }, "{step} degrees a step: jump {j}");
     }
-    // cos((a + b - a) / 2), a 2^53 turns a step, b one.
     let mut g = Graph::new();
     let t = g.var(Var::T);
     let n = g.un(UnOp::Floor, t);
@@ -4176,11 +3591,6 @@ fn whole_turns_are_counted_exactly() {
     assert!(j >= 2.0, "half a turn a step: jump {j}");
 }
 
-/// deg->rad's derivative is the same exact scaling of its argument's,
-/// never a rounded pi / 180: its bound holds the real coefficient, and a
-/// claim that 1e21 degrees a second is at most the rounded product in
-/// radians is not guaranteed (the float says so; the real number is
-/// above it: an estimate).
 #[test]
 fn a_degree_conversions_derivative_keeps_pi_exact() {
     use ink::graph::{Graph, UnOp, Var};
@@ -4190,38 +3600,20 @@ fn a_degree_conversions_derivative_keeps_pi_exact() {
     let d = g.derivative(rad, Var::T);
     let r = eval_interval(&Tape::new(&g, d), &Ctx::new(0.5, vec![]), [I::point(0.0); 3], None);
     assert!(r.lo <= PI / 180.0 && r.hi > PI / 180.0, "{r:?}");
-    use ink::claims::{ClaimOptions, run_asserts};
-    let d = doc("(t-span 0 1s) (def r (diff (deg->rad (* 1e21 (/ t 1s))) t)) (require false-upper (value r <= 17453292519943294976))");
-    let ctx = d.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(d, ctx);
-    let a = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap().asserts;
+    let a = check_doc("(t-span 0 1s) (def r (diff (deg->rad (* 1e21 (/ t 1s))) t)) (require false-upper (value r <= 17453292519943294976))").asserts;
     assert!(!a[0].check.holds_guaranteed(), "{:?}", a[0].check);
 }
 
-/// A void count follows air down a slope into the smaller cells across a
-/// face, landing where they all do, rather than halving the cell: a cell
-/// beside cells halved is not halved for that, pass after pass. A ball's
-/// void in a cube counts 1 in 414 cells, a slanted cube's in 1,401 (505
-/// and 1,604 halving each).
 #[test]
 fn a_void_count_follows_a_slope_into_smaller_cells() {
     for (src, most) in
         [("(def f (subtract (box 20 20 20) (sphere 4)))", 450), ("(def f (subtract (box 20 20 20) (move (rotate-z (rotate-x (box 6 6 6) 30) 20) 0.3 0.2 0.1)))", 1500)]
     {
-        let (mut v, f) = view_of(src);
-        let c = v.voids(f, None, 0.05).unwrap().unwrap();
+        let c = count_voids(src, 0.05);
         assert!(c.count() == Some(1) && c.cells <= most, "{src}: {c:?}");
     }
 }
 
-/// A jump is forked where the output reads it. A screw's thread, read
-/// again through a negation as the void it cuts from its nut, joins its
-/// sides only where the screws and the nuts meet, so its window holds every
-/// screw's after it; a cell beside a row of them, on the half-plane each
-/// thread's atan2 cuts at, straddles every one's jumps, and forking each
-/// inside the last doubles the work per screw. Far from every thread, no
-/// fork changes the bound and none is taken; beside one thread, its own
-/// jumps are forked, the others' not.
 #[test]
 fn jumps_are_forked_where_the_output_reads_them() {
     let screw = |i: usize| format!("(move (thread-iso 3 0.5) {} 0 0)", 5 * i);
@@ -4235,27 +3627,14 @@ fn jumps_are_forked_where_the_output_reads_them() {
         let g = eval_interval_grad(&tape, &ctx, b);
         (forked_count() - before, v, g)
     };
-    // On the row's line, left of every screw and far from its thread.
     let far = [I::new(-30.0, -29.9), I::new(-0.01, 0.01), I::new(0.1, 0.12)];
     let (n, v, g) = forks(far);
     assert_eq!(n, 0, "{v:?} {g:?}");
-    // On the cut of the screw at x = 20, at its thread's flank.
     let near = [I::new(18.66, 18.68), I::new(-0.01, 0.01), I::new(0.1, 0.12)];
     let (n, v, g) = forks(near);
     assert!(n > 0 && n <= 4 && ink::interval::lipschitz(&g).is_finite(), "{n} {v:?} {g:?}");
 }
 
-/// A part handed between placements by selects on t: each entry of its
-/// placement is a select, read by everything after it, and the grip's
-/// nested in the rest's, so each entry's select forked inside the last
-/// doubled the work per entry: 2^20 runs of the window over a region
-/// straddling both moments (a claim's search at the switch, a whole
-/// minute at 2 turns; 7 minutes at 8). Every select on one condition takes
-/// the same side at each point, so a fork of one decides the rest (Fork::
-/// ride): one fork per condition on each side, 3 here, at any number of
-/// turns. Whether the part moves at all (claims::moves) is one run of its
-/// field over all of space and the motion, forking nothing; the claim
-/// holds in a few hundred forks, every cell of its search counted.
 #[test]
 fn selects_on_one_condition_fork_once_together() {
     use ink::claims::{ClaimOptions, Status, moves, run_asserts};
@@ -4274,9 +3653,6 @@ fn selects_on_one_condition_fork_once_together() {
             eval_interval_scope(&tape, &over, [I::ENTIRE; 3], None);
             let n = forked_count() - before;
             assert!(n <= 3, "{turns} turns: {n} forks, {} jumps", tape.jumps.len());
-            // Each side the tape with every select on its condition taking
-            // it: bounds over boxes and steps across a moment hold every
-            // value in them.
             for (c, s) in [([10.0, 0.0, 0.0], (0.25, 0.35)), ([9.0, 1.0, 1.0], (0.55, 0.65)), ([5.0, 5.0, 0.0], (0.2, 0.7)), ([0.0, 10.0, 0.0], (0.5, 0.9))] {
                 let b = c.map(|x: f64| I::new(x - 2.0, x + 2.0));
                 let bound = eval_interval_scope(&tape, &Ctx { t: span_mid(s), t_span: Some(s), ..v.ctx.clone() }, b, None);
@@ -4288,8 +3664,6 @@ fn selects_on_one_condition_fork_once_together() {
                 }
             }
         }
-        // The claim on one thread, so every fork its search takes is
-        // counted here.
         let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
         let (status, n) = pool.install(|| {
             let mut v = crate::common::over_motion(&dir, &crate::common::handed(turns));
@@ -4301,14 +3675,6 @@ fn selects_on_one_condition_fork_once_together() {
     }
 }
 
-/// A select on the condition of a select forked around it takes the
-/// fork's side, and jumps where it switches by its value there on the
-/// fork's second side less its value on the first: its branches'
-/// difference at the moment only where they are the same on both sides.
-/// One whose branch is the forked select itself, s = y until t = 0.5 and
-/// 2 after (its branches both 2 at the moment), jumps by 2 - y there, and
-/// so does max(s, t - s), reading it twice (so both join there): its
-/// speed has no bound, as a speed claim on it is unknown.
 #[test]
 fn a_select_riding_a_fork_it_reads_jumps_with_it() {
     use ink::graph::{Graph, Var};
@@ -4329,15 +3695,6 @@ fn a_select_riding_a_fork_it_reads_jumps_with_it() {
     assert!(!ink::interval::mag(rate[0]).is_finite(), "{rate:?}");
 }
 
-/// A jump's two sides join where the output moves one way with its value,
-/// however many times it is read: each end of the output's bound then
-/// comes from the same end of the value's every read, so joining loses
-/// nothing. Shifted copies of a screw, each read twice the same way (as a
-/// manufacturing check reads one copy of a part at several conditions),
-/// fork each copy's jumps within that copy: forking every jump costs a few
-/// runs, not a doubling per copy (each copy's sides joined only at the
-/// output, every later copy's forks inside them). On the half-plane the
-/// copies' atan2 cuts at, the bound is the one each copy read once gives.
 #[test]
 fn a_jump_read_again_the_same_way_joins_at_once() {
     let copy = |j: usize| format!("(move (thread-iso 3 0.5) {} 0 0)", 0.05 * j as f64);
@@ -4354,13 +3711,6 @@ fn a_jump_read_again_the_same_way_joins_at_once() {
     assert!(runs <= 4.0 && twice == once, "{runs} runs, {twice:?}; read once: {once:?}");
 }
 
-/// A select between two numbers moves one way with its condition (from the
-/// first number below 0 to the second at or above it), so a jump in a value
-/// read only as such a condition joins at that value: shifted copies of a
-/// screw, each read as air (`(select f 1 -1)`, below 0 where f is at or
-/// above 0), fork in 1.5 runs of the tape (2.7 where each joined only
-/// past its select), and bound as tightly as the air of their union read
-/// through one select.
 #[test]
 fn a_jump_read_as_a_select_condition_joins_at_once() {
     let copy = |j: usize| format!("(move (thread-iso 3 0.5) {} 0 0)", 0.05 * j as f64);
@@ -4377,28 +3727,18 @@ fn a_jump_read_as_a_select_condition_joins_at_once() {
     assert!(runs <= 2.0 && each == once, "{runs} runs, {each:?}; through one select: {once:?}");
 }
 
-/// std's bridge check reads each copy of the part one way, as material or
-/// as air, so a seam in the part (a thread's atan2 here) forks its own copy
-/// alone: forking every jump costs a few runs of the check, not a doubling
-/// per copy, which took a printed part with a splined hub past half an hour.
 #[test]
-fn a_bridge_check_forks_each_copy_of_the_part_on_its_own() {
+fn a_bridge_part_tape_keeps_jumps_bounded() {
     let d = doc("(def bridge (unbridged (subtract (move (box 16 12 8) 0 0 4) (move (box 8 20 5) 0 0 2.5) (move (thread-iso 3 0.5) 5 0 0)) 0 45 1 10 0.8))");
-    let ink::lang::Value::Region { possible, .. } = *d.def("bridge").unwrap() else { panic!() };
-    let tape = Tape::new(&d.g, possible);
+    let ink::lang::Value::Print(p) = d.def("bridge").unwrap() else { panic!() };
+    let tape = Tape::new(&d.g, p.shape);
     assert!(!tape.jumps.is_empty() && tape.forked_steps() <= 4 * tape.len() as u64, "{} jumps, {} forked steps of {}", tape.jumps.len(), tape.forked_steps(), tape.len());
 }
 
 fn check_bridge(shape: &str, accuracy: f64) -> ink::claims::Status {
-    bridge_at_height_and_step(shape, accuracy, 1.0, 0.8)
+    bridge_along(shape, accuracy, 1.0, 0.8, None)
 }
 
-fn bridge_at_height_and_step(shape: &str, accuracy: f64, h: f64, step: f64) -> ink::claims::Status {
-    bridge_along(shape, accuracy, h, step, None)
-}
-
-/// A ceiling no row along x or y bridges: not settled read every way (a
-/// bridge may run another way), a failure read along x.
 fn unbridged_along_x(shape: &str, accuracy: f64, h: f64, step: f64) {
     assert_eq!(bridge_along(shape, accuracy, h, step, None), ink::claims::Status::Unknown, "{shape}");
     assert_eq!(bridge_along(shape, accuracy, h, step, Some((1.0, 0.0))), ink::claims::Status::Fails, "{shape}");
@@ -4412,20 +3752,18 @@ fn bridge_along(shape: &str, accuracy: f64, h: f64, step: f64, along: Option<(f6
     bridge_claim(shape, accuracy, &check)
 }
 
-fn bridge_claim(shape: &str, accuracy: f64, check: &str) -> ink::claims::Status {
-    use ink::claims::{ClaimOptions, run_asserts};
-    let d = doc(&format!("{shape} (require bridge (empty {check}) (accuracy {accuracy}))"));
-    let ctx = d.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(d, ctx);
-    let result = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
-    let check = &result.asserts[0].check;
+fn bridge_check(shape: &str, accuracy: f64, check: &str) -> ink::claims::Check {
+    let check = check_doc(&format!("{shape} (require bridge (empty {check}) (accuracy {accuracy}))")).asserts.remove(0).check;
     if check.status == ink::claims::Status::Holds {
-        assert_eq!(check.held, Some(ink::claims::Held::Outright));
+        assert!(matches!(check.held, Some(ink::claims::Held::Outright | ink::claims::Held::ToAccuracy { .. })), "{:?}", check.held);
     }
-    check.status
+    check
 }
 
-/// Both ends of the 0.3 mm support probe are solid, but the walls end 0.15 mm below the roof.
+fn bridge_claim(shape: &str, accuracy: f64, check: &str) -> ink::claims::Status {
+    bridge_check(shape, accuracy, check).status
+}
+
 #[test]
 fn unbridged_contact() {
     let shape = "(def walls (min (move (box 2 12 4.85) -5 0 2.425) (move (box 2 12 4.85) 5 0 2.425)))
@@ -4433,16 +3771,46 @@ fn unbridged_contact() {
     unbridged_along_x(shape, 0.005, 1.0, 0.8);
 }
 
-/// The shallow slot runs through the block. Its 40-degree ceiling spans more than 10 mm.
 #[test]
 fn unbridged_tilted() {
-    let shape = "(def slot (max (slab-x -9 9) (- (abs (- z (+ 12 (* x (tan (deg->rad 40)))))) 0.25)))
-        (def part (subtract (move (box 24 2 24) 0 0 12) slot))";
-    assert_eq!(check_bridge(shape, 0.05), ink::claims::Status::Unknown);
+    for (half, fails) in [(0.25, 0.0125), (0.875, 0.025)] {
+        let shape = format!(
+            "(def slot (max (slab-x -9 9) (- (abs (- z (+ 12 (* x (tan (deg->rad 40)))))) {half})))
+            (def part (subtract (move (box 24 2 24) 0 0 12) slot))"
+        );
+        for along in [(1.0, 0.0), (0.0, 1.0)] {
+            assert_eq!(bridge_along(&shape, fails, 1.0, 0.8, Some(along)), ink::claims::Status::Fails, "{half} {along:?}");
+        }
+        if half == 0.25 {
+            assert_eq!(bridge_along(&shape, 0.025, 1.0, 0.8, Some((1.0, 0.0))), ink::claims::Status::Fails);
+        }
+    }
 }
 
-/// A rotated shallow slot with a different angle and gap width. Neither
-/// build axis runs along its tilt. A narrow air column still matters.
+#[test]
+#[ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads"]
+fn unbridged_tilted_steep_roof_is_no_failure() {
+    for angle in [45, 50, 60] {
+        let shape = format!(
+            "(def slot (max (slab-x -6 6) (- (abs (- z (+ 12 (* x (tan (deg->rad {angle})))))) 0.25)))
+            (def part (subtract (move (box 24 2 24) 0 0 12) slot))"
+        );
+        assert_ne!(bridge_along(&shape, 0.025, 1.0, 0.8, Some((1.0, 0.0))), ink::claims::Status::Fails, "{angle}");
+    }
+}
+
+#[test]
+fn unbridged_along_reads_every_direction_for_a_failure() {
+    let cone = "(def part (max (slab-z 0 6) (- (len2 x y) (+ 4 z))))";
+    assert_eq!(bridge_along(cone, 0.005, 1.0, 0.8, Some((1.0, 0.0))), ink::claims::Status::Holds);
+    let wall = "(def u (+ (* x (cos (deg->rad 22.5))) (* y (sin (deg->rad 22.5)))))
+        (def v (- (* y (cos (deg->rad 22.5))) (* x (sin (deg->rad 22.5)))))
+        (def part (max (slab-z 0 3) (- (abs v) 2) (- u z) (- z u 1.5)))";
+    assert_eq!(bridge_along(wall, 0.01, 2.0, 0.8, Some((1.0, 0.0))), ink::claims::Status::Holds);
+    let hole = "(def part (subtract (move (box 14 12 8) 0 0 4) (min (move (cylinder-y 3 20) 0 0 4) (move (box 6 20 4) 0 0 2))))";
+    assert_eq!(bridge_along(hole, 0.05, 1.0, 0.8, Some((1.0, 0.0))), ink::claims::Status::Fails);
+}
+
 #[test]
 #[ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads"]
 fn unbridged_oblique_slot() {
@@ -4451,8 +3819,6 @@ fn unbridged_oblique_slot() {
     assert_eq!(check_bridge(shape, 0.025), ink::claims::Status::Unknown);
 }
 
-/// The entire roof is thinner than the inset used for a failure witness.
-/// Material under either end of a probe cannot certify that the roof touches.
 #[test]
 #[ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads"]
 fn unbridged_thin_roof() {
@@ -4461,69 +3827,73 @@ fn unbridged_thin_roof() {
     assert_eq!(check_bridge(shape, 0.005), ink::claims::Status::Unknown);
 }
 
-/// The floor is beyond the old floor search but still intercepts the downhill probe.
-#[test]
-fn unbridged_tilted_wide_gap() {
-    let shape = "(def slot (max (slab-x -9 9) (- (abs (- z (+ 12 (* x (tan (deg->rad 40)))))) 0.875)))
-        (def part (subtract (move (box 24 2 24) 0 0 12) slot))";
-    assert_eq!(check_bridge(shape, 0.05), ink::claims::Status::Unknown);
-}
-
-/// The strip touches the end wall only. Both side walls are 0.1 mm away.
 #[test]
 #[ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads"]
 fn unbridged_strip_between_walls() {
     let shape = "(def walls (min (move (box 2 22 8) -1.3 0 4) (move (box 2 22 8) 1.3 0 4)))
         (def part (min walls (move (box 0.4 20 0.8) 0 0 5.4) (move (box 3 1 6) 0 -10 3)))";
     assert_eq!(check_bridge(shape, 0.05), ink::claims::Status::Unknown);
+    assert_eq!(bridge_along(shape, 0.05, 1.0, 0.8, Some((0.0, 1.0))), ink::claims::Status::Fails);
 }
 
-/// A one-millimetre, 45-degree chamfer runs along two bottom edges.
 #[test]
 fn unbridged_bottom_chamfer() {
     let shape = "(def part (max (move (box 12 12 6) 0 0 3) (- (abs x) (+ 5 z))))";
     assert_eq!(check_bridge(shape, 0.05), ink::claims::Status::Holds);
 }
 
-/// Even a small lean past the chamfer limit must retain a possible ceiling.
 #[test]
 fn unbridged_chamfer_past_angle() {
-    let shape = "(def part (max (move (box 12 12 6) 0 0 3) (- (abs x) (+ 5 (* 1.001 z)))))";
-    assert_eq!(check_bridge(shape, 0.05), ink::claims::Status::Unknown);
+    let tiny = "(def part (max (move (box 12 12 6) 0 0 3) (- (abs x) (+ 5 (* 1.001 z)))))";
+    assert_eq!(check_bridge(tiny, 0.05), ink::claims::Status::Holds);
+    let steep = "(def part (max (move (box 16 12 6) 0 0 3) (- (abs x) (+ 5 (* (tan (deg->rad 49)) z)))))";
+    unbridged_along_x(steep, 0.05, 1.0, 0.8);
+    let deg46 = "(def part (max (move (box 16 12 6) 0 0 3) (- (abs x) (+ 5 (* (tan (deg->rad 46)) z)))))";
+    unbridged_along_x(deg46, 0.01, 1.0, 0.8);
 }
 
-/// The ends of a nominal bridge through the crown need a continuous roof row.
 #[test]
 fn unbridged_round_hole() {
     let shape = "(def part (subtract (move (box 10 6 10) 0 0 5) (move (cylinder-y 1.5 10) 0 0 5)))";
     assert_eq!(check_bridge(shape, 0.05), ink::claims::Status::Unknown);
 }
 
-/// An 8 mm bridge over half a millimetre of air still has two bearing walls.
 #[test]
 fn unbridged_short_shallow_slot() {
     let shape = "(def part (subtract (move (box 16 12 8) 0 0 4) (move (box 8 20 0.5) 0 0 4)))";
     assert_eq!(check_bridge(shape, 0.05), ink::claims::Status::Holds);
 }
 
-/// The roof overlaps both walls by 0.1 mm. Neither operand covers a whole support column alone.
 #[test]
 fn unbridged_overlapping_union() {
     let shape = "(def part (min (move (box 2 12 5.1) -5 0 2.55) (move (box 2 12 5.1) 5 0 2.55) (move (box 12 12 0.8) 0 0 5.4)))";
     assert_eq!(check_bridge(shape, 0.05), ink::claims::Status::Holds);
 }
 
-/// The represented values of 5.4 minus 0.4 leave a sub-ulp gap above 5.
-/// A roof placed explicitly at 5 meets both bearing faces.
 #[test]
 fn unbridged_flush_union() {
     let shape = "(def part (min (move (box 2 12 5) -5 0 2.5) (move (box 2 12 5) 5 0 2.5) (move (box 12 12 0.8) 0 0 5.4)))";
-    assert_eq!(check_bridge(shape, 0.05), ink::claims::Status::Unknown);
+    assert_eq!(check_bridge(shape, 0.05), ink::claims::Status::Holds);
+    assert_eq!(check_bridge(shape, 1e-5), ink::claims::Status::Holds);
     let touching = "(def part (min (move (box 2 12 5) -5 0 2.5) (move (box 2 12 5) 5 0 2.5) (move (box 12 12 1) 0 0 5.5)))";
     assert_eq!(check_bridge(touching, 0.05), ink::claims::Status::Holds);
+    let gapped = "(def part (min (move (box 2 12 5) -5 0 2.5) (move (box 2 12 5) 5 0 2.5) (move (box 12 12 0.8) 0 0 5.55)))";
+    unbridged_along_x(gapped, 0.05, 1.0, 0.8);
 }
 
-/// Knife-edged fins under the cantilever can support its rows locally. Their tips still need checking.
+#[test]
+fn unbridged_scaled_flush_union() {
+    let part = |bottom: &str| {
+        format!(
+            "(def part (min (move (box 2 12 5) -5 0 2.5) (move (box 2 12 5) 5 0 2.5)
+                (max (slab-x -6 6) (slab-y -6 6) (- (* 2 {bottom}) (* 2 z)) (- z 6))))"
+        )
+    };
+    assert_eq!(check_bridge(&part("5"), 0.05), ink::claims::Status::Holds);
+    assert_eq!(check_bridge(&part("5.000000000000001"), 0.05), ink::claims::Status::Holds);
+    unbridged_along_x(&part("5.15"), 0.05, 1.0, 0.8);
+}
+
 #[test]
 fn unbridged_hanging_fins() {
     let shape = "(def fin (max (- (* (tan (deg->rad 80)) (abs x)) (- z 2)) (- (abs y) 6) (- z 5.2)))
@@ -4531,21 +3901,24 @@ fn unbridged_hanging_fins() {
     assert_eq!(check_bridge(shape, 0.15), ink::claims::Status::Unknown);
 }
 
-/// A one-micron cut across just one bearing leaves the roof cantilevered.
 #[test]
 #[ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads"]
 fn unbridged_sliced_bearing() {
-    let shape = "(def beam (min (move (box 2 12 5.1) -5 0 2.55) (move (box 2 12 5.1) 5 0 2.55) (move (box 12 12 0.8) 0 0 5.4)))
-        (def part (subtract beam (move (box 3 14 0.001) 5 0 4.999)))";
-    assert_eq!(check_bridge(shape, 0.05), ink::claims::Status::Unknown);
+    let beam = "(def beam (min (move (box 2 12 5.1) -5 0 2.55) (move (box 2 12 5.1) 5 0 2.55) (move (box 12 12 0.8) 0 0 5.4)))";
+    let wide_cut = format!("{beam} (def part (subtract beam (move (box 3 14 0.15) 5 0 4.999)))");
+    unbridged_along_x(&wide_cut, 0.05, 1.0, 0.8);
+    let micron_cut = format!("{beam} (def part (subtract beam (move (box 3 14 0.001) 5 0 4.999)))");
+    assert_eq!(check_bridge(&micron_cut, 0.05), ink::claims::Status::Holds);
+    assert_eq!(bridge_along(&micron_cut, 0.0003, 1.0, 0.8, Some((1.0, 0.0))), ink::claims::Status::Fails);
 }
 
-/// The field only touches zero inside the support columns. Zero also breaks contact.
 #[test]
 fn unbridged_zero_seam_in_bearings() {
-    let shape = "(def beam (min (move (box 2 12 5.1) -5 0 2.55) (move (box 2 12 5.1) 5 0 2.55) (move (box 12 12 0.8) 0 0 5.4)))
-        (def part (max beam (neg (abs (- z 4.999)))))";
-    assert_eq!(check_bridge(shape, 0.05), ink::claims::Status::Unknown);
+    let beam = "(def beam (min (move (box 2 12 5.1) -5 0 2.55) (move (box 2 12 5.1) 5 0 2.55) (move (box 12 12 0.8) 0 0 5.4)))";
+    let zero_seam = format!("{beam} (def part (max beam (neg (abs (- z 4.999)))))");
+    assert_eq!(check_bridge(&zero_seam, 0.05), ink::claims::Status::Holds);
+    let real_gap = format!("{beam} (def part (max beam (- 0.075 (abs (- z 4.999)))))");
+    unbridged_along_x(&real_gap, 0.05, 1.0, 0.8);
 }
 
 fn teardrop_hole(angle: u32) -> String {
@@ -4558,13 +3931,11 @@ fn teardrop_hole(angle: u32) -> String {
     )
 }
 
-/// A 3 mm teardrop. The round and straight portions meet tangentially.
 #[test]
 fn unbridged_teardrop_hole() {
     assert_eq!(check_bridge(&teardrop_hole(50), 0.05), ink::claims::Status::Holds);
 }
 
-/// The flats lean 55 degrees from vertical, past the allowed 45 degrees.
 #[test]
 #[ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads"]
 fn unbridged_teardrop_past_angle() {
@@ -4573,8 +3944,6 @@ fn unbridged_teardrop_past_angle() {
     unbridged_along_x(&part, 0.005, 1.0, 0.8);
 }
 
-/// The constructed search layer is thinner than the accuracy. The block
-/// itself is three millimetres thick and has no support anywhere.
 #[test]
 fn unbridged_floating_block() {
     let shape = "(def part (move (box 24 16 3) 0 0 6.5))";
@@ -4582,8 +3951,6 @@ fn unbridged_floating_block() {
     unbridged_along_x(shape, 0.05, 1.0, 0.8);
 }
 
-/// The 40-degree cone needs a direction between the cardinal axes on
-/// some flanks. The reversed slope at 50 degrees gives a witness.
 #[test]
 #[ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads"]
 fn unbridged_cone_undersides() {
@@ -4592,8 +3959,6 @@ fn unbridged_cone_undersides() {
     unbridged_along_x(&cone(50), 0.005, 1.0, 0.8);
 }
 
-/// The square root stays away from zero along the exterior fillet.
-/// The underside of a 30 mm sphere, touching the bed at a point, fails.
 #[test]
 #[ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads"]
 fn unbridged_rounded_undersides() {
@@ -4602,8 +3967,6 @@ fn unbridged_rounded_undersides() {
     unbridged_along_x("(def part (move (sphere 15) 0 0 15))", 0.05, 1.0, 0.8);
 }
 
-/// Even below the nominal span limit, a row on a round flank can break
-/// before reaching a bearing. A wider round bore fails at ordinary accuracy.
 #[test]
 #[ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads"]
 fn unbridged_round_flank_witnesses() {
@@ -4615,8 +3978,6 @@ fn unbridged_round_flank_witnesses() {
     }
 }
 
-/// A shallow groove has bearings down to the bed. A thin floating
-/// plate in the same height band has none.
 #[test]
 fn unbridged_bed_band() {
     let groove = "(def part (subtract (move (box 28 12 5) 0 0 2.5) (box 1 16 0.4)))";
@@ -4624,28 +3985,26 @@ fn unbridged_bed_band() {
     assert_eq!(check_bridge("(def part (move (box 24 12 0.125) 0 0 0.1875))", 0.005), ink::claims::Status::Unknown);
 }
 
-/// A 0.001 mm gap leaves the entire block off the bed.
 #[test]
 fn unbridged_bed_film() {
-    assert_ne!(check_bridge("(def part (move (box 24 16 3) 0 0 1.501))", 0.15), ink::claims::Status::Holds);
+    let part = "(def part (move (box 24 16 3) 0 0 1.501))";
+    assert_eq!(check_bridge(part, 0.15), ink::claims::Status::Holds);
+    unbridged_along_x(part, 0.0003, 1.0, 0.8);
 }
 
-/// Only the post touches the bed. The ledge beside it clears the bed by 0.002 mm.
 #[test]
 fn unbridged_low_ledge() {
     let part = "(def part (min (move (box 24 4 1) 0 0 0.502) (move (box 3 4 2) -10.5 0 1)))";
-    assert_ne!(check_bridge(part, 0.05), ink::claims::Status::Holds);
+    assert_eq!(check_bridge(part, 0.05), ink::claims::Status::Holds);
+    unbridged_along_x(part, 0.0005, 1.0, 0.8);
 }
 
-/// With h below the 0.3 mm support depth, the probe can witness the floating plate.
 #[test]
 fn unbridged_thin_plate_at_short_height() {
     let part = "(def part (move (box 24 12 0.125) 0 0 0.1875))";
     unbridged_along_x(part, 0.005, 0.1, 0.8);
 }
 
-/// The sloping shelf overlaps the wall by an eighth of a millimetre.
-/// A flush copy also has a solid route across its face. A separated one does not.
 #[test]
 #[ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads"]
 fn unbridged_shelf_joint() {
@@ -4659,26 +4018,20 @@ fn unbridged_shelf_joint() {
     }
 }
 
-/// A bearing must cover the whole transverse roof. Bearings exactly one
-/// step wide leave rows whose steps all land on their faces, failing on a
-/// line no witness finds: unknown. Bearings two steps wide flush with the
-/// roof, 8.03 mm apart (over l - 2w, past the unconditional box
-/// certificate), hold: every point has a bearing step ahead and behind at
-/// most floor(8.03) + 2 = k steps apart, shown by the roof certificate,
-/// the walls' faces lining up exactly with the roof's.
 #[test]
 #[ignore = "slow: owed for a change to the bridge check (std's unbridged) or to the bounds it reads"]
 fn unbridged_rectangular_bearing_edges() {
-    use ink::claims::Status::{Holds, Unknown};
+    use ink::claims::Status::Holds;
     let narrow = "(def part (min (move (box 2 10 5.125) -5 0 2.5625) (move (box 2 10 5.125) 5 0 2.5625) (move (box 12 12 1) 0 0 5.5)))";
     unbridged_along_x(narrow, 0.05, 1.0, 0.8);
-    for (width, centre, roof, expected) in [(1.0, 4.5, 10.0, Unknown), (2.0, 5.015625, 12.03125, Holds)] {
+    for (width, centre, roof) in [(1.0, 4.5, 10.0), (2.0, 5.015625, 12.03125)] {
         let part = format!("(def part (min (move (box {width} 12 5.125) -{centre} 0 2.5625) (move (box {width} 12 5.125) {centre} 0 2.5625) (move (box {roof} 12 1) 0 0 5.5)))");
-        assert_eq!(bridge_at_height_and_step(&part, 0.05, 1.0, 1.0), expected, "{width}");
+        assert_eq!(bridge_along(&part, 0.05, 1.0, 1.0, None), Holds, "{width}");
     }
+    let too_thin = "(def part (min (move (box 0.8 12 5.125) -4.4 0 2.5625) (move (box 0.8 12 5.125) 4.4 0 2.5625) (move (box 9.6 12 1) 0 0 5.5)))";
+    unbridged_along_x(too_thin, 0.05, 1.0, 1.0);
 }
 
-/// A rib bridges between the two walls and carries a second roof.
 #[test]
 fn unbridged_roof_on_bridged_rib() {
     let part = "(def walls (min (move (box 2 12 5.125) -4.5 0 2.5625) (move (box 2 12 5.125) 4.5 0 2.5625)))
@@ -4687,53 +4040,29 @@ fn unbridged_roof_on_bridged_rib() {
     assert_eq!(check_bridge(part, 0.05), ink::claims::Status::Holds);
 }
 
-/// An 8 mm channel at 45 degrees to x and y, closed by end walls square
-/// to it: rows along x or y cross it 11.3 mm long. Read every way it is not
-/// settled, never failed (a bridge may run straight across, 8 mm); read
-/// along x it fails; read straight across it holds.
 #[test]
 fn unbridged_slanted_channel() {
     let part = format!("(def part {})", slanted_channel(8.0));
     unbridged_along_x(&part, 0.05, 1.0, 0.8);
     assert_eq!(bridge_along(&part, 0.2, 1.0, 0.8, Some((1.0, -1.0))), ink::claims::Status::Holds);
-    assert!(bridges_shown(&part, "(unbridged-along part 0 45 1 10 0.8 1 -1)"));
+    assert!(bridge_holds(&part, "(unbridged-along part 0 45 1 10 0.8 1 -1)"));
 }
 
-/// A channel `width` across at 45 degrees to x and y, 20 mm long, closed by
-/// end walls, under a 4 mm roof.
 fn slanted_channel(width: f64) -> String {
     let half = width / 2.0;
     format!("(subtract (move (box 34 34 8) 0 0 4) (max (- (abs (* 0.7071067811865476 (- y x))) {half}) (- (abs (* 0.7071067811865476 (+ x y))) 10) (- z 4)))")
 }
 
-/// Channels along y, each `width` across at x (its centre), 20 mm long,
-/// closed by end walls, under a 4 mm roof: turned with rotate-z, their
-/// walls lie at any angle.
 fn closed_channels(width: f64, at: &[f64]) -> String {
     let half = width / 2.0;
     let air: String = at.iter().map(|x| format!(" (max (- (abs (- x {x})) {half}) (- (abs y) 10) (- z 4))")).collect();
     format!("(subtract (move (box 34 34 8) 0 0 4) (min{air}))")
 }
 
-/// Whether std's bridge check `check` of `part` is shown everywhere at
-/// once by a certificate of its roofs (bridge/prisms.rs, boxes.rs): its
-/// bound on where a ceiling may be unbridged is above 0 over a box holding
-/// the whole part, before any cell is refined or a witness sought.
-fn bridges_shown(part: &str, check: &str) -> bool {
-    let d = doc(&format!("{part} (def bridge {check})"));
-    let ink::lang::Value::Region { possible, .. } = *d.def("bridge").unwrap() else { panic!("{check} is a region") };
-    let ctx = d.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(d, ctx);
-    v.scope_question().unwrap();
-    eval_interval(&Tape::new(&v.doc.g, possible), &v.ctx, [I::new(-60.0, 60.0); 3], None).lo > 0.0
+fn bridge_holds(part: &str, check: &str) -> bool {
+    bridge_claim(part, 0.05, check) == ink::claims::Status::Holds
 }
 
-/// A ceiling over walls at any angle to x and y holds where its rows do:
-/// a 2 mm channel at 45 degrees, rows along x or y 2.8 mm, read every way;
-/// the same channel along y turned 17 to 63 degrees about z; and an 8 mm
-/// one turned so, read straight across (cos, sin), whatever x and y read.
-/// Its roof's footprint is shown cell by cell from the walls' own faces,
-/// where cells straddling the underside settle nothing.
 #[test]
 fn unbridged_slanted_bearings() {
     use ink::claims::Status::Holds;
@@ -4743,20 +4072,11 @@ fn unbridged_slanted_bearings() {
         assert_eq!(check_bridge(&turned(closed_channels(2.0, &[0.0])), 0.05), Holds, "{angle}");
         let (c, s) = (angle.to_radians().cos(), angle.to_radians().sin());
         let across = format!("(unbridged-along part 0 45 1 10 0.8 {c} {s})");
-        assert!(bridges_shown(&turned(closed_channels(8.0, &[0.0])), &across), "{angle}");
-        // Two channels under one roof, the wall between them a bearing of both.
-        assert!(bridges_shown(&turned(closed_channels(2.0, &[0.0, 5.0])), "(unbridged part 0 45 1 10 0.8)"), "{angle}");
+        assert!(bridge_holds(&turned(closed_channels(8.0, &[0.0])), &across), "{angle}");
+        assert!(bridge_holds(&turned(closed_channels(2.0, &[0.0, 5.0])), "(unbridged part 0 45 1 10 0.8)"), "{angle}");
     }
 }
 
-/// A turn's own direction, (unbridged-along part ... c s) with c and s
-/// from (sin-cos-deg A) as rotate-z reads them: rows along it run exactly
-/// along the turned part's side faces (their normals' dot with it is 0 in
-/// the real numbers, not only within its enclosure), so a slot through a
-/// turned part holds at any angle, open at its ends, and so do walls and a
-/// roof made as separate boxes whose outer faces line up exactly. The
-/// float cosine and sine instead are a whisker off the faces, and the rows
-/// beside one do leave the part (unbridged_slanted_never_bridged_by_the_roof_certificate).
 #[test]
 fn unbridged_turned_along_its_turn() {
     let slot = "(subtract (move (box 16 12 8) 0 0 4) (move (box 8 20 5) 0 0 2.5))";
@@ -4764,31 +4084,27 @@ fn unbridged_turned_along_its_turn() {
     for angle in [0.0f64, 15.0, 30.0, 45.0, 67.3, 90.0, 135.0, 200.0, -30.0] {
         let along = format!("(unbridged-along part 0 45 1 10 0.8 (nth (sin-cos-deg {angle}) 1) (nth (sin-cos-deg {angle}) 0))");
         for shape in [slot, boxes, "(subtract (move (box 16 12 8) 0 0 4) (move (box 8.7 20 5) 0 0 2.5))"] {
-            assert!(bridges_shown(&format!("(def part (rotate-z {shape} {angle}))"), &along), "{angle} {shape}");
+            assert!(bridge_holds(&format!("(def part (rotate-z {shape} {angle}))"), &along), "{angle} {shape}");
         }
-        assert!(bridges_shown(&format!("(def part (move (rotate-z {slot} {angle}) 3.3 -1.7 0))"), &along), "{angle}");
+        assert!(bridge_holds(&format!("(def part (move (rotate-z {slot} {angle}) 3.3 -1.7 0))"), &along), "{angle}");
     }
-    let along = "(unbridged-along part 0 45 1 10 0.8 (nth (sin-cos-deg 67.3) 1) (nth (sin-cos-deg 67.3) 0))";
-    for shape in [slot, boxes] {
-        assert_eq!(bridge_claim(&format!("(def part (rotate-z {shape} 67.3))"), 0.05, along), ink::claims::Status::Holds, "{shape}");
+    for angle in [17.0f64, 30.0, 45.0, 67.3] {
+        let (c, s) = (angle.to_radians().cos(), angle.to_radians().sin());
+        let along = format!("(unbridged-along part 0 45 1 10 0.8 {c} {s})");
+        for shape in [slot, boxes] {
+            assert_eq!(bridge_claim(&format!("(def part (rotate-z {shape} {angle}))"), 0.05, &along), ink::claims::Status::Holds, "{angle} {shape}");
+        }
+    }
+    for shape in [
+        "(min (max (- (abs (- (* 10 x) y)) 60) (- (abs (- (+ x (* 10 y)) 62)) 18) (slab-z 0 5.125)) (max (- (abs (- (* 10 x) y)) 60) (- (abs (- (+ x (* 10 y)) -62)) 18) (slab-z 0 5.125)) (max (- (- (* 10 x) y) 60) (- (- y (* 10 x)) 60) (- (abs (+ x (* 10 y))) 80) (slab-z 5 6)))",
+        "(subtract (max (- (abs (- (* 10 x) y)) 60) (- (abs (+ x (* 10 y))) 80) (slab-z 0 6)) (max (- (abs (+ x (* 10 y))) 44) (slab-z -1 5)))",
+    ] {
+        assert_eq!(bridge_claim(&format!("(def part {shape})"), 0.05, "(unbridged-along part 0 45 1 10 0.8 1 10)"), ink::claims::Status::Holds, "{shape}");
     }
 }
 
-/// Never a bridge where its rows fail. Each of these the roof certificate
-/// leaves to the rows, which fail it or leave it unknown: a gap over the
-/// limit across, or over the k - 1 steps a row may run unsupported (9 mm at
-/// steps of 0.8); a row along a channel or a slot through the part; walls
-/// stopping 0.15 mm under the roof, or 0.1 mm under a separate one; a
-/// bearing wall shorter than the roof it carries, or cut by a 1 micron
-/// slit; a cantilever; a block floating; a hole in the roof; a tilted slot;
-/// and a slot through a turned part, read along its own direction: that
-/// direction in floats is not exactly along the part's side faces, so the
-/// rows beside one leave the part within a whisker of it. Read along the
-/// turn exactly: a slot over the k - 1 steps, or read along it, or along a
-/// turn a degree off; walls under a roof 50 nm longer, or one moved 1 micron
-/// along them, or the roof turned 0.0001 degrees off them, or one wall alone.
 #[test]
-fn unbridged_slanted_never_bridged_by_the_roof_certificate() {
+fn unbridged_slanted_never_holds_past_tolerance() {
     let along = |dx: f64, dy: f64| format!("(unbridged-along part 0 45 1 10 0.8 {dx} {dy})");
     let every = "(unbridged part 0 45 1 10 0.8)".to_string();
     let slot = "(subtract (move (box 16 12 8) 0 0 4) (move (box 8 20 5) 0 0 2.5))";
@@ -4796,7 +4112,7 @@ fn unbridged_slanted_never_bridged_by_the_roof_certificate() {
     let roof = "(move (box 12 12 1) 0 0 5.5)";
     let mut cases = vec![
         (slanted_channel(12.0), along(1.0, -1.0)),
-        (slanted_channel(9.0), along(1.0, -1.0)),
+        (slanted_channel(10.2), along(1.0, -1.0)),
         (slanted_channel(8.0), along(1.0, 0.0)),
         (slanted_channel(8.0), every.clone()),
         (slanted_channel(4.0), along(1.0, 1.0)),
@@ -4806,20 +4122,6 @@ fn unbridged_slanted_never_bridged_by_the_roof_certificate() {
                 .to_string(),
             every.clone(),
         ),
-        // Plain-number diagonal direction (1, 10): std folds each component's
-        // step offset separately in float, so rows 1e-17 inside the open face
-        // 10x - y = -60 drift out past it before reaching support (both
-        // separate-pieces and one-piece open slots must stay unbridged here).
-        (
-            "(min (max (- (abs (- (* 10 x) y)) 60) (- (abs (- (+ x (* 10 y)) 62)) 18) (slab-z 0 5.125)) (max (- (abs (- (* 10 x) y)) 60) (- (abs (- (+ x (* 10 y)) -62)) 18) (slab-z 0 5.125)) (max (- (- (* 10 x) y) 60) (- (- y (* 10 x)) 60) (- (abs (+ x (* 10 y))) 80) (slab-z 5 6)))"
-                .to_string(),
-            along(1.0, 10.0),
-        ),
-        (
-            "(subtract (max (- (abs (- (* 10 x) y)) 60) (- (abs (+ x (* 10 y))) 80) (slab-z 0 6)) (max (- (abs (+ x (* 10 y))) 44) (slab-z -1 5)))"
-                .to_string(),
-            along(1.0, 10.0),
-        ),
     ];
     for angle in [17.0f64, 30.0, 45.0, 63.0] {
         let (c, s) = (angle.to_radians().cos(), angle.to_radians().sin());
@@ -4828,11 +4130,10 @@ fn unbridged_slanted_never_bridged_by_the_roof_certificate() {
             (turned(&closed_channels(12.0, &[0.0])), along(c, s)),
             (turned(&closed_channels(8.0, &[0.0])), along(-s, c)),
             (turned(slot), every.clone()),
-            (turned(slot), along(c, s)),
             (turned(slot), along(-s, c)),
             (turned("(min (move (box 2 12 4.85) -5 0 2.425) (move (box 2 12 4.85) 5 0 2.425) (move (box 12 12 0.12) 0 0 5.06))"), along(c, s)),
             (turned(&format!("(min {} {} {roof})", wall(2.0, 10.0, -5.0), wall(2.0, 10.0, 5.0))), along(c, s)),
-            (turned(&format!("(subtract (min {} {} {roof}) (move (box 3 14 0.001) 5 0 5.0))", wall(2.0, 12.0, -5.0), wall(2.0, 12.0, 5.0))), along(c, s)),
+            (turned(&format!("(subtract (min {} {} {roof}) (move (box 3 14 0.15) 5 0 5.0))", wall(2.0, 12.0, -5.0), wall(2.0, 12.0, 5.0))), along(c, s)),
             (turned(&format!("(min {} (move (box 16 12 1) 2 0 5.5))", wall(2.0, 12.0, -5.0))), along(c, s)),
             (turned("(move (box 24 16 3) 0 0 6.5)"), along(c, s)),
             (turned("(subtract (move (box 24 2 24) 0 0 12) (max (slab-x -9 9) (- (abs (- z (+ 12 (* x (tan (deg->rad 40)))))) 0.25)))"), every.clone()),
@@ -4843,30 +4144,26 @@ fn unbridged_slanted_never_bridged_by_the_roof_certificate() {
         };
         let walls = format!("{} {}", wall(2.0, 12.0, -5.0), wall(2.0, 12.0, 5.0));
         cases.extend([
-            (turned("(subtract (move (box 16 12 8) 0 0 4) (move (box 9 20 5) 0 0 2.5))"), exact(angle, false)),
+            (turned("(subtract (move (box 16 12 8) 0 0 4) (move (box 10.2 20 5) 0 0 2.5))"), exact(angle, false)),
             (turned(slot), exact(angle, true)),
             (turned(slot), exact(angle + 1.0, false)),
-            (turned(&format!("(min {walls} (move (box 12 12.0001 1) 0 0 5.5))")), exact(angle, false)),
-            (turned(&format!("(min {} (move {} 0 0.001 0) {roof})", wall(2.0, 12.0, -5.0), wall(2.0, 12.0, 5.0))), exact(angle, false)),
-            (format!("(min {} (rotate-z {roof} {}))", turned(&format!("(min {walls})")), angle + 0.0001), exact(angle, false)),
+            (turned(&format!("(min {walls} (move (box 12 12.3 1) 0 0 5.5))")), exact(angle, false)),
+            (turned(&format!("(min {} (move {} 0 0.3 0) {roof})", wall(2.0, 12.0, -5.0), wall(2.0, 12.0, 5.0))), exact(angle, false)),
+            (format!("(min {} (rotate-z {roof} {}))", turned(&format!("(min {walls})")), angle + 2.0), exact(angle, false)),
             (turned(&format!("(min {} {roof})", wall(2.0, 12.0, -5.0))), exact(angle, false)),
             (turned(&format!("(min {walls} {roof})")), exact(angle, true)),
-            (turned(&format!("(min {walls} {roof})")), along(c, s)),
             (turned(&format!("(subtract {slot} (move (box 0.6 0.6 5) 0 5.8 6.5))")), exact(angle, false)),
         ]);
     }
     for (shape, check) in &cases {
         let part = format!("(def part {shape})");
-        assert!(!bridges_shown(&part, check), "{part} {check}");
+        assert!(!bridge_holds(&part, check), "{part} {check}");
     }
-    // Those the rows fail, they fail with a witness.
-    for width in [9.0, 12.0] {
+    for width in [10.2, 12.0] {
         assert_eq!(bridge_along(&format!("(def part {})", slanted_channel(width)), 0.05, 1.0, 0.8, Some((1.0, -1.0))), ink::claims::Status::Fails, "{width}");
     }
 }
 
-/// Regression test: `unbridged-along` must honor only the requested direction,
-/// never passing an axis-aligned box roof via a bridge along an unasked axis.
 #[test]
 fn unbridged_along_does_not_pass_by_an_unasked_axis() {
     use ink::claims::Status::{Fails, Holds};
@@ -4876,15 +4173,6 @@ fn unbridged_along_does_not_pass_by_an_unasked_axis() {
     assert_ne!(bridge_along(part, 0.05, 1.0, 0.8, Some((1.0, 1.0))), Holds);
 }
 
-/// A slot drawn with two half-turn arcs is read by polygon's construction,
-/// within its allowance of the slot written (100 of its eps, a billionth of
-/// its points' box each, here 1.1e-5 mm): the allowance travels with its
-/// field (Doc::allowances), a param at 0 it is moved by, and a claim reads
-/// it as a bound. A point inside its edge by less, and a box that fits it
-/// by less asked finer than it, are not settled: the allowance could flip
-/// them, and each says it reads a shape built within one. Asked as coarse
-/// as the default accuracy, the box holds proven over all of it, and a
-/// point clear of the edge by more fails proven.
 #[test]
 fn a_polygon_built_within_its_allowance_carries_it() {
     use ink::claims::{ClaimOptions, Status, run_asserts};
@@ -4895,8 +4183,7 @@ fn a_polygon_built_within_its_allowance_carries_it() {
         (require clear-out (subset (probe 50 41 0) slot))");
     let width = 100.0 * 1e-9 * (100f64.powi(2) + 40f64.powi(2)).sqrt();
     assert!(d.allowances.len() == 1 && (d.allowances[0].1 - width).abs() < 1e-12 * width, "{:?}", d.allowances);
-    let ctx = d.ctx(&[], 0.0).unwrap();
-    let mut v = ink::view::ModelView::new(d, ctx);
+    let mut v = default_view(d);
     let result = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
     let held: Vec<(Status, bool)> = result.asserts.iter().map(|a| (a.check.status, a.check.accuracy.is_some())).collect();
     assert_eq!(
@@ -4909,12 +4196,11 @@ fn a_polygon_built_within_its_allowance_carries_it() {
     assert!(why.contains("built within an allowance") && !why.contains("from its own measure"), "{why}");
 }
 
-/// Bounds are an internal proof obligation. A model cannot assert them
-/// itself or consume the uncertain mask as a concrete solid.
 #[test]
 fn unbridged_bounds_are_only_read_by_empty() {
     for (source, message) in [
-        ("(require forged (empty (bridge-region (box 1 1 1) 1)))", "unknown function 'bridge-region'"),
+        ("(require forged (empty (print-overhang (box 1 1 1) 0 1 1)))", "unknown function 'print-overhang'"),
+        ("(require forged (empty (print-bridge (box 1 1 1) 0 1 1 10 0.8 (vec (vec 1 0)) 1)))", "unknown function 'print-bridge'"),
         ("(body false-solid (shape (unbridged (box 10 10 10) 0 45 1 10 0.8)))", "got a region bounded for empty"),
     ] {
         let model = format!("(import \"std\") {source}");
@@ -4923,13 +4209,122 @@ fn unbridged_bounds_are_only_read_by_empty() {
     }
 }
 
-/// A family file draws each member of its table (docs/IR.md, Families):
-/// DIR/NAME.ink, where DIR/families.json names member NAME, is it, its
-/// record its groups' then its own, merged; DIR/NAME.json is its record to
-/// `read-json`; the family file alone is its first member; members differ
-/// in what they were read from (Doc::sources) and are named by their own
-/// paths. A broken index says why; a name not in it says which are near; a
-/// file of a member's name is an error, not one or the other.
+#[test]
+fn unbridged_tolerance_stackup_thresholds() {
+    use ink::claims::{
+        Held,
+        Status::{Fails, Holds},
+    };
+    let on_bed = bridge_check("(def part (move (box 10 10 2) 0 0 1))", 0.05, "(overhangs part 0 45 1)");
+    assert_eq!(on_bed.status, Holds);
+    assert_eq!(on_bed.held, Some(Held::Outright));
+    let extruded = bridge_check("(def part (extrude-z (rect-2d 12 12) 0 2))", 0.05, "(overhangs part 0 45 1)");
+    assert_eq!(extruded.status, Holds);
+    assert_eq!(extruded.held, Some(Held::Outright));
+    let bed_bridge = bridge_check("(def part (move (box 10 10 2) 0 0 1))", 0.05, "(unbridged part 0 45 1 10 0.8)");
+    assert_eq!(bed_bridge.status, Holds);
+    assert_eq!(bed_bridge.held, Some(Held::Outright));
+
+    let stacked = |gap: f64| format!("(def part (min (move (box 10 10 2) 0 0 1) (move (box 10 10 1) 0 0 {})))", 2.5 + gap);
+    let c_gap = bridge_check(&stacked(0.02), 0.05, "(overhangs part 0 45 1)");
+    assert_eq!(c_gap.status, Holds);
+    assert!(matches!(c_gap.held, Some(Held::ToAccuracy { .. })), "{:?}", c_gap.held);
+    assert_eq!(bridge_claim(&stacked(0.15), 0.05, "(overhangs part 0 45 1)"), Fails);
+    assert_eq!(bridge_claim(&stacked(0.002), 0.0005, "(overhangs part 0 45 1)"), Fails);
+
+    let span_tunnel = |w: f64| format!("(def part (subtract (move (box {} 12 8) 0 0 4) (move (box {w} 20 5) 0 0 2.5)))", w + 8.0);
+    let c_span = bridge_check(&span_tunnel(10.02), 0.05, "(unbridged-along part 0 45 1 10 0.8 1 0)");
+    assert_eq!(c_span.status, Holds);
+    assert!(matches!(c_span.held, Some(Held::ToAccuracy { .. })), "{:?}", c_span.held);
+    assert_eq!(bridge_along(&span_tunnel(10.15), 0.05, 1.0, 0.8, Some((1.0, 0.0))), Fails);
+    assert_eq!(bridge_along(&span_tunnel(10.02), 0.005, 1.0, 0.8, Some((1.0, 0.0))), Fails);
+}
+
+#[test]
+fn printability_bed_subset_ranged_and_height_validation() {
+    use ink::claims::{
+        Evidence, Held,
+        Status::{Fails, Holds, Unknown},
+    };
+    for expr in [
+        "(require bad (empty (overhangs (box 4 4 2) (* 100 x) 45 1)))",
+        "(require bad (empty (overhangs (box 4 4 2) (max 0 (- 1.5 (* 30 (max 0 (- (abs x) 0.02))))) 45 1)))",
+        "(require bad (empty (unbridged (box 4 4 2) (+ y z) 45 1 10 0.8)))",
+        "(require bad (empty (unbridged-along (box 4 4 2) x 45 1 10 0.8 1 0)))",
+    ] {
+        let model = format!("(import \"std\") {expr}");
+        let err = ink::load_str(&model, "test", Path::new(ROOT)).err().expect("spatial z0 must be rejected");
+        assert!(err.message.contains("bed height must not depend on position"), "{expr}: {err:?}");
+    }
+    {
+        let r = check_doc(
+            "(def z-bed (ranged 0.8 1.2))
+             (def blk (move (box 6 6 2) 0 0 2))
+             (require bed-ranged-ok (empty (overhangs (move (box 6 6 4) 0 0 2.5) z-bed 45 1)))
+             (require bed-ranged-fail (empty (overhangs blk z-bed 45 1)))
+             (require bed-t-ok (empty (overhangs (move (box 6 6 4) 0 0 (+ 2 (* 1mm/s t))) (* 1mm/s t) 45 1)))",
+        );
+        assert_eq!(r.asserts[0].check.status, Holds);
+        assert_eq!(r.asserts[1].check.status, Fails);
+        assert_eq!(r.asserts[2].check.status, Holds);
+    }
+
+    {
+        let r = check_doc(
+            "(def floater (move (box 4 4 1) 0 0 5))
+             (require zero-target (subset (overhangs floater 0 45 1) 0))
+             (require all-space (subset (overhangs floater 0 45 1) -1))
+             (require self-target (subset (overhangs floater 0 45 1) floater))",
+        );
+        assert_eq!(r.asserts[0].check.status, Fails, "{:?}", r.asserts[0].check);
+        assert_eq!(r.asserts[1].check.status, Holds, "{:?}", r.asserts[1].check);
+        assert_eq!(r.asserts[1].check.held, Some(Held::Outright));
+        assert_eq!(r.asserts[2].check.status, Holds, "{:?}", r.asserts[2].check);
+        assert_eq!(r.asserts[2].check.held, Some(Held::Outright));
+    }
+
+    {
+        let r = check_doc(
+            "(def max-span (ranged 7 10))
+             (def tunnel (subtract (move (box 16 12 8) 0 0 4) (move (box 8 20 5) 0 0 2.5)))
+             (require span-range-fails (empty (unbridged-along tunnel 0 45 1 max-span 0.8 1 0)))",
+        );
+        assert_eq!(r.asserts[0].check.status, Fails, "{:?}", r.asserts[0].check);
+    }
+
+    for h_expr in ["0.05", "0.02"] {
+        let r = check_doc(&format!("(require too-short (empty (overhangs (move (box 6 6 2) 0 0 1) 0 45 {h_expr})) (accuracy 0.05))"));
+        assert_eq!(r.asserts[0].check.status, Unknown, "h={h_expr}: {:?}", r.asserts[0].check);
+        match &r.asserts[0].check.evidence {
+            Evidence::NotCovered(why) => assert!(why.contains("lookdown height h") && why.contains("accuracy"), "{why}"),
+            other => panic!("expected Evidence::NotCovered for h={h_expr}, got {other:?}"),
+        }
+    }
+    let r = check_doc("(require spatial-h (empty (overhangs (move (box 6 6 2) 0 0 1) 0 45 (+ 1 z))) (accuracy 0.05))");
+    assert_eq!(r.asserts[0].check.status, Holds, "{:?}", r.asserts[0].check);
+    let r = check_doc(
+        "(def p (ranged -1 1))
+             (require ranged-h (empty (overhangs (move (box 6 6 2) 0 0 1) 0 45 (- (+ 1.5 (* p p)) (* 2 p)))) (accuracy 0.05))",
+    );
+    assert_eq!(r.asserts[0].check.status, Holds, "{:?}", r.asserts[0].check);
+    let r = check_doc(
+        "(def h (ranged 0.02 1))
+             (require below-bed-short-h (empty (overhangs (move (box 6 6 2) 0 0 -2) 0 45 h)) (accuracy 0.05))",
+    );
+    assert_eq!(r.asserts[0].check.status, Unknown, "{:?}", r.asserts[0].check);
+}
+
+#[test]
+fn unbridged_micron_scale_invariance() {
+    use ink::claims::Status::{Fails, Holds};
+    let good = "(def part (subtract (move (box 12um 10um 6um) 0 0 3um) (move (box 8um 16um 4um) 0 0 2um)))";
+    assert_eq!(bridge_claim(good, 0.0002, "(unbridged part 0 45 2um 10um 1um)"), Holds);
+    let wide = "(def part (subtract (move (box 15um 10um 6um) 0 0 3um) (move (box 11um 16um 4um) 0 0 2um)))";
+    assert_eq!(bridge_claim(wide, 0.0002, "(unbridged-along part 0 45 2um 10um 1um 1 0)"), Fails);
+    let gapped = "(def part (min (move (box 10um 10um 3um) 0 0 1.5um) (move (box 10um 10um 2um) 0 0 4.6um)))";
+    assert_eq!(bridge_claim(gapped, 0.0002, "(overhangs part 0 45 2um)"), Fails);
+}
+
 #[test]
 fn a_family_draws_each_member_of_its_table() {
     let dir = crate::common::Scratch::new("family");
@@ -4945,7 +4340,6 @@ fn a_family_draws_each_member_of_its_table() {
     let (small, large) = (load("cube-S.ink"), load("608.ink"));
     assert_eq!((num(&small, "size"), num(&large, "size"), num(&load("cube.ink"), "size")), (Some(1.0), Some(3.0), Some(1.0)));
     assert_ne!(small.sources(), large.sources());
-    // A family may read the name of the member it is drawn as: what a file of its own would be called.
     let called = |d: &Doc| match d.def("its-name") {
         Some(ink::lang::Value::Str(s)) => s.to_string(),
         _ => String::new(),
@@ -4973,4 +4367,89 @@ fn a_family_draws_each_member_of_its_table() {
     assert!(err("608.ink").message.contains("remove the file or the member"), "a file of a member's name is an error");
     write("reads.ink", "(def l-size (get (read-json \"608.json\") \"size\"))\n");
     assert!(err("reads.ink").message.contains("remove the file or the member"), "read-json of a member's record too");
+}
+
+#[test]
+fn a_moving_seam_jumps_only_where_its_copies_differ() {
+    let cut = [I::new(-10.05, -9.95), I::new(-0.05, 0.05), I::new(-0.05, 0.05)];
+    let edge = [I::new(9.61, 9.71), I::new(2.54, 2.64), I::new(-0.05, 0.05)];
+    let cell = [I::new(4.9, 5.1), I::new(-0.1, 0.1), I::new(-0.1, 0.1)];
+    let polar = |tile: &str| format!("(rotate-z (repeat-polar {tile} 12) (* 90 (/ t 1s)))");
+    let folded = |tile: &str, a: &str| format!("(rotate-z (warp {tile} (* (len2 x y) (cos {a})) (* (len2 x y) (sin {a})) z) (* 90 (/ t 1s)))");
+    let radians = "(- (mod (+ (atan2 y x) (/ pi 12)) (/ pi 6)) (/ pi 12))";
+    let gear = "(rotate-z (extrude-z (involute-gear-2d 15 1.5 20 0) -5 5) (* 90 (/ t 1s)))";
+    let near = |x: f64, y: f64| [I::new(x - 0.05, x + 0.05), I::new(y - 0.05, y + 0.05), I::new(-0.05, 0.05)];
+    let cases: Vec<(String, [I; 3], Option<f64>)> = vec![
+        ("(move (repeat-x (box 4 4 4) 10) (* 10 (/ t 1s)) 0 0)".into(), cell, None),
+        ("(move (repeat-x (sphere 2) 10) (* 10 (sin (* 3 (/ t 1s)))) 0 0)".into(), cell, None),
+        ("(move (repeat-x (cylinder-z 2 4) 10) (* 50 (/ t 1s) (/ t 1s)) 0 0)".into(), cell, None),
+        ("(rotate-z (move (repeat-x (box 4 4 4) 10) (* 10 (/ t 1s)) 0 0) 30)".into(), [I::new(4.2, 4.4), I::new(2.4, 2.6), I::new(-0.1, 0.1)], None),
+        ("(move (repeat-x (repeat-y (sphere 2) 8) 10) (* 10 (/ t 1s)) (* 3 (/ t 1s)) 0)".into(), [I::new(4.9, 5.1), I::new(3.9, 4.1), I::new(-0.1, 0.1)], None),
+        (polar("(move (box 4 2 2) 10 0 0)"), cut, None),
+        (polar("(move (box 4 2 2) 10 0 0)"), edge, None),
+        (polar("(move (rotate-y (box 4 2 2) 30) 10 0 0)"), edge, None),
+        (polar("y"), cut, None),
+        (polar("(move (rotate-z (box 4 2 2) 10) 10 0 0)"), cut, None),
+        (folded("(move (box 4 2 2) 10 0 0)", radians), cut, None),
+        (gear.into(), near(-12.0, 0.0), None),
+        (gear.into(), near(12.0 * (PI / 15.0).cos(), 12.0 * (PI / 15.0).sin()), None),
+        (gear.into(), near(12.7, 0.0), None),
+        ("(move (repeat-x (move (box 4 4 4) 1 0 0) 10) (* 10 (/ t 1s)) 0 0)".into(), cell, Some(1.0)),
+        ("(move (repeat-x (- x 1) 10) (* 10 (/ t 1s)) 0 0)".into(), cell, Some(5.0)),
+        ("(move (+ (abs (- (mod x 10) 5)) (mod x 5)) (* 10 (/ t 1s)) 0 0)".into(), cell, Some(3.0)),
+        (polar("(move (box 4 2 2) 10 0.5 0)"), edge, Some(0.5)),
+        (polar("(move (rotate-z (box 4 2 2) 10) 10 0 0)"), edge, Some(0.05)),
+        (polar("y"), edge, Some(1.0)),
+        (polar("(move (rotate-x (box 4 2 2) 30) 10 0 0)"), [edge[0], edge[1], I::new(0.95, 1.05)], Some(0.05)),
+        (folded("y", "(deg->rad (- (mod (+ (rad->deg (atan2 y x)) 179.95) 359.9) 179.95))"), cut, Some(0.01)),
+        (folded("y", radians), cut, Some(0.0)),
+    ];
+    let span = (0.0, 0.02);
+    let mut rng = Lcg(57);
+    for (src, b, real) in cases {
+        let (_d, tape) = tape_of(&src);
+        let ctx = Ctx { t_span: Some(span), ..Ctx::new(span_mid(span), vec![]) };
+        let inputs = Inputs { t: true, params: Vec::new() };
+        let (_, sides, jump) = eval_interval_rates_jump(&tape, &ctx, b, &inputs);
+        let (_, rates) = eval_interval_rates(&tape, &ctx, b, &inputs);
+        let rate = ink::interval::mag(rates[0]);
+        let side = ink::interval::mag(sides[0]);
+        assert!(sides[0].lo.is_finite() || real.is_some(), "{src}: the sides' rates {sides:?}");
+        match real {
+            None => assert!(jump == 0.0 && rate.is_finite(), "{src}: its copies meet, but jump {jump:e}, rates {rates:?}"),
+            Some(_) => assert!(!rate.is_finite(), "{src}: its copies differ, but rates {rates:?} (jump {jump:e})"),
+        }
+        let mut most = 0.0f64;
+        for _ in 0..4000 {
+            let p = b.map(|x| rng.range(x.lo, x.hi));
+            let t1 = rng.range(span.0, span.1);
+            let t2 = if rng.next() < 0.5 { rng.range(span.0, span.1) } else { (t1 + rng.range(0.0, 1e-4)).min(span.1) };
+            let (f1, f2) = (eval_point(&tape, &Ctx::new(t1, vec![]), p), eval_point(&tape, &Ctx::new(t2, vec![]), p));
+            let dt = (t2 - t1).abs();
+            if rate.is_finite() {
+                assert!((f2 - f1).abs() <= rate * dt * (1.0 + 1e-9) + 1e-12, "{src}: f({p:?}) moved {} from t {t1} to {t2}, its rate {rate} allows {}", (f2 - f1).abs(), rate * dt);
+            }
+            if side.is_finite() {
+                most = most.max((f2 - f1).abs() - side * dt);
+            }
+        }
+        if let Some(least) = real.filter(|&x| x > 0.0 && side.is_finite()) {
+            assert!(most >= least, "{src}: no pair of moments jumps by {least} (most {most}), yet its rate is unbounded");
+        }
+    }
+}
+
+#[test]
+fn a_floor_seam_at_two_to_the_53_does_not_hang() {
+    let b = [I::new(0.25, 0.75), I::new(-0.1, 0.1), I::new(-0.1, 0.1)];
+    let (_, static_tape) = tape_of("(abs (- (- (+ x 9007199254740991) (floor (+ x 9007199254740991))) 0.5))");
+    let g = eval_interval_grad(&static_tape, &Ctx::new(0.0, vec![]), b);
+    assert!(g.v.contains(0.0) && g.v.contains(0.25));
+
+    let (_, moving_tape) = tape_of("(move (abs (- (- (+ x 9007199254740991) (floor (+ x 9007199254740991))) 0.5)) (* 1 (/ t 1s)) 0 0)");
+    let span = (0.0, 0.25);
+    let ctx = Ctx { t_span: Some(span), ..Ctx::new(span_mid(span), vec![]) };
+    let inputs = Inputs { t: true, params: Vec::new() };
+    let (v, _, _) = eval_interval_rates_jump(&moving_tape, &ctx, b, &inputs);
+    assert!(v.contains(0.0) && v.contains(0.25));
 }

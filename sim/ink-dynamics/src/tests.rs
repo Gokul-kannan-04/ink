@@ -7,9 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;
 
 thread_local! {
-    /// Run where a simulation's model is built (Run::sim), once: what a
-    /// thread waiting in rayon there may run meanwhile.
     pub(super) static BUILDING: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    pub(crate) static FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 static REGISTRY: ink_lang::Registry = ink_lang::Registry::new(&[&Dynamics]);
@@ -24,16 +23,7 @@ fn load(name: &str) -> Result<(), String> {
     Doc::load_str_in(&REGISTRY, PENDULUM, name, Path::new("."), &[]).map(drop).map_err(|e| e.message)
 }
 
-/// A simulation's model is built (its masses measured) on rayon's
-/// workers, and a worker waiting there runs whatever else is queued:
-/// loading many files side by side, other files' loads (a CoreXY
-/// printer's ringing ran 167 of them while its model was built). Here, forced in a pool of two: where the model
-/// is built, a join's second half goes to the other worker, and the
-/// first, waiting for it, runs another simulated file's load queued on
-/// its own thread. Built under the lock on the simulations made (or
-/// inside the run's initialiser), that load waits for the lock its own
-/// thread holds, and every thread waits; built
-/// outside, both load.
+/// Building a model under the simulations' lock deadlocked: a rayon worker waiting there ran another load.
 #[test]
 fn a_load_run_while_a_simulation_is_built_loads() {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -46,8 +36,6 @@ fn a_load_run_while_a_simulation_is_built_loads() {
                 let begun = AtomicBool::new(false);
                 rayon::join(
                     || {
-                        // Queued on this thread, after the other half: a
-                        // thief takes the oldest, the half.
                         rayon::spawn(move || *got.lock().unwrap() = Some(load("inner.ink")));
                         while !begun.load(SeqCst) {
                             std::thread::yield_now();
@@ -61,7 +49,6 @@ fn a_load_run_while_a_simulation_is_built_loads() {
             })));
             load("outer.ink")
         });
-        // The inner load ran inside the outer's join, or runs on now.
         let inner = loop {
             if let Some(r) = inner.lock().unwrap().take() {
                 break r;
@@ -74,9 +61,6 @@ fn a_load_run_while_a_simulation_is_built_loads() {
     assert_eq!((outer, inner), (Ok(()), Ok(())));
 }
 
-/// `ink check` asks each solve on demand whether it refuses
-/// (ModelView::mass_checks): an effort says what refuses it at every
-/// moment without stepping its motion, which its claim steps.
 #[test]
 fn check_does_not_step_an_effort_motion() {
     let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 2s)

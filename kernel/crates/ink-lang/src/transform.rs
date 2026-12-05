@@ -1,8 +1,12 @@
-//! Placements as transforms (Xf): composing them, rotations, `at` and
-//! axes, directions that must have a length (Condition), and values moved
-//! into the world.
-
 use super::*;
+
+pub(super) fn frame_dot(g: &mut Graph, mut acc: NodeId, row: [NodeId; 3], col: [NodeId; 3]) -> NodeId {
+    for (a, b) in row.into_iter().zip(col) {
+        let p = g.frame_bin(BinOp::Mul, a, b);
+        acc = g.frame_bin(BinOp::Add, acc, p);
+    }
+    acc
+}
 
 impl Doc {
     pub fn identity(&mut self) -> Xf {
@@ -10,7 +14,6 @@ impl Doc {
         Xf { r: [[o, z, z], [z, o, z], [z, z, o]], t: [z, z, z] }
     }
 
-    /// `a` then `b`: p -> Rb (Ra p + ta) + tb.
     pub fn compose(&mut self, a: &Xf, b: &Xf) -> Xf {
         let identity = self.identity();
         if *a == identity {
@@ -23,45 +26,23 @@ impl Doc {
         let mut t = a.t;
         for i in 0..3 {
             for j in 0..3 {
-                let mut acc = self.g.constant(0.0);
-                for k in 0..3 {
-                    let p = self.g.frame_bin(BinOp::Mul, b.r[i][k], a.r[k][j]);
-                    acc = self.g.frame_bin(BinOp::Add, acc, p);
-                }
-                r[i][j] = acc;
+                let zero = self.g.constant(0.0);
+                r[i][j] = frame_dot(&mut self.g, zero, b.r[i], a.r.map(|row| row[j]));
             }
-            let mut acc = b.t[i];
-            for k in 0..3 {
-                let p = self.g.frame_bin(BinOp::Mul, b.r[i][k], a.t[k]);
-                acc = self.g.frame_bin(BinOp::Add, acc, p);
-            }
-            t[i] = acc;
+            t[i] = frame_dot(&mut self.g, b.t[i], b.r[i], a.t);
         }
         Xf { r, t }
     }
 
-    /// The unit vector along `v`: v / |v|. A direction must have a length,
-    /// or the division by zero makes it 0 (a rotation about it a uniform
-    /// scale). Where `v` reads no x, y, z (a placement's axis, a frame's
-    /// direction), a zero length is refused: a constant one here, at
-    /// `at`; otherwise its positive length is a condition (`conditions`),
-    /// checked once the document is read at the params' values, at each
-    /// moment a view is made at, and proven positive over every scope it
-    /// reads (Doc::check_conditions). A `v` over space is a field: its
-    /// zero is an undefined case, reported at samples like any division.
     pub(super) fn unit(&mut self, v: &[NodeId], at: &Sexp, what: &str, hint: &str, constructed: bool) -> R<Vec<NodeId>> {
         let g = &mut self.g;
-        // For an axis-aligned frame the norm is the absolute component,
-        // even when its square would underflow. An authored unit follows
-        // the usual evaluation rules for fixed scalar expressions.
+        // Axis-aligned, the norm is the absolute component, even where its square underflows.
         let un = if constructed { Graph::un_real } else { Graph::un };
         let bin = if constructed { Graph::bin_real } else { Graph::bin };
         let mut nonzero = v.iter().copied().filter(|&a| g.constant_value(a) != Some(0.0));
         let single = nonzero.next().filter(|_| constructed && nonzero.next().is_none());
         let n2 = if let Some(a) = single {
             let length = un(g, UnOp::Abs, a);
-            // Zero components do not contribute to the length, but its
-            // use still requires the drives read to compute all of them.
             v.iter().fold(length, |n, &input| g.with_reads_of(n, input))
         } else {
             let sq: Vec<_> = v.iter().map(|&a| un(g, UnOp::Square, a)).collect();
@@ -86,20 +67,6 @@ impl Doc {
         Ok(v.iter().map(|&a| bin(g, BinOp::Div, a, n)).collect())
     }
 
-    /// Whether the directions (Doc::unit) have a length at ctx: at its
-    /// moment and params' values, and, where they read them, for every
-    /// value of its ranged params (ranged::value_span, as a value claim)
-    /// and every moment of `motion` (value_span with t ranged over it). Err: the first that does not, naming it and where it is
-    /// zero (a witness), or that its length could not be proven nonzero
-    /// over the scope. `at_load`: only those not depending on t (load-time
-    /// values are at t = 0; a moment is checked when a view is made at it).
-    /// Solves that failed at ctx (`failed`) are skipped: what rests on them
-    /// is refused already (ModelView::refusal), and over a motion so is
-    /// what rests on a solve depending on t that ctx does not derive (solved
-    /// again at each step); one it derives from t's param over the span
-    /// (motion::scope_over) is checked over it. `of`: only the directions
-    /// these fields read that rest on a solve on t (a claim's, in its
-    /// scope over a motion: claims::ask_in).
     pub fn check_conditions(&self, ctx: &Ctx, motion: Option<(f64, f64)>, failed: &[usize], at_load: bool, of: Option<&[u32]>) -> R<()> {
         use ink_kernel::ranged::{Cmp, Comparison, ProofOptions, Status, value_span};
         if of.is_some() || (!self.claim_materials && motion.is_none() && ctx.p_spans.is_empty()) {
@@ -126,7 +93,6 @@ impl Doc {
             let err = |message: String| InkError { message, ..c.at.clone() };
             let named = |t: f64, values: &[(usize, f64)]| -> String {
                 let mut at: Vec<String> = values.iter().map(|&(k, v)| format!("{} = {v}", self.params[k].name)).collect();
-                // t's own param (a motion's scope) names the moment.
                 if reads_t && !values.iter().any(|&(k, _)| self.params[k].name == "t") {
                     at.insert(0, format!("t = {t}"));
                 }
@@ -134,13 +100,9 @@ impl Doc {
             };
             let over = motion.filter(|_| reads_t);
             if let Some(span) = over {
-                // t over the span, an axis of the one search as a ranged
-                // param is (with the params ranged, where they are).
                 let opts = ProofOptions { res: None, finest: 0.0, depth: ink_kernel::scope::PARAM_SPLITS, tol: 0.0, boxes: ink_kernel::query::BOXES };
                 let over = Ctx { t: ink_core::eval::span_mid(span), t_span: Some(span), ..ctx.clone() };
                 let v = value_span(&tape, &over, [0.0; 3], Comparison::exact(Cmp::Gt, 0.0), &opts);
-                // A length bounded above too: over the span at once, else over it in pieces (a turn of a
-                // whole revolution bounds no better than its circle's box at once, and may overflow).
                 let bounded = || {
                     v.range.1.is_finite()
                         || (0..256).all(|i| {
@@ -191,8 +153,6 @@ impl Doc {
                             named(at.t, &values)
                         )));
                     }
-                    // Where the bounds reach 0 but no value is found to
-                    // (a zero within rounding), not proven, and refused.
                     _ => {
                         return Err(err(format!(
                             "{} at {} is not proven to have a length over {scope} (its positive-length check is bounded within [{}, {}] there): a direction must have one at every value",
@@ -219,16 +179,18 @@ impl Doc {
     }
 
     pub(super) fn rotation(&mut self, axis: [NodeId; 3], deg: NodeId, at: &Sexp) -> R<Xf> {
+        if let Some(m) = axis_swap(axis.map(|a| self.g.as_const(a)), self.g.as_const(deg)) {
+            let r = m.map(|row| row.map(|e| self.g.constant(e)));
+            let z = self.g.constant(0.0);
+            return Ok(Xf { r, t: [z, z, z] });
+        }
         let hint = "(rot ax ay az deg) turns about the axis (ax, ay, az), which needs a nonzero length. If it reads a param or t, keep it nonzero over their ranges";
         let u = self.unit(&axis, at, &format!("the axis of {at}"), hint, true)?;
         let g = &mut self.g;
         let [s, c] = turn_sin_cos(g, deg);
         let one = g.constant(1.0);
         let omc = g.frame_bin(BinOp::Sub, one, c);
-        // Rodrigues: R = c I + s [u]x + (1 - c) u u^T. A diagonal entry is
-        // written u_i^2 + c (1 - u_i^2), c read once: along a constant axis
-        // it is exactly 1, where (1 - c) + c would read the angle (and t,
-        // over a motion) in an entry that never changes.
+        // Rodrigues, diagonal as u_i^2 + c (1 - u_i^2): exactly 1 along a constant axis, reading no angle.
         let mut r = [[0; 3]; 3];
         for i in 0..3 {
             for j in 0..3 {
@@ -240,7 +202,6 @@ impl Doc {
                     e = g.frame_bin(BinOp::Add, uu, cr);
                 } else {
                     e = g.frame_bin(BinOp::Mul, omc, uu);
-                    // [u]x[i][j] = -eps_ijk u_k
                     let kk = 3 - i - j;
                     let sign = if (i + 1) % 3 == j { -1.0 } else { 1.0 };
                     let sgn = g.constant(sign);
@@ -255,9 +216,6 @@ impl Doc {
         Ok(Xf { r, t: [z, z, z] })
     }
 
-    /// `(at STEP ...)`: steps apply in order; a step is (move dx dy dz),
-    /// (rot-x deg), (rot-y deg), (rot-z deg), (rot ax ay az deg) or any
-    /// frame. A placement reads no x, y or z (frame_value).
     pub(super) fn eval_at(&mut self, steps: &[Sexp], env: &mut Env) -> R<Xf> {
         let usage = "usage: (at step ...) with steps (move dx dy dz) (rot-x deg) (rot-y deg) (rot-z deg) (rot ax ay az deg) or a frame, applied in order";
         let mut xf = self.identity();
@@ -273,7 +231,6 @@ impl Doc {
                 if sp.len() - 1 != ps.split(' ').count() {
                     return Err(self.err_hint(step, format!("the step '{head}' takes {} number(s) ({ps}), got {}", ps.split(' ').count(), sp.len() - 1), Some(usage.into())));
                 }
-                // A move's numbers are lengths, a turn's an angle (bare: mm, degrees): a time or a force is neither.
                 let mut nums = Vec::new();
                 for (k, a) in sp[1..].iter().enumerate() {
                     let mut v = self.eval(a, env)?;
@@ -308,11 +265,6 @@ impl Doc {
         Ok(xf)
     }
 
-    /// `(axes (origin ox oy oz) (x xx xy xz) (z zx zy zz))`: a frame as ink
-    /// prints one, its clauses in any order. z keeps its direction (a
-    /// face's normal); x is made square to it, its part along z dropped
-    /// (refused where nothing is left: x along z); y is z cross x. A
-    /// placement reads no x, y or z (frame_value).
     pub(super) fn eval_axes(&mut self, e: &Sexp, args: &[Sexp], env: &mut Env) -> R<Xf> {
         let usage = "usage: (axes (origin ox oy oz) (x xx xy xz) (z zx zy zz)): the frame at origin with those directions, as ink check prints one \
                      (each clause 3 numbers or a vec of 3); z keeps its direction, x is made square to it, y is z cross x";
@@ -337,9 +289,7 @@ impl Doc {
             got[slot] = Some([v[0], v[1], v[2]]);
         }
         let [Some(o), Some(x), Some(z)] = got else { return Err(self.err_hint(e, "(axes ...) needs origin, x and z", Some(usage.into()))) };
-        // z cross x is the normal to their plane. Form it before
-        // normalizing z: a rounded projection along z can swamp a thin
-        // perpendicular component. Enclose each product and difference.
+        // Cross before normalizing z: a rounded projection along z can swamp a thin perpendicular component.
         let cross = |g: &mut Graph, a: &[NodeId], b: &[NodeId]| -> [NodeId; 3] {
             std::array::from_fn(|i| {
                 let (j, k) = ((i + 1) % 3, (i + 2) % 3);
@@ -347,8 +297,6 @@ impl Doc {
                 g.bin_real(BinOp::Sub, p, q)
             })
         };
-        // Canonical-axis inputs can be scaled exactly before the product.
-        // This also keeps the product of two tiny axial directions nonzero.
         let axial = |g: &mut Graph, v: [NodeId; 3]| {
             let mut components = v.iter().filter(|&&a| g.as_const(a) != Some(0.0));
             match components.next().and_then(|&a| g.as_const(a)) {
@@ -367,7 +315,6 @@ impl Doc {
         Ok(Xf { r: std::array::from_fn(|i| [x[i], y[i], z[i]]), t: o })
     }
 
-    /// Express a local-space value in world space: substitute p_local = R^T (p - t).
     pub fn to_world(&mut self, v: &Value, xf: &Xf) -> Value {
         let map = self.inverse_map(xf);
         let w = self.placed_value(v, xf, &map);
@@ -377,29 +324,15 @@ impl Doc {
         w
     }
 
-    /// Record that `world` is `local` placed at `at` (`placed`). Equal
-    /// fields are one node, so an entry is one true decomposition of the
-    /// field, not the item's: a reader takes the shape and the placement
-    /// from the same entry. One whose placement changes nothing (world is
-    /// local) says nothing and would hide one that does.
     pub(super) fn record_placed(&mut self, world: NodeId, local: NodeId, at: &Xf) {
         if world != local {
             self.placed.insert(world, Placed { shape: local, at: *at });
         }
     }
 
-    /// `v` put at `xf`: a field warped by its inverse (`map`), a point
-    /// moved by it (R p + T), a vec each of its items.
     fn placed_value(&mut self, v: &Value, xf: &Xf, map: &[(Var, NodeId)]) -> Value {
         match v {
-            Value::Point(p) => Value::Point(std::array::from_fn(|i| {
-                let mut acc = xf.t[i];
-                for j in 0..3 {
-                    let m = self.g.frame_bin(BinOp::Mul, xf.r[i][j], p[j]);
-                    acc = self.g.frame_bin(BinOp::Add, acc, m);
-                }
-                acc
-            })),
+            Value::Point(p) => Value::Point(std::array::from_fn(|i| frame_dot(&mut self.g, xf.t[i], xf.r[i], *p))),
             Value::Vec(items) => Value::list(items.iter().map(|i| self.placed_value(i, xf, map)).collect()),
             other => self.warp_value(other, map),
         }
@@ -420,8 +353,6 @@ impl Doc {
         out
     }
 
-    /// The subexpressions of `f` named `name` (by a def or a tag), among
-    /// the pieces its value is built of (Graph::pieces).
     pub(super) fn named_in(&mut self, f: NodeId, name: &str) -> Vec<NodeId> {
         self.g
             .pieces(&[f])
@@ -433,7 +364,6 @@ impl Doc {
             .collect()
     }
 
-    /// Every construction name inside `f`.
     pub(super) fn named_in_all(&self, f: NodeId) -> Vec<&str> {
         let mut names: Vec<&str> = self
             .g
@@ -456,4 +386,43 @@ impl Doc {
             other => other.clone(),
         }
     }
+}
+
+pub(crate) fn axis_swap(axis: [Option<f64>; 3], deg: Option<f64>) -> Option<[[f64; 3]; 3]> {
+    let (axis, deg) = (axis.map(|a| a.filter(|a| a.is_finite())), deg.filter(|d| d.is_finite())?);
+    let a = [axis[0]?, axis[1]?, axis[2]?];
+    let magnitude = a.iter().map(|c| c.abs()).find(|&c| c > 0.0)?;
+    if a.iter().any(|c| c.abs() != 0.0 && c.abs() != magnitude) {
+        return None;
+    }
+    let s = a.map(|c| if c == 0.0 { 0.0 } else { c.signum() });
+    let n = s.iter().filter(|&&c| c != 0.0).count();
+    let step = [90.0, 180.0, 120.0][n - 1];
+    let r = deg % 360.0;
+    if r % step != 0.0 {
+        return None;
+    }
+    let k = ((r / step) as i64).rem_euclid((360.0 / step) as i64);
+    let (c, sn) = match (n, k) {
+        (_, 0) => (1.0, 0.0),
+        (1, 1) => (0.0, 1.0),
+        (1, 2) | (2, 1) => (-1.0, 0.0),
+        (1, 3) => (0.0, -1.0),
+        (3, 1) => (-0.5, 1.5),
+        (3, 2) => (-0.5, -1.5),
+        _ => unreachable!("k is below 360 / step"),
+    };
+    let nf = n as f64;
+    let (along, across) = ((1.0 - c) / nf, sn / nf);
+    let cross = |i: usize, j: usize| {
+        if i == j {
+            0.0
+        } else if (i + 1) % 3 == j {
+            -s[3 - i - j]
+        } else {
+            s[3 - i - j]
+        }
+    };
+    let m: [[f64; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| if i == j { c } else { 0.0 } + along * s[i] * s[j] + across * cross(i, j)));
+    m.iter().flatten().all(|e| [0.0, 1.0, -1.0].contains(e)).then_some(m.map(|row| row.map(|e| if e == 0.0 { 0.0 } else { e })))
 }

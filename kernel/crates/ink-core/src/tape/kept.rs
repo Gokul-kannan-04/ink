@@ -1,46 +1,19 @@
-//! Tapes derived from tapes (`Tape::narrowed`, `Tape::kept_cone`), kept
-//! while they fit: a query's boxes and cells reach the same few tapes again
-//! and again (a box's halves simplify as it did; a field's operands' cones
-//! are read in every box its surface crosses), and building one costs more
-//! than evaluating it there.
-//!
-//! Each is kept by the tape it was derived from (by its allocation, held
-//! weakly, which keeps the address from being reused while the entry is, so
-//! a key never names another tape) and what was asked of it, exactly: a
-//! kept tape is the one that would be built. Tapes alike in every list
-//! (`Tape::same`) are kept once and shared, so a region reached by two
-//! paths (choices that differ only where they change nothing, or halves of
-//! two boxes alike) is one tape, and what is derived from it is derived
-//! once.
-//!
-//! At most `BYTES` in all (`Tape::bytes`, and the keys), none of more than
-//! an eighth of it. Each entry is
-//! marked when reached; one over the cap drops the oldest unmarked,
-//! unmarking those it passes (a clock: what is reached again stays), and a
-//! tape goes with the last entry holding it. Entries whose tape derived
-//! from is gone are never reached again, and go when the hand comes to them.
-//!
-//! Every box of every query asks here, from every thread (millions a
-//! second on 32), and most asks find what is kept. So the entries are
-//! split by key among `SHARDS` locks, and an ask that finds its entry takes
-//! only its shard's; one that keeps a new tape takes the store's (the
-//! tapes, the clock, the bytes) and then a shard's, always in that order.
-//! One lock for all had its waiting threads sleeping and waking: on 32
-//! threads, weighing a goBILDA kit spent 15 s of its 8 s wall in the
-//! system, 4 s with the entries split.
+//! Tapes derived from tapes, kept while they fit: a query reaches the same few
+//! again and again, and building one costs more than evaluating it. Keyed by the
+//! source tape's allocation, held weakly so the address is not reused while the
+//! entry lives. A clock evicts past `BYTES`. Entries are split among `SHARDS`
+//! locks (store lock, then shard, always in that order): one lock for all, on 32
+//! threads, spent 15 s of an 8 s wall in the system; 4 s split.
 
 use super::Tape;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-/// The bytes the kept tapes may hold, about.
 pub const BYTES: usize = 16 << 20;
 
-/// The locks the entries are split among, by key.
 const SHARDS: usize = 64;
 
-/// What a tape was asked: simplified by choices, or an instruction's cone.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Ask {
     Narrowed,
@@ -51,7 +24,6 @@ struct Entry {
     from: Weak<Tape>,
     ask: Ask,
     args: Box<[u8]>,
-    /// The tape's key among the tapes (`Tape::content`).
     content: u64,
     tape: Arc<Tape>,
     reached: bool,
@@ -64,34 +36,26 @@ impl Entry {
     }
 }
 
-/// A tape kept, and how many entries hold it.
 struct Held {
     tape: Arc<Tape>,
     entries: usize,
 }
 
-/// One shard's entries, by key hash.
 type Entries = HashMap<u64, Vec<Entry>>;
 
 fn find<'a>(entries: &'a mut Entries, h: u64, from: &Arc<Tape>, ask: Ask, args: &[u8]) -> Option<&'a mut Entry> {
     entries.get_mut(&h)?.iter_mut().find(|e| e.from.as_ptr() == Arc::as_ptr(from) && e.ask == ask && *e.args == *args)
 }
 
-/// What every shard shares: the tapes, the clock and the bytes.
 #[derive(Default)]
 struct Store {
-    /// By content hash: the tapes with it.
     tapes: HashMap<u64, Vec<Held>>,
-    /// Entries in the order kept, by key hash and id: the clock's hand
-    /// takes the first.
     order: VecDeque<(u64, u64)>,
     bytes: usize,
     next: u64,
 }
 
 impl Store {
-    /// The tape kept alike to `tape` (content hash `c`), else `tape`, now
-    /// held by one more entry.
     fn hold(&mut self, c: u64, tape: Arc<Tape>) -> Arc<Tape> {
         let list = self.tapes.entry(c).or_default();
         if let Some(h) = list.iter_mut().find(|h| h.tape.same(&tape)) {
@@ -103,8 +67,6 @@ impl Store {
         tape
     }
 
-    /// One entry fewer holds `tape` (content hash `c`): dropped with the
-    /// last, into `gone`.
     fn release(&mut self, c: u64, tape: &Arc<Tape>, gone: &mut Vec<Arc<Tape>>) {
         let Some(list) = self.tapes.get_mut(&c) else { return };
         let Some(at) = list.iter().position(|h| Arc::ptr_eq(&h.tape, tape)) else { return };
@@ -118,9 +80,6 @@ impl Store {
         }
     }
 
-    /// Drops entries, oldest first, those reached since the hand passed
-    /// them a turn more, until at most `cap` bytes are held. What goes is
-    /// handed back, to be freed outside every lock.
     fn trim(&mut self, cap: usize, kept: &Kept) -> Vec<Arc<Tape>> {
         let mut gone = Vec::new();
         while self.bytes > cap {
@@ -147,7 +106,6 @@ impl Store {
     }
 }
 
-/// Kept tapes, at most `cap` bytes.
 pub(super) struct Kept {
     shards: Box<[Mutex<Entries>]>,
     store: Mutex<Store>,
@@ -159,20 +117,15 @@ impl Kept {
         Kept { shards: (0..SHARDS).map(|_| Mutex::default()).collect(), store: Mutex::default(), cap }
     }
 
-    /// The process's.
     pub(super) fn global() -> &'static Kept {
         static KEPT: std::sync::OnceLock<Kept> = std::sync::OnceLock::new();
         KEPT.get_or_init(|| Kept::new(BYTES))
     }
 
-    /// The entries of key hash `h`'s shard, locked (by its top bits: the
-    /// hash's low ones pick its bucket within).
     fn shard(&self, h: u64) -> MutexGuard<'_, Entries> {
         self.shards[(h >> (64 - SHARDS.trailing_zeros())) as usize].lock().unwrap()
     }
 
-    /// The tape `ask`ed of `from` with `args`: kept, or `build`'s, kept
-    /// where it fits.
     pub(super) fn get(&self, from: &Arc<Tape>, ask: Ask, args: &[u8], build: impl FnOnce() -> Tape) -> Arc<Tape> {
         let mut hasher = rustc_hash::FxHasher::default();
         (Arc::as_ptr(from) as usize, ask, args).hash(&mut hasher);
@@ -182,15 +135,13 @@ impl Kept {
             return e.tape.clone();
         }
         let tape = Arc::new(build());
-        // One an eighth of the cap would drop most of the rest for itself
-        // (a body of 170,000 instructions, whose every region is new).
+        // One an eighth of the cap would drop most of the rest for itself.
         if tape.bytes() + args.len() > self.cap / 8 {
             return tape;
         }
         let c = tape.content();
         let mut s = self.store.lock().unwrap();
         let mut entries = self.shard(h);
-        // Asked meanwhile on another thread: its tape, so both share it.
         if let Some(e) = find(&mut entries, h, from, ask, args) {
             return e.tape.clone();
         }
@@ -208,7 +159,6 @@ impl Kept {
         tape
     }
 
-    /// The bytes held.
     #[cfg(test)]
     fn bytes(&self) -> usize {
         self.store.lock().unwrap().bytes
@@ -220,7 +170,6 @@ mod tests {
     use super::*;
     use crate::graph::{BinOp, Graph, UnOp, Var};
 
-    /// A tape of `n` terms: the max of x + k over k < n.
     fn tape(n: usize) -> Arc<Tape> {
         let mut g = Graph::new();
         let x = g.var(Var::X);
@@ -234,8 +183,6 @@ mod tests {
         Arc::new(Tape::new(&g, f))
     }
 
-    /// However much is asked, the cap holds; what is reached again stays
-    /// while what is not goes; a tape derived alike from two tapes is one.
     #[test]
     fn kept_tapes_stay_within_the_cap_and_the_reached_stay() {
         let root = tape(64);
@@ -254,8 +201,6 @@ mod tests {
         assert!(Arc::ptr_eq(&other, &hot), "alike from a tape alike: the one kept");
     }
 
-    /// A tape too large to keep beside the rest (an eighth of the cap) is
-    /// built and handed over, not kept: it would drop every other.
     #[test]
     fn a_tape_too_large_is_not_kept() {
         let (small, large) = (tape(16), tape(4096));
@@ -272,10 +217,6 @@ mod tests {
         }
     }
 
-    /// Asked from many threads at once, over keys spread across every
-    /// shard: each answer is the tape that would be built; where all fits,
-    /// every thread is handed the one tape kept for a key; where not, the
-    /// cap still holds over all the shards together.
     #[test]
     fn asked_from_many_threads_each_gets_the_tape_and_the_cap_holds() {
         let root = tape(64);
@@ -304,8 +245,6 @@ mod tests {
             });
             assert!(kept.bytes() <= cap, "{} bytes held, at most {cap}", kept.bytes());
             if all_fit {
-                // Two threads building a key's tape side by side are both
-                // handed the one kept first.
                 for (i, ts) in got.iter().enumerate() {
                     assert!(ts.iter().all(|t| Arc::ptr_eq(t, &ts[0])), "key {i}: one tape kept, shared");
                 }
@@ -313,7 +252,6 @@ mod tests {
         }
     }
 
-    /// At a cap of 0 nothing is held, and each ask builds its own.
     #[test]
     fn nothing_is_held_at_a_cap_of_none() {
         let kept = Kept::new(0);

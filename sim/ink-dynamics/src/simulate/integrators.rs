@@ -4,9 +4,6 @@ use super::linalg::{Lu, radius};
 use super::simulation::{Progress, deriv};
 use super::stepping::{Attempt, folded};
 
-/// Dormand and Prince's 5(4) pair: the nodes, the stages, and the fifth-
-/// order weights less the fourth's (the error estimate). The fifth-order
-/// solution is the last stage's (first same as last).
 const DP_C: [f64; 7] = [0.0, 1.0 / 5.0, 3.0 / 10.0, 4.0 / 5.0, 8.0 / 9.0, 1.0, 1.0];
 const DP_A: [[f64; 6]; 7] = [
     [0.0; 6],
@@ -19,9 +16,7 @@ const DP_A: [[f64; 6]; 7] = [
 ];
 const DP_E: [f64; 7] = [71.0 / 57600.0, 0.0, -71.0 / 16695.0, 71.0 / 1920.0, -17253.0 / 339200.0, 22.0 / 525.0, -1.0 / 40.0];
 
-/// Radau IIA of order 5: its nodes and stages (Hairer and Wanner, Solving
-/// ODEs II, IV.5, Table 5.6), the real eigenvalue of A's inverse and the
-/// stages' weights in the embedded error estimate (RADAU5's U1, DD1-3).
+/// Radau IIA order 5 (Hairer and Wanner, Solving ODEs II, IV.5, Table 5.6; RADAU5's U1, DD1-3).
 const SQ6: f64 = 2.449489742783178;
 const C: [f64; 3] = [(4.0 - SQ6) / 10.0, (4.0 + SQ6) / 10.0, 1.0];
 const A: [[f64; 3]; 3] = [
@@ -31,27 +26,15 @@ const A: [[f64; 3]; 3] = [
 ];
 const U1: f64 = 3.637834252744496;
 const DD: [f64; 3] = [-(13.0 + 7.0 * SQ6) / 3.0, (-13.0 + 7.0 * SQ6) / 3.0, -1.0 / 3.0];
-/// Most Newton iterations a step takes; where they stop, as a share of the
-/// tolerance (Hairer and Wanner's kappa, 0.01 to 0.1); the convergence rate
-/// past which the Jacobian is found again (RADAU5's THET where it is
-/// costly).
+/// Newton cap, stop as a share of tolerance (Hairer and Wanner's kappa, 0.01 to 0.1), RADAU5's THET.
 const NEWTON: usize = 7;
 const KAPPA: f64 = 0.03;
 const THET: f64 = 0.1;
 
-/// How much the simulated coordinates' generalized inertia may grow from
-/// the start before the motion is taken to have reached a dead point of a
-/// loop (where it grows without bound: the coordinates cannot carry the
-/// motion on). Scale-free: a ratio of the same quantity.
 const FOLD: f64 = 1e8;
 
 impl Simulation {
-    /// One step of Dormand and Prince's 5(4) pair from the last knot (its
-    /// last stage, at the step's end, the knot's state), with Hairer's
-    /// stiffness test on its last two stages, both at the step's end: h
-    /// times ||f(y7) - f(y6)|| / ||y7 - y6|| past 3.25 on 15 accepted steps
-    /// running (6 calm ones resetting the count) finds the motion stiff, and
-    /// Radau IIA steps it on (DOPRI5's test; back: Simulation::step).
+    /// DOPRI5 with Hairer's stiffness test: h ||f(y7) - f(y6)|| / ||y7 - y6|| > 3.25 on 15 accepted steps.
     pub(super) fn dopri(&self, p: &mut Progress, t: f64, h: f64, t1: f64, across: bool) -> Attempt {
         let (model, lay) = (&self.model, &self.lay);
         let n = lay.n();
@@ -97,7 +80,6 @@ impl Simulation {
         if !(err <= 1.0 || across) {
             return Attempt::Reject(hnew);
         }
-        // The stiffness test (accepted steps only).
         let num: f64 = (0..nn).map(|i| (k[6][i] - k[5][i]).powi(2)).sum();
         let den: f64 = (0..nn).map(|i| (ys_all[6][i] - ys_all[5][i]).powi(2)).sum();
         if den > 0.0 && h * (num / den).sqrt() > 3.25 {
@@ -118,10 +100,6 @@ impl Simulation {
         Attempt::Accept { delta, knot, hnew, cont: None }
     }
 
-    /// One step of Radau IIA of order 5 from the last knot (RADAU5): its
-    /// Jacobian found where it is not kept, simplified Newton iterations on
-    /// the stages from the last step's collocation polynomial, the embedded
-    /// estimate, and the knot's state evaluated.
     pub(super) fn radau(&self, p: &mut Progress, t: f64, h: f64, t1: f64, across: bool) -> Attempt {
         let (model, lay) = (&self.model, &self.lay);
         let n = lay.n();
@@ -132,7 +110,7 @@ impl Simulation {
                     if p.rho == 0.0 {
                         p.rho = radius(&j);
                     }
-                    p.jac = Some(j)
+                    p.jac = Some(j);
                 }
                 Err((at, ys, why)) => return Attempt::Failed(at, ys, why),
             }
@@ -140,7 +118,6 @@ impl Simulation {
         let jac = p.jac.clone().expect("a Jacobian");
         let scal = self.scales(p, h);
         let rms = |v: &[f64]| (v.iter().zip(scal.iter().cycle()).map(|(x, s)| (x / s) * (x / s)).sum::<f64>() / v.len() as f64).sqrt();
-        // E = I - h A (x) J over the three stages.
         let mut e = vec![vec![0.0; 3 * nn]; 3 * nn];
         for s in 0..3 {
             for q in 0..3 {
@@ -158,9 +135,6 @@ impl Simulation {
             p.jac = None;
             return Attempt::Reject(h * 0.5);
         };
-        // Starting values: the last step's collocation polynomial carried
-        // on, or none; Newton's rate trusted from the last step where it
-        // starts from that polynomial.
         let mut z: [Vec<f64>; 3] = std::array::from_fn(|_| vec![0.0; nn]);
         if let Some([k1, k2, k3]) = &p.cont {
             let (c1m1, c2m1) = (C[0] - 1.0, C[1] - 1.0);
@@ -196,7 +170,6 @@ impl Simulation {
                     }
                 }
             }
-            // Newton's step on G(Z) = -Z + h (A (x) I) F(Z).
             let g: Vec<f64> = (0..3).flat_map(|s| (0..nn).map(|i| -z[s][i] + h * (0..3).map(|q| A[s][q] * fz[q][i]).sum::<f64>()).collect::<Vec<_>>()).collect();
             let dz = e.solve(&g);
             let dyno = rms(&dz);
@@ -219,7 +192,6 @@ impl Simulation {
             dynold = dyno.max(f64::EPSILON);
         }
         if !converged {
-            // Newton diverging or slow: a shorter step, a fresh Jacobian.
             p.jac = None;
             p.faccon = 1.0;
             return Attempt::Reject(h * 0.5);
@@ -230,9 +202,6 @@ impl Simulation {
         }
         p.faccon = faccon;
         p.theta = theta;
-        // The embedded estimate: (U1 / h - J)^-1 (f0 + sum DD_i Z_i / h),
-        // again from f at y + it where the first is past the tolerance on a
-        // first or rejected step (RADAU5's ESTRAD).
         let f2: Vec<f64> = (0..nn).map(|i| (DD[0] * z[0][i] + DD[1] * z[1][i] + DD[2] * z[2][i]) / h).collect();
         let mut e1 = vec![vec![0.0; nn]; nn];
         for i in 0..nn {
@@ -262,7 +231,6 @@ impl Simulation {
         if !(err < 1.0 || across) {
             return Attempt::Reject(if p.first { h * 0.1 } else { hnew });
         }
-        // The knot: its accelerations at the new state.
         let y1: Vec<f64> = (0..nn).map(|i| p.y[i] + z[2][i]).collect();
         let guess = stages.last().map_or(&p.last.acc, |x| &x.acc).clone();
         p.traj.evaluations += 1;
@@ -273,14 +241,9 @@ impl Simulation {
                 return Attempt::Failed(t1, y1, why);
             }
         };
-        // The Jacobian again at the next knot where Newton was slow, or
-        // where it costs no state (no simulated coordinate: the springs'
-        // own).
         if lay.ns == 0 || theta > THET {
             p.jac = None;
         }
-        // The collocation polynomial's divided differences, from which the
-        // next step starts (RADAU5's CONT).
         let (c1m1, c2m1, c1mc2) = (C[0] - 1.0, C[1] - 1.0, C[0] - C[1]);
         let mut k: [Vec<f64>; 3] = std::array::from_fn(|_| vec![0.0; nn]);
         for i in 0..nn {

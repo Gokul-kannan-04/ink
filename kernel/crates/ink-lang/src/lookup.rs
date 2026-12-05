@@ -1,21 +1,14 @@
-//! Names: what a name written in a document means where it is written
-//! (params, defs, functions, imports, std), and the checks a new name passes.
-
 use super::*;
 
 impl Doc {
-    /// The span stated by this run of a file (possibly after the claim),
-    /// falling back to the run file's motion.
     pub fn span_of(&self, scope: Scope) -> Option<(f64, f64)> {
         self.files[scope.file as usize].span.or(self.t_span)
     }
 
-    /// Each imported motion, with the source path and namespace it belongs to.
     pub fn import_spans(&self) -> impl Iterator<Item = (&str, Option<&str>, (f64, f64))> {
         self.files.iter().skip(2).filter_map(|f| Some((&*f.name, f.ns.as_deref(), f.span?)))
     }
 
-    /// The hull of every motion stated in the model, including its imports.
     pub fn spans_hull(&self) -> Option<(f64, f64)> {
         self.files.iter().filter_map(|f| f.span).chain(self.t_span).reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
     }
@@ -24,20 +17,14 @@ impl Doc {
         a.scope.file == 1
     }
 
-    /// Whether `file` (where something is written, as `AssertDef::file`)
-    /// is the file loaded, not one it imports.
     pub fn is_own_file(&self, file: &str) -> bool {
         file == &*self.file
     }
 
-    /// The file a param, def or fn named `name` is written in. None: a
-    /// name of std's, or none.
     pub fn written_in(&self, name: &str) -> Option<&str> {
         self.origin.get(name).map(|&(f, _)| &*self.files[f as usize].name)
     }
 
-    /// The files the file loaded imports, directly or through others, in
-    /// the order they were read; std is not one.
     pub fn imported_files(&self) -> Vec<&str> {
         let mut out: Vec<&str> = Vec::new();
         for f in self.files.iter().skip(2) {
@@ -48,8 +35,6 @@ impl Doc {
         out
     }
 
-    /// The authored unit to use when emitting a new override, including
-    /// optimizer replay commands. The numeric value itself is canonical.
     pub fn param_unit(&self, name: &str) -> Option<&'static units::Unit> {
         let k = self.param_index(name)?;
         self.param_said.get(&k).map(|s| s.unit).or_else(|| self.param_requirements.get(&self.params[k].name)?.bound_unit)
@@ -64,6 +49,23 @@ impl Doc {
 
     pub fn body(&self, name: &str) -> Option<&Body> {
         self.bodies.iter().find(|b| b.name == name)
+    }
+
+    pub fn body_record(&self, body: &Body) -> Option<&serde_json::Value> {
+        self.record_of(body.scope)
+    }
+
+    pub fn assembly_record(&self, assembly: &Assembly) -> Option<&serde_json::Value> {
+        self.record_of(assembly.scope)
+    }
+
+    pub fn record_of(&self, scope: Scope) -> Option<&serde_json::Value> {
+        let sf = self.files.get(scope.file as usize)?;
+        if let Some(m) = &sf.member {
+            return Some(&m.record);
+        }
+        let stem = sf.stem.as_deref()?;
+        self.json_by_loc.get(&sf.dir_canon.join(format!("{stem}.json"))).map(|d| d.value())
     }
 
     pub fn assembly(&self, name: &str) -> Option<&Assembly> {
@@ -82,19 +84,10 @@ impl Doc {
         self.def_index_of(name).map(|i| &self.defs[i].1)
     }
 
-    /// Whether param k is ranged where claims are answered: a tolerance,
-    /// or a (ranged lo hi).
     pub fn has_range(&self, k: usize) -> bool {
         self.params[k].tol.is_some() || self.ranged.iter().any(|r| r.0 == k)
     }
 
-    /// What to do where an answer needs one value of each of the ranged
-    /// params `ks` it reads, over `spans` (the view's): a tolerance is
-    /// checked at one size of it, each named with the ends of its band and
-    /// the flags that pin it there (which end is worst is not proven, so
-    /// each answer is that size's); a (ranged lo hi) is a range of the
-    /// question, which no claim takes at one value, so its answer is
-    /// looked at at one (eval, render, a viewer, ink check's conditions).
     pub fn at_one_value(&self, ks: &[usize], spans: &ink_core::eval::ParamSpans) -> String {
         let ranged: Vec<&str> = ks.iter().filter(|&&k| self.ranged.iter().any(|r| r.0 == k)).map(|&k| self.params[k].name.as_str()).collect();
         if !ranged.is_empty() {
@@ -103,8 +96,6 @@ impl Doc {
                 ranged.join("', '")
             );
         }
-        // An end as it is written: the band rounded outward is within a
-        // float or two of it.
         let num = |x: f64| format!("{}", (x * 1e9).round() / 1e9);
         let each: Vec<String> = ks
             .iter()
@@ -125,33 +116,16 @@ impl Doc {
         }
     }
 
-    /// The (ranged lo hi) named `name`, what --param NAME reaches: the def
-    /// that made it, or its generated name ("t-slot-reaches 0"). Its names
-    /// are unique, and none is a declared param's (a def's name is not; a
-    /// generated one has a space), so load_params finds it by name too.
     pub fn ranged_named(&self, name: &str) -> Option<(usize, (f64, f64))> {
         self.ranged.iter().find(|r| self.params[r.0].name == name).copied()
     }
 
-    /// The (ranged lo hi) a value is, if it is one itself.
     pub(super) fn ranged_of(&self, v: &Value) -> Option<(usize, (f64, f64))> {
         let &Value::Field(f, _) = v else { return None };
         let graph::Node::Var(Var::Param(k)) = self.g.nodes[f as usize] else { return None };
         self.ranged.iter().find(|r| r.0 == k as usize).copied()
     }
 
-    pub(super) fn value_names(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.written_params().map(|(_, p)| p.name.clone()).collect();
-        v.extend(self.defs.iter().map(|d| d.0.clone()));
-        v.extend(self.fns.keys().cloned());
-        v
-    }
-
-    /// A name a param is set by on the command line, `--param name=v`: a
-    /// param's, written or generated (a `for`'s, a solve's unknown), or an
-    /// import's namespace, which prefixes its params' names with `.`. It is
-    /// one plain identifier (`param_word`), so every param's name, `ns.p`
-    /// included, is set by --param as it is printed, unquoted, in any shell.
     pub(crate) fn check_param_name(&self, at: &Sexp, name: &str, what: &str) -> R<()> {
         if crate::command::param_word(name) {
             return Ok(());
@@ -166,9 +140,7 @@ impl Doc {
     }
 
     pub(super) fn check_new_value_name(&mut self, at: &Sexp, name: &str) -> R<()> {
-        // A file's own definition may take a form's or an operation's name
-        // (Doc::shadows); the constants (x y z t pi inf) are read, not
-        // called, so a file's own one would change what they mean unseen.
+        // Constants (x y z t pi inf) are read, not called: redefining one would silently change their meaning.
         if CONSTANTS.contains(&name) || (self.scope.file == 0 && is_reserved(name)) {
             return Err(self.err_hint(at, format!("'{name}' is a built-in name and cannot be redefined"), Some(reserved_hint())));
         }
@@ -180,7 +152,6 @@ impl Doc {
             .or_else(|| self.origin.get(&self.public(name)).copied().filter(|_| !Self::std_name(name)))
             .map(|(f, line)| (format!("{}:{line}", self.files[f as usize].name), f));
         if let Some((at_, f)) = already {
-            // An imported param: given at its import.
             let hint = if f != self.scope.file && self.params.iter().any(|p| p.name == name) {
                 format!("an importer gives an imported param its value at the import, (import \"{}\" ({name} V))", self.files[f as usize].name)
             } else {
@@ -202,9 +173,6 @@ impl Doc {
         Ok(())
     }
 
-    /// Expression `e` as a number known at load time, with what says its
-    /// quantity (units::Said); `none`: the error where it is no number.
-    /// A constant number `e`, what it is said in, and its exact fraction where it has one (Graph::real_value).
     pub(super) fn constant(&mut self, e: &Sexp, none: &str) -> R<(f64, Option<Rc<units::Said>>, Option<ink_core::exact::Ratio>)> {
         let v = self.eval(e, &mut Vec::new())?;
         let said = if let Value::Field(_, s) = &v { s.clone() } else { None };
@@ -213,8 +181,6 @@ impl Doc {
         Ok((x, said, self.g.real_value(f).and_then(|r| r.ratio)))
     }
 
-    /// A param's `(tol lo hi)`: deviations from a value said by `said`;
-    /// with the units its ends are said in, each where.
     pub(super) fn tol(&mut self, name: &str, t: &Sexp, said: Option<&units::Said>, rule: Option<&units::UnitRequirement>, usage: &str) -> R<((f64, f64), Vec<TolEnd>)> {
         let Some([_, lo, hi]) = t.list().filter(|l| l.first().and_then(|h| h.sym()) == Some("tol")) else {
             return Err(self.err_hint(t, "expected (tol lo hi)", Some(usage.into())));
@@ -223,7 +189,6 @@ impl Doc {
         let mut num = |d: &mut Doc, e: &Sexp| -> R<f64> {
             let mut v = d.eval(e, &mut Vec::new())?;
             d.fits_change(&v, e, "a tolerance's deviation")?;
-            // A bare end of a param that asks its inputs for units is refused below, by the param's name.
             if let Some(s) = said
                 && (rule.is_none() || !crate::said(&v).is_empty())
             {
@@ -246,8 +211,6 @@ impl Doc {
         Ok(((lo, hi), units))
     }
 
-    /// An import's values, `(name value [(tol lo hi)])` each, read in the
-    /// importer's names, with the clause each is written in.
     pub(super) fn import_values(&mut self, values: &[Sexp], usage: &str) -> R<Vec<(ImportValue, Sexp)>> {
         let mut given: Vec<(ImportValue, Sexp)> = Vec::new();
         for c in values {
@@ -258,47 +221,28 @@ impl Doc {
             if given.iter().any(|(g, _)| g.name == n) {
                 return Err(self.err(name, format!("'{n}' is given twice")));
             }
-            // A number known at load (a param's value, baked as an if's
-            // is), or a text.
             let v = self.eval(value, &mut Vec::new())?;
-            if let Value::Str(t) = v {
+            let (x, text, said, tol, ends, requirement) = if let Value::Str(t) = v {
                 if !tol.is_empty() {
                     return Err(self.err(c, format!("'{n}' is given text, which takes no tolerance")));
                 }
-                given.push((
-                    ImportValue {
-                        name: n,
-                        value: f64::NAN,
-                        text: Some(t.into()),
-                        said: None,
-                        tol: None,
-                        file: self.file.clone(),
-                        line: value.line,
-                        col: value.col,
-                        ends: Vec::new(),
-                        requirement: None,
-                    },
-                    c.clone(),
-                ));
-                continue;
-            }
-            let said = if let Value::Field(_, s) = &v { s.clone() } else { None };
-            let f = self.as_field(v, value)?;
-            let x = self.const_of(value, f)?;
-            let requirement = units::UnitRequirement::of(value, x, said.as_deref());
-            let (tol, ends) = match tol.first() {
-                Some(t) => self.tol(&n, t, said.as_deref(), requirement.as_ref(), usage).map(|(b, u)| (Some(b), u))?,
-                None => (None, Vec::new()),
+                (f64::NAN, Some(t.into()), None, None, Vec::new(), None)
+            } else {
+                let said = if let Value::Field(_, s) = &v { s.clone() } else { None };
+                let f = self.as_field(v, value)?;
+                let x = self.const_of(value, f)?;
+                let requirement = units::UnitRequirement::of(value, x, said.as_deref());
+                let (tol, ends) = match tol.first() {
+                    Some(t) => self.tol(&n, t, said.as_deref(), requirement.as_ref(), usage).map(|(b, u)| (Some(b), u))?,
+                    None => (None, Vec::new()),
+                };
+                (x, None, said, tol, ends, requirement)
             };
-            given.push((ImportValue { name: n, value: x, text: None, said, tol, file: self.file.clone(), line: value.line, col: value.col, ends, requirement }, c.clone()));
+            given.push((ImportValue { name: n, value: x, text, said, tol, file: self.file.clone(), line: value.line, col: value.col, ends, requirement }, c.clone()));
         }
         Ok(given)
     }
 
-    /// Import value `g` (clause `at`) sets a param written in file `i`
-    /// (imported as `path`): refused where it names no `(param ...)` of
-    /// that file, or, where the file was already run (first imported at
-    /// `first`), where that run gave the param another value.
     pub(super) fn import_sets(&self, i: usize, g: &ImportValue, at: &Sexp, path: &str, first: Option<&str>) -> R<()> {
         let (f, n) = (&self.files[i], &g.name);
         let Some(binding) = f.bindings.get(n) else {
@@ -306,16 +250,12 @@ impl Doc {
             return Err(self.err_hint(at, format!("{} has no param '{n}'", f.name), closest(n, params)));
         };
         let not = |what: &str| Err(self.err(at, format!("'{n}' is {what}: an import sets params")));
-        // A text param: set by the run that read it (TextParam), the value
-        // asked the one that run read.
         if binding.file as usize != i && matches!(binding.value, BoundName::Param(_) | BoundName::Text { .. }) {
             let from = &self.files[binding.file as usize].name;
             return Err(self.err(at, format!("{n} is {from}'s: import {from} with it, before {}", f.name)));
         }
         if let BoundName::Text { param: t, .. } = binding.value {
             let p = &self.texts[t];
-            // CLI overrides and text cases may select a different effective
-            // value. Compare the defaults requested at the two import sites.
             let initial = f.given.iter().find(|v| v.name == *n).and_then(|v| v.text.as_deref()).unwrap_or(&p.default);
             return match first {
                 Some(first) if g.text.as_deref() != Some(initial) => Err(self.err_hint(
@@ -334,7 +274,6 @@ impl Doc {
         };
         let p = &self.params[k];
         let Some(first) = first else {
-            // Not set by its param form: a package form's (a solve's unknown).
             return if self.set_at.contains_key(&k) { Ok(()) } else { not("made by a package form, not by (param ...)") };
         };
         if let Some(s) = self.param_said.get(&k) {
@@ -345,8 +284,6 @@ impl Doc {
         let unit = self.param_said.get(&k).map_or("", |s| s.unit.quantity.unit());
         match self.set_at.get(&k) {
             Some(_) if p.default == g.value && g.tol.is_none_or(|t| p.tol == Some(t)) => {
-                // Compare what the two import sites wrote. A command-line
-                // override can give their shared, bare default a unit.
                 if let Some(rule) = self.param_requirements.get(&p.name) {
                     g.check_units(rule, n)?;
                 }
@@ -380,8 +317,6 @@ impl Doc {
             .contains(name)
     }
 
-    /// Imports copy these immutable references. A public name shadowed
-    /// later cannot change what another file reads.
     pub(super) fn defined(&mut self, name: &str, line: u32, value: BoundName) {
         let file = self.scope.file;
         self.files[file as usize].bindings.insert(name.to_string(), Binding { file, line, value });
@@ -392,9 +327,6 @@ impl Doc {
         }
     }
 
-    /// A name a top-level form of the file being read defines, as the
-    /// document names it: in a file imported under a namespace, `ns.name`
-    /// (`p.plate`, `p.q.plate` through a namespace inside it); else as written.
     pub(super) fn public(&self, name: &str) -> String {
         match &self.files[self.scope.file as usize].ns {
             Some(ns) => format!("{ns}.{name}"),
@@ -402,9 +334,6 @@ impl Doc {
         }
     }
 
-    /// A body or assembly, or a path from one (`arm/tip`), as the file
-    /// being read writes it, as the document names it: its first segment
-    /// read in the file's names (SourceFile::objects).
     pub(super) fn resolve(&self, path: &str) -> Result<String, String> {
         let (first, rest) = path.split_once('/').map_or((path, None), |(a, b)| (a, Some(b)));
         if let Some(n) = self.files[self.scope.file as usize].objects.get(first) {
@@ -416,8 +345,6 @@ impl Doc {
         Ok(path.to_string())
     }
 
-    /// A name (a body, an assembly, a path from one) written at `e`, as
-    /// the document names it (Doc::resolve).
     pub(super) fn path_of(&self, e: &Sexp) -> R<String> {
         self.resolve(&self.name_of(e)?).map_err(|m| self.err(e, m))
     }
@@ -433,14 +360,6 @@ impl Doc {
         }
     }
 
-    /// Whether a built-in's name read here (`at`, where it is written in
-    /// the file being read) means the file's own definition, which shadows
-    /// the built-in from where it is written on, wherever the read is run
-    /// from (a function's body is read where it is written). One name has
-    /// one meaning in a file: the built-in read anywhere before the file's
-    /// own definition of it (in a function or a `for`'s forms too), or a
-    /// definition of it an import brings, is an error naming both. std and
-    /// imported files keep the built-in: each reads its own names.
     pub(super) fn shadows(&mut self, name: &str, at: &Sexp) -> R<bool> {
         if self.scope.file == 0 || !is_reserved(name) || CONSTANTS.contains(&name) {
             return Ok(false);
@@ -449,8 +368,6 @@ impl Doc {
         let rename = |line| format!("rename the file's own at line {line} (my-{name}, say) to call the built-in {name} here");
         let before = |line| format!("'{name}' here is the built-in {name}, but this file defines its own '{name}' at line {line}");
         if let Some(&(line, col)) = file.own.get(name) {
-            // Its own, read after it is written and once it is defined (not
-            // in its own value).
             let defined = file.bindings.get(name).is_some_and(|b| b.file == self.scope.file);
             if (at.line, at.col) > (line, col) && defined {
                 return Ok(true);
@@ -472,30 +389,21 @@ impl Doc {
         Ok(false)
     }
 
-    /// The hint where a file's own definition of a built-in's name, called
-    /// at `at`, is no function of those arguments: the built-in was likely
-    /// meant.
     pub(super) fn shadow_hint(&self, name: &str) -> String {
         let line = self.scoped(name).map_or(0, |b| b.line);
         format!("'{name}' here is this file's own, defined at line {line}, not the built-in {name}: rename it (my-{name}, say) to call the built-in")
     }
 
-    /// A read of a name the file being read defines further on, not yet
-    /// defined: an error, at a top-level form or in a function (a file's
-    /// name means its own definition throughout, never std's before it).
     pub(super) fn later(&self, s: &str, at: &Sexp) -> Option<InkError> {
         let file = &self.files[self.scope.file as usize];
         let line = file.ahead.get(s).filter(|_| self.scope.file != 0 && self.scoped(s).is_none_or(|b| b.file != self.scope.file))?;
         Some(self.err_hint(at, format!("unknown name '{s}': it is defined at line {line}, after this"), Some("a file is read in order, so define a name before it is used".into())))
     }
 
-    /// The directory of the file being read: the paths it names are
-    /// relative to it (a function's, in its body).
     pub(super) fn dir(&self) -> &Path {
         &self.files[self.scope.file as usize].dir
     }
 
-    /// Why a name defined outside std is not visible here (Doc::scoped).
     pub(super) fn hidden_hint(&self, name: &str) -> Option<String> {
         let &(file, line) = self.origin.get(name).filter(|_| self.scope.file != 0 && !self.files[self.scope.file as usize].bindings.contains_key(name))?;
         Some(format!(
@@ -504,8 +412,6 @@ impl Doc {
         ))
     }
 
-    /// Where a form headed by a top-level form's name, written inside
-    /// `inside`, belongs: (t-span 0 2) in an assembly.
     pub(super) fn top_form_hint(&self, c: &Sexp, inside: &str) -> Option<String> {
         let head = c.list()?.first()?.sym()?;
         self.registry

@@ -4,9 +4,6 @@ use crate::eval::{Ctx, eval_interval_clamped, eval_point};
 use crate::graph::{BinOp, Graph, UnOp, Var};
 use crate::interval::I;
 
-/// A subset's search field, max(a + p0, -(b + p1)), rises with p0 and
-/// falls with p1 wherever it is; read through |.|, or both ways, p2 moves
-/// it either way; p3 it does not read.
 #[test]
 fn a_param_s_way_is_the_one_every_read_moves_the_output() {
     let mut g = Graph::new();
@@ -23,12 +20,6 @@ fn a_param_s_way_is_the_one_every_read_moves_the_output() {
     assert_eq!([0, 1, 2, 3].map(|k| t.param_way(k)), [Some(1), Some(-1), Some(0), None]);
 }
 
-/// A min of a and a + c reads c's slot to order them (Tape::apart), so a
-/// jump in c joins no earlier than that min, however `monotone` is
-/// decided: here with every value but the jumps taken as monotone (a
-/// wrong rule), c = atan2(x, z - 2.64) and a = |y| would join at a + c,
-/// and the min after it would order a and a + c by the slot of c as the
-/// second side left it.
 #[test]
 fn a_jump_joins_after_a_min_that_reads_it_to_order_two_values() {
     let mut g = Graph::new();
@@ -50,14 +41,6 @@ fn a_jump_joins_after_a_min_that_reads_it_to_order_two_values() {
     assert!(r[at as usize] as usize >= ordered, "atan2 at {at} joins at {}, before the min at {ordered} that reads it", r[at as usize]);
 }
 
-/// A simplified tape keeps its order but drops edges, so a jump's window
-/// can hold another jump that feeds nothing the window joins: here
-/// floor y joins at max(sin floor y, min(sin floor z + 10, floor y)),
-/// the min decided for floor y over the box (and, after floor x is
-/// taken as the case 0, for floor y plus 20 floor x), with floor z
-/// inside the window, read past it by cos. Its window ends where its
-/// value's last reader does; a window reaching floor z's join there
-/// read the max as the second side left it, -9 to -9 where f is -10.
 #[test]
 fn a_simplified_tape_joins_each_jump_where_its_value_is_last_read() {
     let mut g = Graph::new();
@@ -77,7 +60,6 @@ fn a_simplified_tape_joins_each_jump_where_its_value_is_last_read() {
     let h = g.sub(ck, c11);
     let b = [I::new(-1.0, 1.0), I::new(0.5, 1.5), I::new(0.2, 0.4)];
     let ctx = Ctx::new(0.0, vec![]);
-    // f(0.5, 0.7, 0.3) = sin 0 max (sin 0 + 10) min 0, plus cos 0 - 11: -10.
     let p = [0.5, 0.7, 0.3];
     let bound_of = |t: &Tape| {
         let mut ch = vec![BOTH; t.len()];
@@ -104,9 +86,6 @@ fn a_simplified_tape_joins_each_jump_where_its_value_is_last_read() {
     }
 }
 
-/// A term shared by many is one conjunct, whatever the paths to it: a
-/// sphere's field under twenty emaxes of itself with itself is one term
-/// (walked as a tree, 2^20 of them; thirty levels, 16 GiB).
 #[test]
 fn conjuncts_are_as_many_as_the_instructions_at_most() {
     let mut g = Graph::new();
@@ -125,10 +104,6 @@ fn conjuncts_are_as_many_as_the_instructions_at_most() {
     assert!(terms.len() <= t.len() && terms.len() == 1, "{} terms of a tape {} long", terms.len(), t.len());
 }
 
-/// A min of a and a - c, c > 0 (a blend below what it rounds, named),
-/// is the blend wherever c's bounds are above 0, though a's and the
-/// blend's bounds overlap (each reads a, here x^2 over a box about
-/// 0).
 #[test]
 fn a_min_of_a_and_a_less_c_is_ordered_by_c() {
     let mut g = Graph::new();
@@ -144,7 +119,6 @@ fn a_min_of_a_and_a_less_c_is_ordered_by_c() {
         let mut ch = vec![BOTH; t.len()];
         let b = [I::new(-1.0, 1.0), I::new(-0.5, 0.5), I::point(0.0)];
         let r = crate::eval::eval_interval(&t, &Ctx::new(0.0, vec![]), b, Some(&mut ch));
-        // The blend's own bound: x^2 - (y^2 + 1) over the box.
         assert!(r.lo >= -1.25 - 1e-12 && r.hi <= 0.0, "{r:?}");
         let i = t.len() - 1;
         let picked = match ch[i] {
@@ -156,11 +130,6 @@ fn a_min_of_a_and_a_less_c_is_ordered_by_c() {
     }
 }
 
-/// A tape simplified by its sign choices over a box has its sign (below,
-/// at or above 0) at every point of the box: through mins, maxes, an
-/// emax, a negation and a product with a positive factor, and where a
-/// branch reads 0 throughout a slab (max(0, floor(z + 0.5)), which no
-/// choice may drop as below 0).
 #[test]
 fn sign_choices_keep_the_sign_everywhere() {
     let mut g = Graph::new();
@@ -208,4 +177,53 @@ fn sign_choices_keep_the_sign_everywhere() {
         }
     }
     assert!(made > 8, "choices made in {made} boxes");
+}
+
+#[test]
+fn positive_subnormal_seam_gap_never_collapses_to_one_sheet() {
+    let delta = f64::from_bits(1);
+    let mut g = Graph::new();
+    let y = g.var(Var::Y);
+    let (four, d) = (g.constant(4.0), g.constant(delta));
+    let fy = g.mul(four, y);
+    let below = g.add(fy, d);
+    let above = g.sub(fy, d);
+    let f = g.select(y, below, above);
+    let tape = Tape::new(&g, f);
+    let ctx = Ctx::new(0.0, vec![]);
+    let bx = [I::new(-0.5, 0.5); 3];
+    let mut ch = vec![BOTH; tape.len()];
+    crate::eval::eval_interval(&tape, &ctx, bx, Some(&mut ch));
+    assert_eq!(ch[tape.len() - 1], BOTH);
+
+    let grads = crate::eval::eval_interval_grad_every(&tape, &ctx, bx);
+    let at = crate::eval::eval_interval_grad_every(&tape, &ctx, [I::point(0.0); 3]);
+    let held = tape.sheet(&ch, &grads, Some((&at, [0.5; 3])), [0.0, 1.0, 0.0]);
+    assert!(matches!(held, super::Sheet::Thin(t) if t > 0.0), "subnormal seam gap must not collapse to Sheet::One: {held:?}");
+
+    let live = tape.live(&ch);
+    let grads_live = crate::eval::eval_interval_grad_live(&tape, &ctx, bx, &ch, &live);
+    let sheets = tape.sheets_live(&ch, &grads_live, live);
+    let mut scratch = super::SheetScratch::default();
+    for need_thin in [false, true] {
+        let mut pv = super::PointValues::new(&tape, &ctx, [0.0; 3], &ch, sheets.live());
+        let lazy = sheets.sheet_lazy(&mut pv, [0.5; 3], need_thin, [0.0, 1.0, 0.0], &mut scratch);
+        assert!(matches!(lazy, super::Sheet::Thin(t) if t > 0.0), "need_thin={need_thin}: {lazy:?}");
+    }
+
+    // Also verify a positive subnormal slope difference * half never underflows to 0.0.
+    let mut g2 = Graph::new();
+    let (x2, y2) = (g2.var(Var::X), g2.var(Var::Y));
+    let (four2, d2) = (g2.constant(4.0), g2.constant(delta));
+    let b1 = g2.mul(four2, y2);
+    let dx2 = g2.mul(d2, x2);
+    let b2 = g2.add(b1, dx2);
+    let f2 = g2.select(y2, b1, b2);
+    let t2 = Tape::new(&g2, f2);
+    let mut ch2 = vec![BOTH; t2.len()];
+    crate::eval::eval_interval(&t2, &ctx, bx, Some(&mut ch2));
+    let g2_all = crate::eval::eval_interval_grad_every(&t2, &ctx, bx);
+    let at2 = crate::eval::eval_interval_grad_every(&t2, &ctx, [I::point(0.0); 3]);
+    let held2 = t2.sheet(&ch2, &g2_all, Some((&at2, [0.25; 3])), [0.0, 1.0, 0.0]);
+    assert!(matches!(held2, super::Sheet::Thin(t) if t > 0.0), "subnormal slope gap must not collapse to Sheet::One: {held2:?}");
 }

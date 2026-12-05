@@ -1,50 +1,14 @@
-//! A tape's period in one of its variables, shown from how it is built:
-//! never sampled.
-//!
-//! `period(tapes, v, ctx)` gives a base a > 0, an exact rational, such
-//! that each tape, as the kernel evaluates it in ctx, is unchanged by v ->
-//! v + 2 pi m / a, for every integer m and every value of the ranged
-//! params and the coordinates. As the kernel evaluates it: an instruction
-//! the evaluator takes in floats in ctx (eval::fixed: constants and params
-//! no ranged one among them, a select's branches included) is the float it
-//! computes (eval::fixed_value); any other is its operation on the real
-//! numbers it reads (`(real a)` is a's value, a real number). v is t or a
-//! param ctx ranges (else what reads it would be floats).
-//! The rules, each an identity in real numbers:
-//! - v is linear in v: c v + w, c an exact rational times a whole power
-//!   of pi (deg->rad and rad->deg scale by pi / 180 and 180 / pi, pi
-//!   exact: a turn of k degrees a second repeats every 360 / k), w anything not
-//!   reading v. Sums and differences of such forms, a negation, and a
-//!   product with or quotient by a value whose real number is known
-//!   exactly (a float, or exact arithmetic of floats) stay linear, the
-//!   coefficients computed exactly; where an exact value would not fit
-//!   (a 128-bit fraction) nothing is shown;
-//! - sin and cos of c v + w are unchanged by a shift s with c s a multiple
-//!   of 2 pi; tan, with c s a multiple of pi;
-//! - any operation of values unchanged and values not reading v is
-//!   unchanged.
-//!
-//! Then a is the greatest rational each coefficient inside sin and cos (2
-//! c for tan) is a whole multiple of, and the shift 2 pi / a is enclosed,
-//! every conversion to floats rounded outward. Any other use of v (a
-//! product of two forms, a form in a select's condition or at the output;
-//! a tape reading a form, which may read v inside) shows no period: None.
-//! A tape that does not read v is unchanged by every shift
-//! (`Shown::Every`).
-//!
-//! `quotient(tapes, ctx)` asks one period of each range longer than one:
-//! a search over the rest asks the same values again.
-//!
-//! `clocks` finds the expressions of t alone tapes read t through, and
-//! `period_in` their period in one; `keeps` checks, by the same rules,
-//! that a shift of several values at once leaves them unchanged.
+//! `period(tapes, v, ctx)`: an exact rational a > 0 such that each tape, as
+//! evaluated in ctx, is unchanged by v -> v + 2 pi m / a for every integer m:
+//! fixed instructions are the floats the evaluator computes, others their
+//! operations on reals. Coefficients are rationals times a whole power of pi.
 
 use crate::eval::{Ctx, fixed, fixed_value, span_mid};
 use crate::graph::{BinOp, UnOp, Var};
 use crate::interval::{self, I};
 use crate::tape::{Op, Tape};
 
-/// An exact rational n / d: d > 0, in lowest terms.
+/// d > 0, in lowest terms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Q {
     n: i128,
@@ -52,7 +16,6 @@ pub struct Q {
 }
 
 impl Q {
-    /// n / d in lowest terms; None where d is 0 or a sign overflows.
     fn new(n: i128, d: i128) -> Option<Q> {
         if d == 0 {
             return None;
@@ -62,8 +25,6 @@ impl Q {
         Some(if d < 0 { Q { n: n.checked_neg()?, d: d.checked_neg()? } } else { Q { n, d } })
     }
 
-    /// The real number the float f is; None where it is not finite or
-    /// does not fit.
     fn of(f: f64) -> Option<Q> {
         if !f.is_finite() {
             return None;
@@ -104,15 +65,11 @@ impl Q {
         self.mul(Q::new(o.d, o.n)?)
     }
 
-    /// An enclosure of it.
     pub fn value(&self) -> I {
         interval::bin(BinOp::Div, whole(self.n), whole(self.d)).0
     }
 }
 
-/// An exact coefficient: a rational times a whole power of pi (deg->rad
-/// and rad->deg scale by pi / 180 and 180 / pi with pi exact: UnOp::Rad,
-/// UnOp::Deg).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Coef {
     q: Q,
@@ -120,8 +77,6 @@ pub struct Coef {
 }
 
 impl Coef {
-    /// An enclosure of 2 pi / it, the shift it is the base of: 2 pi^(1 -
-    /// k) / q, each factor enclosed.
     pub fn shift(&self) -> I {
         let pi = I::new(std::f64::consts::PI, std::f64::consts::PI.next_up());
         let e = 1 - self.pi as i32;
@@ -130,21 +85,19 @@ impl Coef {
         interval::bin(BinOp::Div, mul_o(I::point(2.0), power), self.q.value()).0
     }
 
-    /// A full period from the start, only when its outward-rounded end
-    /// actually shortens the supplied span. Witnesses must stay inside it.
+    /// Only where its outward-rounded end shortens the span. Witnesses must stay
+    /// inside it.
     pub fn window(&self, (lo, hi): (f64, f64)) -> Option<(f64, f64)> {
         let p = self.shift().hi;
         let end = interval::add_up(lo, p);
         (p.is_finite() && p > 0.0 && end < hi).then_some((lo, end))
     }
 
-    /// n times it.
     pub fn times(self, n: i128) -> Option<Coef> {
         self.by(Q::new(n, 1)?, false)
     }
 
-    /// The sum, of one power of pi: None where the powers differ or it
-    /// does not fit; Some(None) where it is 0.
+    /// Some(None) where it is 0.
     pub fn plus(self, o: Coef) -> Option<Option<Coef>> {
         if self.pi != o.pi {
             return None;
@@ -153,17 +106,14 @@ impl Coef {
         Some((q.n != 0).then_some(Coef { q, pi: self.pi }))
     }
 
-    /// Times or over the rational x.
     fn by(self, x: Q, over: bool) -> Option<Coef> {
         Some(Coef { q: if over { self.q.div(x)? } else { self.q.mul(x)? }, ..self })
     }
 
-    /// The shift it is the base of, exactly: 2 pi / it.
     pub fn period(self) -> Option<Coef> {
         Some(Coef { q: Q { n: 2, d: 1 }.div(self.q)?, pi: 1i8.checked_sub(self.pi)? })
     }
 
-    /// Its value, enclosed: q pi^k, each factor enclosed.
     pub fn value(&self) -> I {
         let pi = I::new(std::f64::consts::PI, std::f64::consts::PI.next_up());
         let power = (0..self.pi.unsigned_abs()).fold(I::point(1.0), |a, _| mul_o(a, pi));
@@ -172,9 +122,6 @@ impl Coef {
     }
 }
 
-/// The greatest coefficient each of `cs` is a whole multiple of: the gcd of
-/// their numerators over a common denominator, over it. None where their
-/// powers of pi differ, or it does not fit.
 pub fn common_base(cs: &[Coef]) -> Option<Coef> {
     let pi = cs.first()?.pi;
     if cs.iter().any(|c| c.pi != pi) {
@@ -189,50 +136,33 @@ fn mul_o(a: I, b: I) -> I {
     interval::bin(BinOp::Mul, a, b).0
 }
 
-/// An enclosure of the whole number n: its float, or the floats either
-/// side where that is rounded.
 fn whole(n: i128) -> I {
     let f = n as f64;
-    // f's own value, exactly, where it fits (|f| < 2^127): n's float is n.
+    // f's own value, exactly, where it fits (|f| < 2^127).
     let exact = f.abs() < 1.7e38 && f as i128 == n;
     if exact { I::point(f) } else { I::new(f.next_down(), f.next_up()) }
 }
 
-/// What `period` shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Shown {
-    /// The tapes do not read v: every shift keeps them.
     Every,
-    /// Every shift by a multiple of 2 pi / base keeps them.
     Base(Coef),
 }
 
-/// What an instruction is, as a function of v.
 #[derive(Clone, Copy)]
 enum Is {
-    /// It does not read v: its real value, where known exactly.
     Free(Option<Q>),
-    /// c v plus something not reading v.
     Lin(Coef),
-    /// c v plus something the shifts the coefficients `seen` allow leave unchanged (a floor of a
-    /// form: the form less its fraction, which repeats). No form of its own; in a sum its c v may
-    /// cancel against another's, leaving what is kept (a repeat along a path: s - p floor(s / p)).
+    /// c v plus what the shifts allowed keep (a floor of a form); its c v may cancel
+    /// against another's in a sum (s - p floor(s / p)).
     LinKept(Coef),
-    /// Unchanged by the shifts the coefficients `seen` allow.
     Kept,
 }
 
-/// The period of `tapes` in `v` as evaluated in `ctx` (the module's
-/// contract). None: no period shown.
 pub fn period(tapes: &[&Tape], v: Var, ctx: &Ctx) -> Option<Shown> {
     period_kept(tapes, v, ctx, &[])
 }
 
-/// `period`, where each var of `kept` stands for a value that every shift
-/// by a whole multiple of 2 pi / its coefficient keeps (None: every shift),
-/// and that is otherwise unknown: a shape turned with v whose own turn
-/// symmetry absorbs the turn. Each coefficient joins the ones sin and cos
-/// read, so the base is a whole divisor of it too.
 pub fn period_kept(tapes: &[&Tape], v: Var, ctx: &Ctx, kept: &[(Var, Option<Coef>)]) -> Option<Shown> {
     if let Var::Param(k) = v
         && ctx.p_spans.get(k).is_none()
@@ -251,9 +181,6 @@ pub fn period_kept(tapes: &[&Tape], v: Var, ctx: &Ctx, kept: &[(Var, Option<Coef
     common_base(&seen).map(Shown::Base)
 }
 
-/// A tape's value as a function of v: c v plus what does not read v
-/// (Some(Some(c)), c never 0), or not reading v (Some(None)). None: any
-/// other.
 pub fn form(tape: &Tape, v: Var, ctx: &Ctx) -> Option<Option<Coef>> {
     match read(tape, v, ctx, &[], &mut Vec::new())? {
         Is::Lin(c) => Some(Some(c)),
@@ -262,12 +189,8 @@ pub fn form(tape: &Tape, v: Var, ctx: &Ctx) -> Option<Option<Coef>> {
     }
 }
 
-/// What the tape's output is as a function of v (the module's rules),
-/// each coefficient sin and cos read pushed to `seen`. None: a use of v
-/// the rules do not read.
 fn read(tape: &Tape, v: Var, ctx: &Ctx, kept: &[(Var, Option<Coef>)], seen: &mut Vec<Coef>) -> Option<Is> {
     let mut is: Vec<Is> = Vec::with_capacity(tape.ssa.len());
-    // The floats the evaluator takes its fixed instructions as.
     let mut floats: Vec<f64> = vec![f64::NAN; tape.ssa.len()];
     for (i, ins) in tape.ssa.iter().enumerate() {
         let (args, n) = Tape::reads(&tape.ssa, i);
@@ -295,9 +218,7 @@ fn read(tape: &Tape, v: Var, ctx: &Ctx, kept: &[(Var, Option<Coef>)], seen: &mut
         let reads = (0..n).any(|j| !matches!(arg(j), Is::Free(..)));
         let out = match ins.op {
             Op::Var(w) if same(w, v) => Is::Lin(Coef { q: Q { n: 1, d: 1 }, pi: 0 }),
-            // Unchanged by the shifts its coefficient allows: no known value.
             Op::Var(w) if kept.iter().any(|k| same(k.0, w)) => Is::Free(None),
-            // The float the evaluator computes, and so its value.
             _ if fixed(tape, ctx, i) => {
                 floats[i] = fixed_value(ins, |a| floats[a as usize], ctx);
                 Is::Free(Q::of(floats[i]))
@@ -315,7 +236,6 @@ fn read(tape: &Tape, v: Var, ctx: &Ctx, kept: &[(Var, Option<Coef>)], seen: &mut
             }),
             _ if !(0..n).any(|j| matches!(arg(j), Is::Lin(_) | Is::LinKept(_))) => Is::Kept,
             Op::Un(UnOp::Neg) => again(arg(0), lin(arg(0))?.by(Q { n: -1, d: 1 }, false)?),
-            // Degrees in radians, and back: pi exact.
             Op::Un(UnOp::Rad) => {
                 let c = lin(arg(0))?;
                 again(arg(0), Coef { q: c.q.div(Q { n: 180, d: 1 })?, pi: c.pi.checked_add(1)? })
@@ -351,8 +271,8 @@ fn read(tape: &Tape, v: Var, ctx: &Ctx, kept: &[(Var, Option<Coef>)], seen: &mut
                 (a @ (Is::Lin(c) | Is::LinKept(c)), Is::Free(Some(x))) if x.n != 0 => again(a, c.by(x, true)?),
                 _ => return None,
             },
-            // A form plus what is kept, read by what repeats: its shifts, that also keep the rest
-            // (the base found is a divisor of every coefficient seen), keep this.
+            // The base found divides every coefficient seen, so its shifts keep the rest
+            // too.
             Op::Un(UnOp::Sin | UnOp::Cos) => {
                 seen.push(lin(arg(0))?);
                 Is::Kept
@@ -361,8 +281,8 @@ fn read(tape: &Tape, v: Var, ctx: &Ctx, kept: &[(Var, Option<Coef>)], seen: &mut
                 seen.push(lin(arg(0))?.by(Q { n: 2, d: 1 }, false)?);
                 Is::Kept
             }
-            // The floor of a form c v + f is the form less its fraction, which every shift of v by
-            // 1 / c keeps, as sin and cos of 2 pi c v are kept.
+            // floor(c v + f) is the form less its fraction, which every shift by 1 / c
+            // keeps.
             Op::Un(UnOp::Floor) => {
                 let c = lin(arg(0))?;
                 seen.push(Coef { q: c.q.mul(Q { n: 2, d: 1 })?, pi: c.pi.checked_add(1)? });
@@ -375,7 +295,6 @@ fn read(tape: &Tape, v: Var, ctx: &Ctx, kept: &[(Var, Option<Coef>)], seen: &mut
     Some(is.last().copied().unwrap_or(Is::Free(None)))
 }
 
-/// A form's coefficient, with or without what is kept beside it (None: neither).
 fn lin(a: Is) -> Option<Coef> {
     match a {
         Is::Lin(c) | Is::LinKept(c) => Some(c),
@@ -383,7 +302,6 @@ fn lin(a: Is) -> Option<Coef> {
     }
 }
 
-/// `a`, a form (with or without what is kept beside it), with its coefficient now c.
 fn again(a: Is, c: Coef) -> Is {
     match a {
         Is::LinKept(_) => Is::LinKept(c),
@@ -395,19 +313,11 @@ fn same(a: Var, b: Var) -> bool {
     matches!((a, b), (Var::X, Var::X) | (Var::Y, Var::Y) | (Var::Z, Var::Z) | (Var::T, Var::T)) || matches!((a, b), (Var::Param(p), Var::Param(q)) if p == q)
 }
 
-fn gcd(mut a: u128, mut b: u128) -> u128 {
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    a.max(1)
+fn gcd(a: u128, b: u128) -> u128 {
+    crate::exact::gcd(a, b).max(1)
 }
 
-/// ctx with each independent ranged param, and t's span, longer than a
-/// period the tapes show in it (`period`; none where a derived param they
-/// read rests on it) narrowed to one period from its low end (rounded up),
-/// its band with it: every value the tapes take over ctx they take over
-/// the result, at values inside ctx's spans (a moment past the period is
-/// one in it moved by whole periods). None: nothing narrowed.
+/// Every value the tapes take over ctx they take over the result.
 pub fn quotient(tapes: &[&Tape], ctx: &Ctx) -> Option<Ctx> {
     let read: Vec<u32> = tapes.iter().flat_map(|t| t.ssa.iter()).filter_map(|i| if let Op::Var(Var::Param(k)) = i.op { Some(k) } else { None }).collect();
     let one = |v: Var, (lo, hi): (f64, f64)| -> Option<(f64, f64)> {
@@ -436,9 +346,6 @@ mod tests {
     use super::*;
     use crate::graph::Graph;
 
-    /// The period in t of the expression `f` builds (params at `values`,
-    /// those `ranged` over their bands), enclosed: None where none is
-    /// shown, Some(None) where t is not read.
     fn shown_over(values: &[f64], ranged: &[(u32, (f64, f64))], f: impl Fn(&mut Graph, u32) -> u32) -> Option<Option<I>> {
         let mut g = Graph::new();
         let t = g.var(Var::T);
@@ -461,11 +368,6 @@ mod tests {
         g.un(op, a)
     }
 
-    /// Each rule: whole multiples of one coefficient (written as a
-    /// product with a float, or a quotient by a whole number) repeat
-    /// together; two floats repeat together only over the period of their
-    /// exact gcd; a form outside sin and cos, and a product of forms, do
-    /// not repeat.
     #[test]
     fn periods_are_shown_from_how_a_tape_is_built() {
         let tau = std::f64::consts::TAU;
@@ -499,12 +401,8 @@ mod tests {
         assert_eq!(shown(&[], |g, _| g.constant(1.0)), Some(None));
     }
 
-    /// A coefficient that is arithmetic in real numbers is that real
-    /// number, not its float: 1 + p read as a real (a warp's x moved to
-    /// the param p = 0.1) is not 1.1's float, so sin((1 + p) t) and sin(1.1
-    /// t) do not repeat together over 2 pi / 1.1 (at t = 1e16 they differ
-    /// by 0.094), only over their exact gcd's period. Taken in floats
-    /// (1 + p fixed), they are one coefficient.
+    /// 1 + p read as a real is not 1.1's float: sin((1 + p) t) and sin(1.1 t) differ
+    /// by 0.094 at t = 1e16.
     #[test]
     fn a_real_coefficient_is_its_real_number() {
         let pair = |real: bool| {
@@ -523,10 +421,6 @@ mod tests {
         assert!(matches!(pair(false), Some(Some(p)) if (p.mid() - std::f64::consts::TAU / 1.1).abs() < 1e-12), "{:?}", pair(false));
     }
 
-    /// A select of a ranged param is real arithmetic whichever branch
-    /// its condition picks, as the evaluator takes it (eval::fixed): 1 +
-    /// (select c 0.1 q), c = -1, q ranged, is 1 + 0.1 in real numbers, not
-    /// 1.1's float; with q a point it is the float the evaluator computes.
     #[test]
     fn a_select_of_a_ranged_param_is_real() {
         let pair = |ranged: &[(u32, (f64, f64))]| {
@@ -547,9 +441,6 @@ mod tests {
         assert!(matches!(pair(&[]), Some(Some(p)) if (p.mid() - tau_11).abs() < 1e-12), "{:?}", pair(&[]));
     }
 
-    /// A turn written in degrees (deg->rad, pi exact) has a period with no
-    /// pi in it: sin(deg->rad(360 t)) repeats every 1 exactly, and with
-    /// rad->deg back, every 2 pi.
     #[test]
     fn a_turn_in_degrees_has_an_exact_period() {
         let got = shown(&[], |g, t| {
@@ -567,10 +458,82 @@ mod tests {
         assert!(matches!(back, Some(Some(p)) if p.lo <= std::f64::consts::TAU && std::f64::consts::TAU.next_up() <= p.hi), "{back:?}");
     }
 
-    /// The period's enclosure holds it where its fraction's terms are not
-    /// floats: sin(t a b / c / d) with a..d whole numbers about 2^30, the
-    /// base 670773797348616147 / 1085022332563062331, its period
-    /// 10.163480453275372698..., strictly between two floats.
+    #[test]
+    fn folded_rational_gear_rates_share_a_period() {
+        let mut g = Graph::new();
+        let t = g.var(Var::T);
+        let one = g.constant(1.0);
+        let degrees = g.constant(360.0);
+        let turn = g.mul(degrees, t);
+        let tapes = [3.0, 6.0, 7.0].map(|teeth| {
+            let teeth = g.constant(teeth);
+            let ratio = g.bin(BinOp::Div, one, teeth);
+            assert!(g.as_const(ratio).is_some(), "the ratio folds in a scalar definition");
+            let geared = g.mul(turn, ratio);
+            let radians = g.un(UnOp::Rad, geared);
+            let wave = g.un(UnOp::Cos, radians);
+            Tape::new(&g, wave)
+        });
+        let tapes = tapes.each_ref();
+        let ctx = Ctx { t_span: Some((0.0, 100.0)), ..Ctx::new(0.0, vec![]) };
+        assert_eq!(period(&tapes, Var::T, &ctx), Some(Shown::Base(Coef { q: Q::new(1, 21).unwrap(), pi: 1 })));
+        let (_, hi) = quotient(&tapes, &ctx).unwrap().t_span.unwrap();
+        assert!((42.0..=42.0 + 1e-12).contains(&hi), "{hi}");
+    }
+
+    #[test]
+    fn rounded_gear_rate_literals_do_not_share_short_periods_with_fractions() {
+        use crate::exact::{Exact, Ratio};
+        for (written, teeth) in [("0.3333333333333333", 3.0), ("0.14285714285714285", 7.0)] {
+            let mut g = Graph::new();
+            let t = g.var(Var::T);
+            let one = g.constant(1.0);
+            let teeth = g.constant(teeth);
+            let fraction = g.bin(BinOp::Div, one, teeth);
+            let rounded = g.constant(written.parse().unwrap());
+            let literal = g.real_constant(rounded, Exact::of(Ratio::of_decimal(written).unwrap()));
+            let tapes = [fraction, literal].map(|rate| {
+                let angle = g.mul(t, rate);
+                let wave = g.un(UnOp::Sin, angle);
+                Tape::new(&g, wave)
+            });
+            let ctx = Ctx { t_span: Some((0.0, 1000.0)), ..Ctx::new(0.0, vec![]) };
+            assert!(quotient(&tapes.each_ref(), &ctx).is_none(), "{written}");
+        }
+    }
+
+    #[test]
+    fn rational_scales_of_spatial_fields_keep_float_coefficients() {
+        use crate::exact::{Exact, Ratio};
+        let mut g = Graph::new();
+        let x = g.var(Var::X);
+        let plain = g.constant(25.4);
+        let written = g.real_constant(plain, Exact::of(Ratio::of_decimal("25.4").unwrap()));
+        let spatial = g.mul(written, x);
+        assert_eq!(spatial, g.mul(plain, x));
+    }
+
+    #[test]
+    fn decimal_scales_of_motion_keep_float_coefficients() {
+        use crate::exact::{Exact, Ratio};
+        let mut g = Graph::new();
+        let t = g.var(Var::T);
+        let three = g.constant(3.0);
+        let ten = g.constant(10.0);
+        let fraction = g.bin(BinOp::Div, three, ten);
+        let plain = g.constant(0.3);
+        let written = g.real_constant(plain, Exact::of(Ratio::new(3, 10).unwrap()));
+        assert_eq!(g.real_value(fraction), g.real_value(written));
+        let float_motion = g.mul(plain, t);
+        assert_eq!(g.mul(written, t), float_motion);
+        assert_ne!(g.mul(fraction, t), float_motion);
+
+        let two = g.constant(2.0);
+        let derived = g.bin(BinOp::Div, written, two);
+        let plain = g.constant(0.3 / 2.0);
+        assert_eq!(g.mul(derived, t), g.mul(plain, t));
+    }
+
     #[test]
     fn a_period_is_enclosed_outward() {
         let rates = [1128473121.0, 1188816614.0, 1250991818.0, 1734659359.0];
@@ -582,7 +545,6 @@ mod tests {
             }
             g.un(UnOp::Sin, f)
         });
-        // The float below it (10.16348045327537263915...) and the one above.
         let below = 10.163480453275373_f64;
         assert!(matches!(got, Some(Some(p)) if p.lo <= below && below.next_up() <= p.hi), "{got:?}");
     }

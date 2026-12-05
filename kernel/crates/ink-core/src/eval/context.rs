@@ -1,37 +1,22 @@
-//! Evaluation inputs and the spans and derivations of ranged parameters.
-
 use crate::graph::{Var, bin_f64, un_f64};
 use crate::interval::I;
 use crate::tape::{Op, Tape};
 
-/// Values of the non-spatial inputs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ctx {
     pub t: f64,
     pub params: Vec<f64>,
-    /// When set, interval evaluation treats time as this whole range (point
-    /// evaluation still uses `t`): rates over a step of a motion
-    /// (ink_kernel::motion) bound how far things move in it.
     pub t_span: Option<(f64, f64)>,
-    /// Params interval evaluation treats as ranges (tolerances), so a proof
-    /// covers every value in each span (point evaluation still uses
-    /// `params`, which proofs keep inside the spans).
     pub p_spans: ParamSpans,
 }
 
 impl Ctx {
-    /// The params at these values, at moment t (no spans).
     pub const fn new(t: f64, params: Vec<f64>) -> Ctx {
         Ctx { t, params, t_span: None, p_spans: ParamSpans::NONE }
     }
 
-    /// What evaluating `tapes` reads of the context: the params they
-    /// read (Tape::params_read), and the derivations of those that are
-    /// derived, in order, with what each reads in turn (what it derives,
-    /// reads and its equations read), sorted.
     pub fn read_by(&self, tapes: &[&Tape]) -> (Vec<u32>, Vec<std::sync::Arc<dyn Derive>>) {
         let mut read: Vec<u32> = tapes.iter().flat_map(|t| t.params_read()).collect();
-        // Each derivation reads only those before it: one pass from the last.
         let mut derive = Vec::new();
         for d in self.p_spans.derive.0.iter().rev() {
             if d.owns().iter().any(|k| read.contains(k)) {
@@ -44,13 +29,27 @@ impl Ctx {
         (read, derive)
     }
 
-    /// The context as evaluating `tapes` reads it (`read_by`): t and its
-    /// span, the ranged params read and what derives them, and the values
-    /// of the params read; every other param NaN and unranged, and none
-    /// past the last kept. A cached answer is computed from this context
-    /// and keyed by all of it (`fingerprint`), so it cannot read what its
-    /// key leaves out; a witness found in it names only the ranged params
-    /// read (the answer is the same at any value of the others).
+    /// Bit for bit: NaN params alike, -0 apart from 0.
+    pub(super) fn same(&self, other: &Ctx) -> bool {
+        let bits = |a: f64, b: f64| a.to_bits() == b.to_bits();
+        let pair = |a: (f64, f64), b: (f64, f64)| bits(a.0, b.0) && bits(a.1, b.1);
+        let (p, q) = (&self.p_spans, &other.p_spans);
+        bits(self.t, other.t)
+            && self.params.len() == other.params.len()
+            && self.params.iter().zip(&other.params).all(|(&a, &b)| bits(a, b))
+            && match (self.t_span, other.t_span) {
+                (None, None) => true,
+                (Some(a), Some(b)) => pair(a, b),
+                _ => false,
+            }
+            && p.mask == q.mask
+            && p.derive == q.derive
+            && p.list.len() == q.list.len()
+            && p.list.iter().zip(&q.list).all(|(a, b)| a.k == b.k && a.derived == b.derived && pair(a.span, b.span) && pair(a.band, b.band))
+    }
+
+    /// A cached answer is computed from this context and keyed by all of it
+    /// (`fingerprint`), so it cannot read what its key leaves out.
     pub fn project(&self, tapes: &[&Tape]) -> Ctx {
         let (keep, derive) = self.read_by(tapes);
         let mut params = vec![f64::NAN; keep.last().map_or(0, |&k| k as usize + 1)];
@@ -62,17 +61,11 @@ impl Ctx {
         Ctx { params, p_spans: ParamSpans { mask, list, derive: Derivations(derive) }, ..self.clone() }
     }
 
-    /// Hash all of the context a question reads into `fp` (of a projected
-    /// one: `project`): t and its span where a tape reads t (an answer that
-    /// names a moment gives the asker's: query::clearance), the
-    /// params by their numbers in it
-    /// (`names`); a ranged param by the model's number too, which a
-    /// witness's `params` give; and what derives the derived ones, as data
-    /// (Derive::fingerprint). False: a derivation is not data.
+    /// False: a derivation is not data, so the answer must not be cached.
     pub fn fingerprint(&self, fp: &mut crate::graph::Fingerprint, names: &crate::tape::Names) -> bool {
-        // Every field, named: one added must be hashed too.
+        // Every field destructured: one added must be hashed too.
         let Ctx { t, params, t_span, p_spans } = self;
-        // `mask` is the ranged params' numbers' bits, hashed with them.
+        // `mask` is the bits of `list`'s indices, hashed with them.
         let ParamSpans { mask: _, list, derive } = p_spans;
         fp.word(names.reads_t as u64);
         if names.reads_t {
@@ -91,11 +84,10 @@ impl Ctx {
         derive.0.iter().all(|d| {
             fp.word(d.tapes().len() as u64);
             d.tapes().iter().for_each(|t| t.fingerprint(fp, names));
-            d.fingerprint(fp, names)
+            d.fingerprint(fp, names).map(|code| fp.key(code)).is_some()
         })
     }
 
-    /// Param k's range: its span, else its value.
     pub fn param(&self, k: u32) -> I {
         match self.p_spans.get(k) {
             Some((lo, hi)) => I::new(lo, hi),
@@ -103,16 +95,11 @@ impl Ctx {
         }
     }
 
-    /// Whether t and every ranged param lie in their spans (where a witness
-    /// must be).
     pub fn in_scope(&self) -> bool {
         self.t_span.is_none_or(|(a, b)| a <= self.t && self.t <= b)
             && self.p_spans.list.iter().all(|s| s.span.0 <= self.params[s.k as usize] && self.params[s.k as usize] <= s.span.1)
     }
 
-    /// The same, with t and the ranged params moved to the middles of their
-    /// spans where they lie outside them (a nominal value may lie outside
-    /// its tolerance band).
     pub fn into_scope(&self) -> Ctx {
         let mut c = self.clone();
         if let Some(s) = c.t_span
@@ -130,16 +117,8 @@ impl Ctx {
         c
     }
 
-    /// One point of the scope: t, and every ranged param narrowed to its
-    /// value, still ranged (so an expression reading it keeps its meaning
-    /// in real numbers: Tape::fixed). Confirming a witness happens here. A
-    /// derived param's span is then its enclosure at that point (it is
-    /// confirmed for every value there, so for its own).
     pub fn point(&self) -> Ctx {
         let mut c = Ctx { t_span: None, ..self.clone() };
-        // A derived span encloses its param over the others' spans; at a
-        // point outside them (a witness must lie inside: in_scope), start
-        // from its band.
         let outside = self.p_spans.list.iter().any(|s| !s.derived && !(s.span.0..=s.span.1).contains(&self.params[s.k as usize]));
         for s in c.p_spans.list.iter_mut() {
             if !s.derived {
@@ -153,7 +132,6 @@ impl Ctx {
         c
     }
 
-    /// Param k's span narrowed to `span` (inside it), its value at the middle.
     pub fn with_param(&self, k: u32, span: (f64, f64)) -> Ctx {
         let mut c = self.clone();
         let mut widened = false;
@@ -163,8 +141,6 @@ impl Ctx {
             s.span = span;
             c.params[k as usize] = span_mid(span);
         }
-        // Derived spans enclose their params over the spans they were
-        // derived over, so over a wider one they start from their bands.
         if widened {
             for s in c.p_spans.list.iter_mut().filter(|s| s.derived) {
                 s.span = s.band;
@@ -174,10 +150,6 @@ impl Ctx {
         c
     }
 
-    /// Param k (independent) ranged over `band` alone, its span the whole
-    /// band and its value the middle: a piece of an input's range asked as
-    /// a question of its own, which a search may halve PARAM_SPLITS times
-    /// (ink_kernel::motion::over_input). Derived params are derived again.
     pub fn with_band(&self, k: u32, band: (f64, f64)) -> Ctx {
         let mut c = self.clone();
         let s = ParamSpan { k, span: band, band, derived: false };
@@ -203,8 +175,6 @@ impl Ctx {
         c
     }
 
-    /// Every ranged param at the middle of its span (still ranged); t as it
-    /// is. A point of the scope, so derived params are derived there.
     pub fn param_mids(&self) -> Ctx {
         let mut c = self.clone();
         for s in c.p_spans.list.iter_mut().filter(|s| !s.derived) {
@@ -216,8 +186,6 @@ impl Ctx {
         c
     }
 
-    /// Derive the derived params again over the spans of the others (see
-    /// ParamSpans): after a change to those.
     pub fn derive(&mut self) {
         if self.p_spans.derive.0.is_empty() {
             return;
@@ -229,33 +197,15 @@ impl Ctx {
     }
 }
 
-/// Params given as ranges (docs/IR.md, Tolerances): each one's index, its
-/// span, and the band the span is part of (searches halve spans, and stop
-/// at a fraction of the band). An expression that reads a ranged param
-/// means its value in real numbers, even where its span has narrowed to a
-/// single value: the f64 fast path for constants and params (`Tape::fixed`)
-/// skips it, so a proof and its witness are about the same expression.
-///
-/// Some ranged params are derived from the others (a solve's unknowns,
-/// the root of its equations: `Derive`). Their spans enclose their values
-/// over the others' spans; searches never halve them, but narrow the
-/// params they are derived from, and every context a search makes of a
-/// piece of the scope, or of one point of it (`Ctx::with_param`,
-/// `param_mids`, `point`, `into_scope`), derives them again over it.
+/// A ranged param means its value in real numbers even when its span is one
+/// value: Tape::fixed's f64 fast path skips it, so a proof and its witness agree.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParamSpans {
-    /// Bit k % 64 of each ranged param k (see Tape::pmask): a prefilter;
-    /// `list` says which are.
     mask: u64,
-    /// Sorted by index.
     list: Vec<ParamSpan>,
-    /// What derives the derived ones, in order (each may read those
-    /// before it).
     derive: Derivations,
 }
 
-/// A ranged param: its index, its span now, and its band; whether it is
-/// derived from the others (its band then the enclosure over theirs).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ParamSpan {
     pub k: u32,
@@ -264,59 +214,29 @@ pub struct ParamSpan {
     pub derived: bool,
 }
 
-/// Ranged params derived from the others over a scope: a solve over
-/// ranged params (no form reads one now: the solver left, to return as a
-/// plug), whose unknowns are the root of its equations, certified to be one and enclosed for
-/// every value of the params it reads. What it sets must hold for every
-/// value of those params in their spans (outward rounding throughout):
-/// proofs cover its spans, and a witness is confirmed over the span it
-/// gives at one point of the others.
+/// What it sets must hold for every value of the params it reads in their spans
+/// (outward rounding throughout).
 pub trait Derive: Send + Sync {
-    /// The params it derives.
     fn owns(&self) -> &[u32];
-    /// The equations it evaluates in a context: what it reads of one is
-    /// their params, `reads`, its own, and t where they read it.
     fn tapes(&self) -> &[Tape] {
         &[]
     }
-    /// Hash everything else it derives from into `fp` (params numbered by
-    /// `names`), so that two derivations hashed alike derive alike from
-    /// what `tapes` says they read: a cached answer over its params is
-    /// keyed so (Ctx::fingerprint). False: it is not data (an answer
-    /// reading its params is not cached).
-    fn fingerprint(&self, _fp: &mut crate::graph::Fingerprint, _names: &crate::tape::Names) -> bool {
-        false
+    /// None: not data, so an answer reading its params is not cached.
+    fn fingerprint(&self, _fp: &mut crate::graph::Fingerprint, _names: &crate::tape::Names) -> Option<u128> {
+        None
     }
-    /// The ranged params it reads (independent, or derived before it).
     fn reads(&self) -> &[u32];
-    /// Set the spans of its params in `ctx.p_spans` to enclosures of their
-    /// values for every value of the params it reads in their spans there,
-    /// and their values in `ctx.params` to ones inside those spans (their
-    /// values at the params' values, as far as they can be found). Their
-    /// spans in `ctx` already enclose those values (the enclosure may start
-    /// from them).
     fn derive(&self, ctx: &mut Ctx);
-    /// Each of its params' derivatives along each param it reads (`reads`
-    /// order), at ctx's values, in floats (0 where unknown): for searches
-    /// that push params toward a witness, never for a bound.
+    /// Floats, 0 where unknown: for witness searches only, never for a bound.
     fn rates(&self, ctx: &Ctx) -> Vec<Vec<f64>>;
-    /// Whether it bounds its params' rates (`rate_bounds`): a first-order
-    /// bound then reads them through the params they are derived from
-    /// (scope_run), not as inputs of their own.
     fn chains(&self) -> bool {
         false
     }
-    /// For each of its params, an enclosure of its value at the middle of
-    /// the spans of the params it reads in ctx, and bounds on its rate
-    /// along each of them (`reads` order) over all of their spans: it lies
-    /// in the first plus the rates times how far each read param is from
-    /// its middle. None: not bounded there.
     fn rate_bounds(&self, _ctx: &Ctx) -> Option<Vec<(I, Vec<I>)>> {
         None
     }
 }
 
-/// A scope's derivations, compared by identity.
 #[derive(Clone, Default)]
 pub struct Derivations(pub Vec<std::sync::Arc<dyn Derive>>);
 
@@ -335,7 +255,6 @@ impl PartialEq for Derivations {
 impl ParamSpans {
     pub const NONE: ParamSpans = ParamSpans { mask: 0, list: Vec::new(), derive: Derivations(Vec::new()) };
 
-    /// These params ranged over these bands (lo <= hi, finite).
     pub fn new(bands: impl IntoIterator<Item = (u32, (f64, f64))>) -> ParamSpans {
         let mut list: Vec<ParamSpan> = bands.into_iter().map(|(k, b)| ParamSpan { k, span: b, band: b, derived: false }).collect();
         list.sort_by_key(|s| s.k);
@@ -343,17 +262,12 @@ impl ParamSpans {
         ParamSpans { mask: list.iter().fold(0, |m, s| m | 1 << (s.k % 64)), list, derive: Derivations::default() }
     }
 
-    /// With `d`'s params derived, each over `bands` (by index: their
-    /// enclosures over the spans of the params it reads), after those
-    /// derived already. Its params must not be ranged yet.
     pub fn derived(self, d: std::sync::Arc<dyn Derive>, bands: &[(u32, (f64, f64))]) -> ParamSpans {
         let mut s = self.with_derived(bands);
         s.derive.0.push(d);
         s
     }
 
-    /// With these params ranged over `bands` as derived ones, with nothing
-    /// deriving them: what a derivation evaluates its own equations in.
     pub fn with_derived(mut self, bands: &[(u32, (f64, f64))]) -> ParamSpans {
         for &(k, b) in bands {
             assert!(self.get(k).is_none(), "param {k} is ranged already");
@@ -364,9 +278,6 @@ impl ParamSpans {
         self
     }
 
-    /// With param k ranged over `band` too, independent (t ranged over a
-    /// motion: ink-lang's motion::ranged); the derivations kept, as none
-    /// reads it. It must not be ranged yet.
     pub fn with_band(mut self, k: u32, band: (f64, f64)) -> ParamSpans {
         assert!(self.get(k).is_none(), "param {k} is ranged already");
         self.list.push(ParamSpan { k, span: band, band, derived: false });
@@ -375,16 +286,12 @@ impl ParamSpans {
         self
     }
 
-    /// Independent param k's span and band narrowed to `span` (a quotient
-    /// by a period: ink_core::period::quotient).
     pub fn narrow(&mut self, k: u32, span: (f64, f64)) {
         if let Some(s) = self.list.iter_mut().find(|s| s.k == k && !s.derived) {
             (s.span, s.band) = (span, span);
         }
     }
 
-    /// Param k's span set to `span`, as it is (a derivation's result: no
-    /// other span follows it).
     pub fn set_span(&mut self, k: u32, span: (f64, f64)) {
         if let Some(s) = self.list.iter_mut().find(|s| s.k == k) {
             s.span = span;
@@ -399,7 +306,6 @@ impl ParamSpans {
         self.list.iter()
     }
 
-    /// Param k's span, if it is ranged.
     pub fn get(&self, k: u32) -> Option<(f64, f64)> {
         if self.mask & 1 << (k % 64) == 0 {
             return None;
@@ -407,9 +313,6 @@ impl ParamSpans {
         self.list.iter().find(|s| s.k == k).map(|s| s.span)
     }
 
-    /// What derives param k, where it is derived, bounds its rates
-    /// (Derive::chains) and reads only independent ranged params: a
-    /// first-order bound reads k through them.
     pub fn chained(&self, k: u32) -> Option<&std::sync::Arc<dyn Derive>> {
         if !self.is_derived(k) {
             return None;
@@ -418,14 +321,10 @@ impl ParamSpans {
         (d.chains() && d.reads().iter().all(|&r| self.get(r).is_some() && !self.is_derived(r))).then_some(d)
     }
 
-    /// Whether param k is ranged and derived from the others.
     pub fn is_derived(&self, k: u32) -> bool {
         self.mask & 1 << (k % 64) != 0 && self.list.iter().any(|s| s.k == k && s.derived)
     }
 
-    /// The independent ranged params that ranged param `k` stands for: k
-    /// itself, or for a derived one, those it is derived from
-    /// (transitively), sorted.
     pub fn sources(&self, k: u32) -> Vec<u32> {
         let mut out = Vec::new();
         let mut todo = vec![k];
@@ -443,10 +342,6 @@ impl ParamSpans {
         out
     }
 
-    /// `grad`, derivatives along every param (by index) at ctx's values,
-    /// with each derived param's share passed on to the params it is
-    /// derived from (the chain rule, by Derive::rates: floats, for witness
-    /// searches only).
     pub fn chain(&self, ctx: &Ctx, grad: &mut [f64]) {
         for d in self.derive.0.iter().rev() {
             for (row, &u) in d.rates(ctx).iter().zip(d.owns()) {
@@ -461,8 +356,6 @@ impl ParamSpans {
         }
     }
 
-    /// Every param ranged here or that a derivation owns or reads,
-    /// sorted: those `chain` passes derivatives between.
     pub fn along(&self) -> Vec<u32> {
         let mut ks: Vec<u32> = self.list.iter().map(|s| s.k).collect();
         for d in &self.derive.0 {
@@ -473,24 +366,17 @@ impl ParamSpans {
         ks
     }
 
-    /// The independent ranged params' values in `params` (a witness's: the
-    /// derived ones follow from them).
     pub fn values(&self, params: &[f64]) -> Vec<(u32, f64)> {
         self.list.iter().filter(|s| !s.derived).map(|s| (s.k, params[s.k as usize])).collect()
     }
 }
 
-/// The middle of a span (of time, or of a ranged param), whose bounds
-/// scope_run builds on: in the span and finite for any finite span (halved
-/// before the sum, which cannot overflow: 0.5 (t0 + t1) is infinite for
-/// t0 = 1e308, t1 = 1.1e308).
+/// Halved before the sum, which cannot overflow: 0.5 (t0 + t1) is infinite for
+/// t0 = 1e308, t1 = 1.1e308.
 pub fn span_mid((t0, t1): (f64, f64)) -> f64 {
     I { lo: t0, hi: t1 }.mid()
 }
 
-/// ctx with input `var` at `at` alone: time no span, a ranged param a
-/// span of one value (still ranged, so it keeps its meaning in real
-/// numbers: Inputs::centre).
 pub(super) fn input_at(ctx: &Ctx, var: Var, at: f64) -> Ctx {
     let mut c = ctx.clone();
     match var {
@@ -504,38 +390,21 @@ pub(super) fn input_at(ctx: &Ctx, var: Var, at: f64) -> Ctx {
     c
 }
 
-/// Inputs beyond space a first-order bound takes at once (time and ranged
-/// params). Any more ranged params stay ranged in its centre (see Inputs).
 pub const MAX_INPUTS: usize = 8;
 
-/// The inputs beyond space a first-order bound is taken in (scope_run): its
-/// axes, time first. A ranged param that is not one (beyond MAX_INPUTS)
-/// keeps its span in the bound's centre, so the bound still holds for every
-/// value of it: the centre is then a box along it, and the bound is first
-/// order only in the axes. A derived param whose rates are bounded
-/// (ParamSpans::chained: a solve on t's unknowns over a piece of t) is no
-/// input: it is read through those it is derived from, at its rates along
-/// them, so values it closes against them (a loop the solve closes) keep
-/// their dependency.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Inputs {
-    /// Time (ctx.t_span).
     pub t: bool,
-    /// Ranged params, by index.
     pub params: Vec<u32>,
 }
 
 impl Inputs {
-    /// Those of ctx's scope that `tapes` read, at most MAX_INPUTS: time,
-    /// where ctx spans it (a step of a motion), and each ranged param.
     pub fn of<'a>(tapes: impl IntoIterator<Item = &'a Tape>, ctx: &Ctx) -> Inputs {
         let mut all = Inputs::read(tapes, ctx);
         all.params.truncate(MAX_INPUTS - all.t as usize);
         all
     }
 
-    /// Every input of ctx's scope that `tapes` read: time where ctx spans
-    /// more than one moment, and the ranged params, in order.
     pub(super) fn read<'a>(tapes: impl IntoIterator<Item = &'a Tape>, ctx: &Ctx) -> Inputs {
         let spans_t = ctx.t_span.is_some_and(|(a, b)| a < b);
         let (mut t, mut params) = (false, Vec::new());
@@ -569,7 +438,6 @@ impl Inputs {
         Inputs { t, params }
     }
 
-    /// These in passes of at most MAX_INPUTS, time in the first.
     pub(super) fn passes(&self) -> Vec<Inputs> {
         let first = MAX_INPUTS - self.t as usize;
         let mut out = vec![Inputs { t: self.t, params: self.params.iter().copied().take(first).collect() }];
@@ -586,7 +454,6 @@ impl Inputs {
         self.len() == 0
     }
 
-    /// The axis of this input: t, or param k.
     pub(super) fn axis(&self, v: Var) -> Option<usize> {
         match v {
             Var::T if self.t => Some(0),
@@ -595,9 +462,6 @@ impl Inputs {
         }
     }
 
-    /// ctx at their centre: t at the middle of its span (no span), each
-    /// param at the middle of its span, still ranged (so it keeps its
-    /// meaning in real numbers: Ctx::point).
     pub(super) fn centre(&self, ctx: &Ctx) -> Ctx {
         let mut c = ctx.clone();
         if self.t
@@ -613,9 +477,7 @@ impl Inputs {
         c
     }
 
-    /// The distance from each one's centre to the far end of its span,
-    /// rounded up (the centre may round to one end of a narrow span); 0
-    /// past the last.
+    /// Rounded up: the centre may round to one end of a narrow span.
     pub fn half_widths(&self, ctx: &Ctx) -> [f64; MAX_INPUTS] {
         let hw = |s: (f64, f64)| {
             let m = span_mid(s);
@@ -630,28 +492,48 @@ impl Inputs {
     }
 }
 
-/// `d`'s rate bounds over ctx's spans (Derive::rate_bounds), where every
-/// rate is bounded: then its params are read through those it reads
-/// (Inputs::read, `chained`); else each is an input of its own.
 pub(super) fn rated(d: &dyn Derive, ctx: &Ctx) -> Option<Vec<(I, Vec<I>)>> {
-    d.rate_bounds(ctx).filter(|b| b.iter().flat_map(|x| &x.1).all(|r| r.lo.is_finite() && r.hi.is_finite()))
+    d.rate_bounds(ctx).filter(|b| b.iter().flat_map(|x| &x.1).all(|r| r.is_finite()))
 }
 
-/// Whether instruction i is a constants-and-params value taken in floats
-/// (Tape::fixed): one that reads no ranged param. A ranged one means its
-/// value in real numbers, bounded like any other. The params' bits
-/// (Tape::pmask) rule most out at once; where they meet the ranged ones',
-/// the params it reads (Tape::params_of) decide, so a param sharing only a
-/// ranged one's bit (64 apart) leaves it in floats.
+/// Iterative so deep constant chains cannot overflow a worker thread's stack.
+pub(super) fn eval_fixed(tape: &Tape, ctx: &Ctx, i: usize, memo: &mut std::collections::HashMap<usize, f64>, mut budget: Option<&mut usize>) -> Option<f64> {
+    if let Some(&x) = memo.get(&i) {
+        return Some(x);
+    }
+    let mut stack = vec![(i, false)];
+    while let Some((j, ready)) = stack.pop() {
+        if memo.contains_key(&j) {
+            continue;
+        }
+        let ins = tape.ssa[j];
+        if ready {
+            let x = fixed_value(&ins, |a| memo[&(a as usize)], ctx);
+            memo.insert(j, x);
+        } else {
+            if let Some(b) = budget.as_deref_mut() {
+                *b = b.checked_sub(1)?;
+            }
+            stack.push((j, true));
+            let (args, na) = ins.args();
+            for &a in args[..na].iter().rev() {
+                if !memo.contains_key(&(a as usize)) {
+                    stack.push((a as usize, false));
+                }
+            }
+        }
+    }
+    Some(memo[&i])
+}
+
+/// A param sharing only a ranged one's pmask bit (64 apart) stays in floats.
 #[inline]
 pub(crate) fn fixed(tape: &Tape, ctx: &Ctx, i: usize) -> bool {
     tape.fixed[i] && (tape.pmask[i] & ctx.p_spans.mask == 0 || tape.params_of(i).iter().all(|&k| ctx.p_spans.get(k).is_none()))
 }
 
-/// A constants-and-params instruction in floats, from its argument values.
-/// Params are fixed for a query, so this is the value a def would have: the
-/// interval bound of such an expression is this point, not an enclosure that
-/// widens through long chains (and through atan2 or floor near a cut).
+/// Params are fixed per query, so such an expression's bound is this point, not
+/// an enclosure widening through long chains (or atan2 and floor near a cut).
 pub(crate) fn fixed_value(ins: &crate::tape::Ins, arg: impl Fn(u32) -> f64, ctx: &Ctx) -> f64 {
     match ins.op {
         Op::Const(v) => v,
@@ -666,5 +548,38 @@ pub(crate) fn fixed_value(ins: &crate::tape::Ins, arg: impl Fn(u32) -> f64, ctx:
             }
         }
         _ => arg(ins.a),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::{Graph, UnOp, Var};
+
+    #[test]
+    fn eval_fixed_handles_deep_chain_without_stack_overflow() {
+        let mut g = Graph::new();
+        let mut cur = g.var(Var::Param(0));
+        let mut want = 0.75_f64;
+        for step in 0..20_000 {
+            if step % 2 == 0 {
+                cur = g.un(UnOp::Sin, cur);
+                want = want.sin();
+            } else {
+                cur = g.un(UnOp::Cos, cur);
+                want = want.cos();
+            }
+        }
+        let tape = Tape::new(&g, cur);
+        let ctx = Ctx::new(0.0, vec![0.75]);
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let mut memo = std::collections::HashMap::new();
+                eval_fixed(&tape, &ctx, tape.ssa.len() - 1, &mut memo, None)
+            })
+            .expect("spawn 2 MiB test thread");
+        let got = handle.join().expect("deep chain must not overflow stack").expect("value");
+        assert_eq!(got.to_bits(), want.to_bits());
     }
 }

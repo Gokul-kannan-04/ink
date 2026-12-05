@@ -50,7 +50,7 @@ fn a_load_time_scalar_runs_only_its_provider_dependencies() {
     assert_eq!(d.load_eval(second), 12.0);
     d.overrides = vec![("p0".into(), 5.0.into())];
     assert_eq!(d.load_eval(second), 20.0);
-    assert_eq!(d.load_eval(second), 20.0); // unchanged inputs do no work
+    assert_eq!(d.load_eval(second), 20.0);
     let constant = d.g.constant(7.0);
     assert_eq!(d.load_eval(constant), 7.0);
     for (head, field) in [("bounds", "(max (- (abs x) 1) (- (abs y) 1) (- (abs z) 1))"), ("profile-reach", "(max (- (abs x) 1) (- (abs y) 1))")] {
@@ -58,7 +58,6 @@ fn a_load_time_scalar_runs_only_its_provider_dependencies() {
         d.eval_services(head, &f, &f.list().unwrap()[1..], &mut Vec::new()).unwrap();
     }
     assert_eq!(calls.iter().map(|c| c.load(Ordering::Relaxed)).collect::<Vec<_>>(), [2, 2, 0]);
-    // A solver's owned values are its warm-start inputs too.
     d.params[1].default = 8.0;
     assert_eq!(d.load_eval(second), 20.0);
     assert_eq!(calls[0].load(Ordering::Relaxed), 3);
@@ -72,10 +71,6 @@ fn a_load_time_scalar_runs_only_its_provider_dependencies() {
 
 #[test]
 fn a_provider_on_demand_runs_only_where_its_params_are_read() {
-    // A published mass's density: not measured at load, nor in a
-    // context nothing reading it asks for (check, render, distance);
-    // wanted (a mass weighed, a claim over a density), measured once:
-    // what it set before is not an input to it.
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -132,8 +127,6 @@ fn a_provider_on_demand_runs_only_where_its_params_are_read() {
 
 #[test]
 fn a_provider_that_does_not_read_t_runs_once_over_a_motion() {
-    // A published mass's density, at each moment a GLB or a motion
-    // claim samples: measured once, not at every moment.
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -181,8 +174,6 @@ fn a_provider_that_does_not_read_t_runs_once_over_a_motion() {
     }
 }
 
-/// A directory of a test's own (`ink-TAG-PID` in the system's temporary
-/// directory), removed when dropped, a test that panics too.
 struct Scratch(std::path::PathBuf);
 
 impl Scratch {
@@ -207,7 +198,6 @@ impl Drop for Scratch {
     }
 }
 
-/// The language alone, with no packages.
 static CORE: Registry = Registry::new(&[]);
 
 #[test]
@@ -223,9 +213,6 @@ fn package_queries_report_a_target_outside_the_readers_scope() {
     assert!(reader.relations_under("root").err().unwrap().contains("outside this file's scope"));
 }
 
-/// A catalog of `parts/m/block.ink` importing `parts/m/shared.ink` (read
-/// from the catalog's root, not beside it), shared's `size` being `size`;
-/// and a model elsewhere importing the block.
 fn catalog(dir: &Path, name: &str, size: f64) -> std::path::PathBuf {
     let root = dir.join(name);
     std::fs::create_dir_all(root.join("parts/m")).unwrap();
@@ -234,7 +221,6 @@ fn catalog(dir: &Path, name: &str, size: f64) -> std::path::PathBuf {
     root
 }
 
-/// A model that imports from a catalog it is not in.
 fn away(dir: &Path) -> std::path::PathBuf {
     std::fs::create_dir_all(dir.join("away")).unwrap();
     let model = dir.join("away/model.ink");
@@ -247,33 +233,26 @@ fn size(d: &Doc) -> f64 {
     d.load_eval(*f)
 }
 
-/// The directories a load is given are where its imports, and theirs,
-/// are found, named by their paths there; no other load sees them; a
-/// reload is given them again.
 #[test]
 fn a_load_given_import_dirs_finds_imports_there_alone() {
     let dir = Scratch::new("import-dirs");
     let (one, two, model) = (catalog(&dir, "one", 1.0), catalog(&dir, "two", 2.0), away(&dir));
-    // Transitively, with no INK_PATH: block, and shared, which block imports.
     let d = Doc::load_file_importing(&CORE, &model, &[], std::slice::from_ref(&one)).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(size(&d), 1.0);
     let names: Vec<&str> = d.files.iter().skip(1).map(|f| &*f.name).collect();
     assert!(names.ends_with(&["parts/m/block.ink", "parts/m/shared.ink"]), "a file in a given directory is named by its path there: {names:?}");
     assert_eq!(d.given_import_dirs(), std::slice::from_ref(&one));
-    // Loads one after another, each with its own: each reads its own, and a load given none reads neither.
     for (dirs, is) in [(vec![two.clone()], Some(2.0)), (vec![one.clone(), two.clone()], Some(1.0)), (vec![two.clone(), one.clone()], Some(2.0)), (vec![], None)] {
         let got = Doc::load_file_importing(&CORE, &model, &[], &dirs);
         assert_eq!(got.as_ref().ok().map(size), is, "{dirs:?}: {:?}", got.err());
     }
     let e = Doc::load_file_in(&CORE, &model, &[]).err().expect("the catalog is given to no plain load");
     assert!(e.message.starts_with("cannot read") && !import_dirs().contains(&one.canonicalize().unwrap()), "{}", e.message);
-    // A load that fails gives its directories back too.
     let broken = dir.join("away/broken.ink");
     std::fs::write(&broken, "(import \"parts/m/none.ink\")").unwrap();
     let e = Doc::load_file_importing(&CORE, &broken, &[], std::slice::from_ref(&one)).err().unwrap();
     assert!(e.hint.as_deref().unwrap_or("").contains("the directories given its load, then INK_PATH's"), "{e:?}");
     assert!(!import_dirs().contains(&one.canonicalize().unwrap()));
-    // At once, on threads of their own: each its own.
     let sizes: Vec<f64> = std::thread::scope(|s| {
         let runs: Vec<_> = (0..8)
             .map(|k| {
@@ -284,17 +263,12 @@ fn a_load_given_import_dirs_finds_imports_there_alone() {
         runs.into_iter().map(|r| r.join().unwrap()).collect()
     });
     assert_eq!(sizes, [4.0, 8.0, 4.0, 8.0, 4.0, 8.0, 4.0, 8.0]);
-    // Loaded again (another param's value): from the same directories.
     let v = crate::view::ModelView::load_importing(&CORE, &model, &[], 0.0, std::slice::from_ref(&two)).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(size(&v.reload(&[]).unwrap_or_else(|e| panic!("{e:?}")).doc), 2.0);
 }
 
 #[test]
 fn a_json_file_is_read_once_and_shared() {
-    // A table read by several files is one document in memory: every
-    // data value read from it, and `get` into it, is a place in it, not
-    // a copy (each catalog part held a whole copy of its family's
-    // table: 2.4 MB a part).
     let dir = Scratch::new("json-shared");
     std::fs::write(dir.join("table.json"), r#"{"sizes": {"a/b": {"d": 3, "tags": [{"k": 1}]}}}"#).unwrap();
     let reader = r#"(def table (read-json "table.json")) (def row (get (get table "sizes") "a/b")) (def d (get row "d")) (def first (nth (get row "tags") 0))"#;
@@ -314,9 +288,6 @@ fn a_json_file_is_read_once_and_shared() {
 
 #[test]
 fn get_takes_a_default_where_the_key_is_missing() {
-    // A record's optional key (a belt's working tension, per its width
-    // or whole) is read with a default, evaluated only where the key is
-    // missing; without one, the error lists the keys there are.
     let dir = Scratch::new("json-default");
     std::fs::write(dir.join("belt.json"), r#"{"whole": 600, "at": "x"}"#).unwrap();
     let d = Doc::load_str_in(&CORE, r#"(def b (read-json "belt.json")) (def w (get b "whole" (get b "per-mm"))) (def p (get b "per-mm" 7))"#, "t", &dir, &[])
@@ -332,9 +303,6 @@ fn get_takes_a_default_where_the_key_is_missing() {
 
 #[test]
 fn a_function_reads_paths_beside_its_own_file() {
-    // A path a function reads is relative to the file it is written
-    // in, wherever it is called from: a caller with a table.json of its
-    // own still gets the library's (docs/IR.md, names are lexical).
     let dir = Scratch::new("fn-path");
     std::fs::create_dir_all(dir.join("lib")).unwrap();
     std::fs::write(dir.join("lib/lookup.ink"), r#"(fn lookup (k) (get (read-json "table.json") k))"#).unwrap();
@@ -346,33 +314,23 @@ fn a_function_reads_paths_beside_its_own_file() {
 
 #[test]
 fn a_files_own_def_may_take_a_built_ins_name() {
-    // From its definition on, a file's own def, fn or param means
-    // itself where a built-in has its name (names are lexical); std,
-    // and the files it imports, keep the built-in.
     let dir = Scratch::new("own-built-in-name");
     let load = |src: &str| Doc::load_str_in(&CORE, &format!("(import \"std\")\n{src}"), "t", &dir, &[]);
     let num = |d: &Doc, n: &str| match d.def(n) {
         Some(Value::Field(f, _)) => eval_point(&Tape::new(&d.g, *f), &Ctx::new(0.0, vec![]), [0.0; 3]),
         v => panic!("{n}: {v:?}"),
     };
-    // A gift tag, and a def named max that std's clamp (min and max)
-    // does not read.
     let d = load("(fn tag (w h) (box w h 2))\n(body gift (shape (tag 60 30)))\n(def max 4)\n(def c (clamp 9 0 5))\n(def m (+ max 1))").unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!((num(&d, "c"), num(&d, "m")), (5.0, 5.0));
     let gift = d.body("gift").unwrap().shape;
     assert_eq!(eval_point(&Tape::new(&d.g, gift), &Ctx::new(0.0, vec![]), [0.0; 3]), -1.0);
-    // A built-in passed as a value from another file is the built-in
-    // where it is called, in a file whose own len is another.
     std::fs::write(dir.join("count.ink"), "(def count len)").unwrap();
     let d = load("(import \"count.ink\" as c)\n(fn len (v) 99)\n(def n (c.count (vec 1 2 3)))\n(def ns (apply + (map c.count (vec (vec 1) (vec 1 2)))))\n(def own (len 0))")
         .unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!((num(&d, "n"), num(&d, "ns"), num(&d, "own")), (3.0, 3.0, 99.0));
-    // A `for` over vecs writes them with the built-in vec.
     std::fs::write(dir.join("points.ink"), "(def points (vec (vec 1 2) (vec 3 4)))").unwrap();
     let d = load("(import \"points.ink\" as q)\n(fn vec (a) 0)\n(for p q.points (def s-$p (apply + p)))").unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(num(&d, "s-3-4"), 7.0);
-    // One meaning per file: the built-in read before the file's own, or
-    // an import's def of the name, is an error naming both.
     let e = load("(def a (len (vec 1)))\n(fn len (v) 0)").err().unwrap();
     assert!(e.message.contains("the built-in len") && e.message.contains("line 3"), "{e:?}");
     std::fs::write(dir.join("label.ink"), "(fn tag (w) w)").unwrap();
@@ -380,22 +338,15 @@ fn a_files_own_def_may_take_a_built_ins_name() {
     assert!(e.message.contains("the built-in tag and ") && e.message.contains("label.ink's def at line 1") && e.hint.as_deref().unwrap_or("").contains("namespace"), "{e:?}");
     let d = load("(import \"label.ink\" as g)\n(def a (g.tag 3))").unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(num(&d, "a"), 3.0);
-    // The built-in called where the file's own is no such function.
     for src in ["(def tag \"gift\")\n(body b (shape (tag \"lid\" (box 1 1 1))))", "(fn tag (w) (box w w w))\n(def a (tag \"lid\" (box 1 1 1)))"] {
         let e = load(src).err().unwrap();
         assert!(e.hint.as_deref().unwrap_or("").contains("not the built-in tag: rename it"), "{src}: {e:?}");
     }
-    // The constants are read, not called: no file renames them.
     assert!(load("(def x 3)").err().unwrap().message.contains("'x' is a built-in name"));
 }
 
 #[test]
 fn a_built_ins_name_means_one_thing_where_each_read_is_written() {
-    // A read means what is visible where it is written: a function or
-    // lambda written before the file's own len reads the built-in, so
-    // calling it after is an error, as reading it before is; a `for`'s
-    // own len after the built-in was read is one too. A user's own
-    // name never reaches the head ink writes for a built-in.
     let load = |src: &str| Doc::load_str_in(&CORE, &format!("(import \"std\")\n{src}"), "t", Path::new("."), &[]);
     for (src, says) in [
         ("(fn count-items (v) (len v))\n(fn len (v) 99)\n(def n (count-items (vec 1 2)))", "the built-in len, but this file defines its own 'len' at line 3"),
@@ -411,9 +362,6 @@ fn a_built_ins_name_means_one_thing_where_each_read_is_written() {
 
 #[test]
 fn no_text_spells_the_head_ink_writes_for_a_built_in() {
-    // A name a `for` makes from text (a string, a text param) is a
-    // name like any other, whatever it spells: the head ink writes for
-    // a built-in is no name, so none reaches it.
     let models = [
         "(fn len (v) 99)\n(for k (vec \"built-in;len\") (def a ($k (vec 1 2))))\n(def n (+ (* 100 a) (len 0)))",
         "(for k (vec \"built-in;len\") (def a ($k (vec 1 2))))\n(fn len (v) 99)\n(def n (+ (* 100 a) (len 0)))",
@@ -436,8 +384,6 @@ fn constant_turns_and_their_inverse_store_their_enclosures() {
         let (_, bound) = d.g.enclosed_constant(node).expect("a constant coefficient");
         assert_eq!(bound, ink_core::interval::I::point(exact));
     }
-    // R^T (1,1,0) has first entry sqrt(2). Its negative lies
-    // strictly between these adjacent floats.
     let src = "(body b (shape x)) (assembly root (instance a b (at (rot-z 45) (move 1 1 0))))";
     let mut d = Doc::load_str_in(&CORE, src, "t", Path::new("."), &[]).unwrap_or_else(|e| panic!("{e:?}"));
     let at = d.assembly("root").unwrap().instances[0].at;
@@ -456,11 +402,6 @@ fn constant_turns_and_their_inverse_store_their_enclosures() {
 
 #[test]
 fn a_turn_keeps_its_axis_exact() {
-    // A turn about z leaves z alone: its matrix's z row and column are
-    // the constants 0 and 1, so a frame on a spinning part reads t only
-    // where it moves. A z entry of (1 - c) + c would read t, and a
-    // claim on a spinning gear's axis or centre (a relation's) would be
-    // stepped through every turn of it instead of checked once.
     let src = "(body b (shape (- x 1))) (assembly root (instance a b (at (move 0 0 5)) (turn z (* 360deg/s t))))";
     let d = Doc::load_str_in(&CORE, src, "t", Path::new("."), &[]).unwrap_or_else(|e| panic!("{e:?}"));
     let at = d.assembly("root").unwrap().instances[0].at;
@@ -471,8 +412,6 @@ fn a_turn_keeps_its_axis_exact() {
 
 #[test]
 fn family_functions_share_syntax_and_keep_each_parts_scope() {
-    // Each namespace keeps its own bindings, but a family function's
-    // parsed body (often much larger than its environment) is shared.
     let dir = Scratch::new("family-once");
     std::fs::write(dir.join("family.ink"), "(fn twice (v) (* 2 v)) (def k (twice 4))").unwrap();
     std::fs::write(dir.join("sized.ink"), "(param size 3) (fn sized () size)").unwrap();
@@ -496,7 +435,6 @@ fn family_functions_share_syntax_and_keep_each_parts_scope() {
         v => panic!("{n}: {v:?}"),
     };
     assert_eq!((at("p.v", &ctx(3.0)), at("q.v", &ctx(4.0))), (13.0, 22.0));
-    // A part's own name cannot shadow its family's, as when it ran.
     std::fs::write(dir.join("part3.ink"), "(import \"family.ink\") (def k 1)").unwrap();
     let e = Doc::load_str_in(&CORE, r#"(import "part1.ink" as p) (import "part3.ink" as r)"#, "t", &dir, &[]).err().expect("k defined twice");
     assert!(e.message.contains("already defined"), "{e:?}");
@@ -504,15 +442,12 @@ fn family_functions_share_syntax_and_keep_each_parts_scope() {
 
 #[test]
 fn a_family_shape_is_named_under_each_part_that_imports_it() {
-    // A family's spatial def names its surface under the namespace it
-    // is read in: each part's own name, not the first part's.
     let dir = Scratch::new("family-names");
     std::fs::write(dir.join("family.ink"), "(def orb (- x 2)) (fn make () orb)").unwrap();
     for p in ["a", "b"] {
         std::fs::write(dir.join(format!("{p}.ink")), "(import \"family.ink\") (def part (make))").unwrap();
     }
     let d = Doc::load_str_in(&CORE, r#"(import "a.ink" as a) (import "b.ink" as b)"#, "t", &dir, &[]).unwrap_or_else(|e| panic!("{e:?}"));
-    // The names over each part's surface, outermost first.
     let named = |n: &str| {
         let Some(&Value::Field(mut f, _)) = d.def(n) else { panic!("{n}") };
         let mut out = Vec::new();
@@ -527,10 +462,6 @@ fn a_family_shape_is_named_under_each_part_that_imports_it() {
 
 #[test]
 fn grids_over_package_results_key_by_their_values() {
-    // A grid sampled from a package's result is keyed by what it reads
-    // (no package is named): the result's values are part of the field's
-    // fingerprint, so a solver that gives other values (here: a probe
-    // package's version) misses, and one giving the same values hits.
     use std::sync::atomic::{AtomicU32, Ordering};
     static VERSION: AtomicU32 = AtomicU32::new(1);
     struct Probe;
@@ -576,8 +507,6 @@ fn grids_over_package_results_key_by_their_values() {
     assert_eq!(key(1), a);
 }
 
-/// A `for` among an instance's clauses reads its assembly's arguments:
-/// a drive is limited at one supply and not at another.
 #[test]
 fn an_instance_clause_for_reads_the_assembly_arguments() {
     let d = Doc::load_str_in(
@@ -595,10 +524,6 @@ fn an_instance_clause_for_reads_the_assembly_arguments() {
     assert!(!limited("root/low") && limited("root/at"));
 }
 
-/// A package's clauses (a joint's effort limits and stiffness, a
-/// relation's coupling) are refused by an ink that loads no package
-/// owning them, saying so; `(optional CLAUSE)` is left out there, so a
-/// gear mesh's claims stand without its coupling.
 #[test]
 fn a_package_clause_is_refused_where_no_package_owns_it() {
     let load = |src: &str| Doc::load_str_in(&CORE, &format!("(import \"std\") (body a (shape (box 1 1 1)))\n{src}"), "t", Path::new("."), &[]);
@@ -617,8 +542,6 @@ fn a_package_clause_is_refused_where_no_package_owns_it() {
     .unwrap_or_else(|e| panic!("{e:?}"));
     let k = d.assemblies[0].relations[0].kind.clone().unwrap();
     assert!(k.clauses.is_empty() && k.data.len() == 1);
-    // A joint's, as a catalog stepper writes them: the kernel places it
-    // without them; a kernel clause is never optional.
     let d = load(
         "(assembly root (instance r a (at) (turn z 0) (optional (stiffness 10N*mm))
            (for c (vec 0 1) (optional (effort-limits -5N*mm 5N*mm)))))",
@@ -628,8 +551,6 @@ fn a_package_clause_is_refused_where_no_package_owns_it() {
     assert!(j.clauses.is_empty(), "{:?}", j.clauses.len());
     let e = load("(assembly root (instance r a (at) (optional (turn z 0))))").err().unwrap();
     assert!(e.message.contains("for a package's clause"), "{}", e.message);
-    // What it expands to is checked: a kernel clause in a `for` is
-    // still the kernel's, in an instance and in a relation.
     for src in [
         "(assembly root (instance r a (at) (turn z 5) (optional (for k (vec 0) (limits -1 1)))))",
         "(assembly root (instance p a) (instance q a (at (move 9 0 0)))
@@ -640,10 +561,6 @@ fn a_package_clause_is_refused_where_no_package_owns_it() {
         let e = load(src).err().unwrap_or_else(|| panic!("{src} loads"));
         assert!(e.message.contains("for a package's clause"), "{src}: {}", e.message);
     }
-    // Where a loaded package reads joint or relation clauses, one none
-    // reads (a misspelt stiffness) warns: dropping it there would drop
-    // that package's check. Where none does (the kernel's ink, whose
-    // packages read neither), the kernel stands without it, silently.
     struct Other(bool);
     impl Package for Other {
         fn name(&self) -> &'static str {
@@ -673,8 +590,6 @@ fn a_package_clause_is_refused_where_no_package_owns_it() {
     assert!(warned(&CORE).is_empty() && warned(&FORMS_ONLY).is_empty());
 }
 
-/// The papercuts agents hit, each as
-/// they wrote it: the error says what to write.
 #[test]
 fn errors_say_what_to_write() {
     let e = Doc::load_str_in(&CORE, "(def a (sqr x))", "t", Path::new("."), &[]).err().unwrap();
@@ -682,53 +597,36 @@ fn errors_say_what_to_write() {
     assert!(e.hint.unwrap().contains("sqrt"));
     let load = |src: &str| Doc::load_str_in(&CORE, &format!("(import \"std\")\n{src}"), "t", Path::new("."), &[]);
     let hint = |src: &str| load(src).err().unwrap().hint.unwrap_or_default();
-    // A CAD word gets std's name for it, not a near spelling ('hole'
-    // is not 'fold'); a misspelt part of a name finds the name.
     let h = hint("(def a (hole 1 2))");
     assert!(h.contains("'subtract'") && h.contains("'cylinder-z'") && !h.contains("fold"), "{h}");
     assert!(hint("(def a (fillet 1 2))").contains("'fillet-union'"));
     assert!(hint("(def a (extrude 1 2))").contains("'extrude-z'"));
     assert!(hint("(def a (cylnder 1 2))").contains("'cylinder-z'"));
     assert_eq!(hint("(def a (foo 1 2))"), "");
-    // Rounding a number is floor's; a top-level form inside an
-    // expression says what is written there ('fn', not 'ln').
     assert!(hint("(def a (round 1.5))").contains("(floor (+ v 0.5))"));
     let h = hint("(def f (map (fn (a) (* 2 a)) (vec 1 2)))");
     assert!(h.contains("top-level form") && h.contains("(lambda (args) body)") && !h.contains("'ln'"), "{h}");
-    // A function written as a def, three ways.
     assert_eq!(hint("(def (hole z) (move (cylinder-z 3 40) 0 6 z))"), "write (fn hole (z) body)");
     assert_eq!(hint("(def peg (x) (move (sphere 2) x 25 0))"), "write (fn peg (x) body)");
     assert_eq!(hint("(def slot (fn (x d) (move (box d 2 2) x 0 0)))"), "write (fn slot (x d) body)");
-    // A def holding a function is called by name, as a local one is.
     let d = load("(def mark (lambda (z) (move (cylinder-z 1 1) 0 0 z)))\n(def marks (min (mark 10) (mark 20)))").unwrap_or_else(|e| panic!("{e:?}"));
     assert!(matches!(d.def("marks"), Some(Value::Field(..))));
     assert!(load("(def w 5)\n(def a (w 3))").err().unwrap().message.contains("'w' is a def holding a field, not a function"));
-    // A constant's name lists the built-in names.
     for n in ["t", "x", "pi"] {
         let h = hint(&format!("(param {n} 3)"));
         assert!(h.starts_with("the built-in names: x y z t pi inf;") && h.split([' ', ';']).any(|w| w == n), "{n}: {h}");
     }
-    // Another language's comment: the error it makes says what one
-    // is; the same words as data (a path, a glob) are no error.
     for src in ["// a bracket\n(def a 1)", "(def a 1) /* a */", "(def a (+ 1 //2\n 3))", "(def a (sphere 1 // r\n))"] {
         assert_eq!(hint(src), "a comment runs from ';' to the line's end", "{src}");
     }
     load("(def source (data (path //server/share/part.step)))\n(def stls (data (glob /*.stl)))").unwrap_or_else(|e| panic!("{e:?}"));
-    // A name quoted or in parentheses.
     assert_eq!(hint("(body \"pen-cup\" (shape (box 1 1 1)))"), "a name is a bare word: pen-cup");
     assert_eq!(hint("(body \"Pill Box\" (shape (box 1 1 1)))"), "a name is a bare word: Pill-Box");
-    // Words from other languages: a list is a vec; a loop in an
-    // expression maps over one.
     assert!(hint("(def a (list 1 2))").contains("'vec'"));
     let h = hint("(def a (min (for i (range 3) (move (sphere 1) i 0 0))))");
     assert!(h.contains("'map'") && h.contains("(reduce min (map (lambda (i)"), "{h}");
     assert_eq!(hint("(body b (shape (box 1 1 1)))\n(assembly root (for i (range 2) (instance (motor-$i) b)))"), "a name is a bare word: motor-0");
-    // A placement step written as a shape's turn.
     assert!(hint("(def b (rot-y 90 (cylinder-z 8 55)))").contains("(rotate-y f deg)"));
-    // A shape's move or turn written as a placement or a step of one
-    // a step's misspelling,
-    // a step nested in a step; a function
-    // misspelt there keeps its own hint.
     let plate = "(body plate (shape (box 40 40 5)))\n(fn seat (i) (at (move i 0 5)))\n";
     for (src, says) in [
         ("(body axle (shape (sphere 2)) (frame left-axle (move -24 0 0)))", "(at STEP ...)"),
@@ -739,23 +637,15 @@ fn errors_say_what_to_write() {
     ] {
         assert!(hint(&format!("{plate}{src}")).contains(says), "{src}: {}", hint(&format!("{plate}{src}")));
     }
-    // The model's own function making a frame, miscounted, is told so
-    // only.
     for src in ["(assembly root (instance p plate (seat)))", "(assembly root (instance p plate (at (seat 2 3))))"] {
         let e = load(&format!("{plate}{src}")).err().unwrap();
         assert!(e.message.starts_with("'seat' takes 1 argument(s) (i)") && e.hint.is_none(), "{src}: {e:?}");
     }
-    // A shape written bare in a body.
     assert_eq!(hint("(body b (box 1 1 1))"), "write (shape (box ...))");
-    // A claim of equality says how to write one.
     assert!(hint("(param a 1)\n(require one (value a == 1))").contains("(value (abs (- a b)) <= tol)"));
-    // A CAD word as a value is named as one called is.
     assert!(hint("(def s (reduce union (vec 1 2)))").contains("a union is the min of its shapes"));
     assert!(hint("(def c (or (> 1 0) (< 1 0)))").contains("(max a b) is a or b"));
-    // A one-letter name undeclared is no typo of t.
     assert_eq!(hint("(body plate (shape (box w 40 3)))"), "declare it: (param w VALUE) or (def w EXPR)");
-    // A name declared as a body or an assembly further on, or an
-    // instance, is not to be declared again.
     for src in ["(body b (shape (box root 1 1)))\n(assembly root (instance x b))", "(body p (shape (box 4 4 1)))\n(assembly root (instance a p) (instance b p (at (move a 0 0))))"]
     {
         assert!(!hint(src).contains("declare it"), "{src}: {}", hint(src));
@@ -763,9 +653,6 @@ fn errors_say_what_to_write() {
     let e = load(&format!("{plate}(assembly root (instance r plate (at (move 0 0 14 (move 0 0 4) (move 0 0 8)))))")).err().unwrap();
     assert!(e.message == "the step 'move' takes 3 number(s) (dx dy dz), got 5" && e.col == 38, "{e:?}");
 }
-/// std's sheet refuses at load what it cannot build, saying what to
-/// change: the sizes it cannot take, crossing bends, a bend written
-/// the wrong way round, a frame in a bend's zone.
 #[test]
 fn sheet_refuses_what_it_cannot_build() {
     let load = |src: &str| Doc::load_str_in(&CORE, &format!("(import \"std\")\n{src}"), "t", Path::new("."), &[]);
@@ -779,27 +666,19 @@ fn sheet_refuses_what_it_cannot_build() {
     assert!(says(&sheet("2", "-1.5", l)).contains("K-factor k") && says(&sheet("2", "1.2", l)).contains("0 to 1"));
     assert!(says(&sheet("2", "0.4", "(sheet-bend (vec 30 40) (vec 30 0) 90 0)")).contains("inside radius must be above 0"));
     assert!(says(&sheet("2", "0.4", "(sheet-bend (vec 30 40) (vec 30 0) 190 2)")).contains("at most 180"));
-    // bend 2 runs across bend 1's zone; its midpoint lies outside it
     let cross = format!("{l} (sheet-bend (vec 20 35) (vec 60 35) 90 2)");
     assert!(says(&sheet("2", "0.4", &cross)).contains("crosses another bend's zone"));
-    // walls on +x and +y, their lines written past the outline, crossing
-    // in the notched corner's air: built
     let corner = "(def S (sheet (polygon (vec (vec 0 0) (vec 70 0) (vec 70 45) (vec 45 45) (vec 45 70) (vec 0 70))) (vec) 2 0.4 \
                   (vec (sheet-bend (vec 50 60) (vec 50 -5) 90 2) (sheet-bend (vec -5 50) (vec 60 50) 90 2))))\n(def f (sheet-folded S))";
     assert!(load(corner).is_ok(), "{:?}", load(corner).err());
-    // a lip on the upright written b -> a: its left faces the base
     let lip = format!("{l} (sheet-bend (vec 50 0) (vec 50 40) 90 2)");
     assert!(says(&sheet("2", "0.4", &lip)).contains("swap a and b"));
     assert!(says(&format!("{}\n(def fr (sheet-frame S 30 20 1))", sheet("2", "0.4", l))).contains("in a bend's zone"));
     assert!(says(&sheet("2", "0.4", "(sheet-bend (vec 30 20) (vec 30 20) 90 2)")).contains("a and b must differ"));
-    // two tabs on one edge and a bend beyond both: which flange is it on?
     let two = "(sheet-bend (vec 30 10) (vec 30 0) 90 2) (sheet-bend (vec 30 40) (vec 30 30) 45 2) (sheet-bend (vec 45 40) (vec 45 0) 90 2)";
     assert!(says(&sheet("2", "0.4", two)).contains("a bend's line lies beyond two bends neither of which lies beyond the other"));
 }
 
-/// Every expression of units_cases/cases.txt (an outside read's probes, and the cases it found wrong), after
-/// the names of units_cases/names.ink: its number, and the unit it is said in ("-": a pure number; "?": no
-/// quantity of the language's), or its error. expected.txt is what each must be.
 #[test]
 fn the_units_cases_come_out_as_expected() {
     static CORE: Registry = Registry::new(&[]);
@@ -812,7 +691,6 @@ fn the_units_cases_come_out_as_expected() {
                 Some(Value::Field(n, said)) => {
                     let unit = said.as_ref().map_or("-", |s| if std::ptr::eq(s.unit, &units::DIFFERENCE) { "K difference" } else { s.unit.quantity.unit() });
                     let show = |x: f64| format!("{:.6}", x).trim_end_matches('0').trim_end_matches('.').to_string();
-                    // What a fact of it would be, where that is not what it is said in: a quantity, its angle in radians.
                     let read = said.as_ref().and_then(|s| s.read()).filter(|(_, times)| *times != 1.0);
                     let read =
                         read.map_or(String::new(), |(q, times)| format!(", read as {} {}", d.g.as_const(n).map_or("not constant".to_string(), |x| show(x * times)), q.unit()));
@@ -828,16 +706,10 @@ fn the_units_cases_come_out_as_expected() {
     }
 }
 
-/// A product is one value however it is grouped, ordered and reached: every choice of four of fourteen factors (two
-/// angles, two turning rates, two lengths, a torque, a force, a time, a mass, an acceleration, a pressure, a bare number, a reciprocal), in
-/// every order and every grouping, written with `*`, with each group a `def`, with each group a function's
-/// argument, and through `fold`, `reduce` and `apply`, is the same number, said in the same unit with the same
-/// powers, and read as the same quantity.
 #[test]
 fn a_product_is_one_value_however_it_is_grouped() {
     static CORE: Registry = Registry::new(&[]);
     const FACTORS: [&str; 14] = ["90deg", "2rad", "60rpm", "3rad/s", "2mm", "1in", "1.5N*m", "4N", "0.5s", "2kg", "3m/s2", "2MPa", "3", "(/ 1 2mm)"];
-    // Every grouping of `items`, in their order: (the expression, the defs it needs), by `*` and by a function.
     fn groupings(items: &[&str], by: &str, defs: bool, n: &mut usize) -> Vec<(String, String)> {
         if let [one] = items {
             return vec![(one.to_string(), String::new())];
@@ -909,12 +781,6 @@ fn a_product_is_one_value_however_it_is_grouped() {
     assert_eq!((sets, written), (1001, 1001 * 24 * 19));
 }
 
-/// A number's unit goes with its value as it is computed, and the slot
-/// that uses the value checks it: through lets, calls, the branch an
-/// `if` takes, functions passed and bound, sums, and products and
-/// quotients, whose units combine into the quantity they make; not
-/// through a branch not taken, nor into a product that is no quantity
-/// of the language's.
 #[test]
 fn a_value_carries_the_unit_it_was_said_in() {
     static CORE: Registry = Registry::new(&[]);
@@ -944,11 +810,8 @@ fn a_value_carries_the_unit_it_was_said_in() {
     for mass in ["(choose 5g)", "(* 2g/mm3 4mm3)", "(/ (* 2g 3mm) 1mm)", "(* 2 (/ 6g 3))", &nested("1g")] {
         assert_eq!(load(mass), None, "{mass}");
     }
-    // What the language has no unit for, its dimension known, is no mass either.
     let e = load("(* 2s 1N)").unwrap();
     assert!(e.starts_with("attr mass takes a mass (g), but the value worked out at t:1 is g mm/s, not a mass"), "{e}");
-    // A product is the quantity it makes: a length times a pressure is a stiffness, a force over an area a
-    // pressure, a mass under gravity a force in newtons (ink works in grams: 1000 times fewer).
     for (mass, is) in
         [("(* 2mm 1psi)", "a stiffness"), ("(/ 10N 2mm2)", "a pressure or stress"), ("(* 10kg 9.81m/s2)", "a force"), ("(square 2mm)", "an area"), ("(pow 2mm 3)", "a volume")]
     {
@@ -962,18 +825,12 @@ fn a_value_carries_the_unit_it_was_said_in() {
     };
     assert_eq!(number("(* 10kg 9.81m/s2)").1, Some("N"));
     assert!((number("(* 10kg 9.81m/s2)").0 - 98.1).abs() < 1e-9);
-    // A pure number is left where the units cancel. A turning rate times a time is an angle, in degrees, the
-    // number it always was; a bare number over a turning rate is seconds per degree, no quantity ("?"), as is.
     assert_eq!([number("(/ 2in 4mm)"), number("(* 3000rpm 2s)"), number("(/ 360 60rpm)")], [(12.7, None), (36000.0, Some("deg")), (1.0, Some("?"))]);
-    // An angle is a quantity, in degrees or radians; with its unit, a sine takes it as the angle it is.
     assert_eq!(
         [number("(/ 360deg 60rpm)"), number("(+ 90deg 0rad)"), number("(* (/ 124200deg 1397mm) 1397mm/s)")],
         [(1.0, Some("s")), (90.0, Some("deg")), (124200.0, Some("deg/s"))]
     );
     assert!((number("(sin 30deg)").0 - 0.5).abs() < 1e-12 && (number("(cos 1rad)").0 - 1f64.cos()).abs() < 1e-12 && number("(sin 30)").0 == 30f64.sin());
-    // An angle left beside a quantity stays in the arithmetic, however the product is grouped, and is taken in
-    // radians where the value is read: torque times a turning rate as power, a radius times one as a speed, a
-    // radius times an angle as an arc.
     let read = |value: &str, is: f64, unit: &str| {
         let d = Doc::load_str_in(&CORE, &format!("(def v {value})"), "t", Path::new("."), &[]).unwrap();
         let Some(Value::Field(n, Some(said))) = d.def("v").cloned() else { panic!("{value}") };
@@ -986,8 +843,6 @@ fn a_value_carries_the_unit_it_was_said_in() {
     read("(* 2mm 90deg)", std::f64::consts::PI, "mm");
     read("(/ 1kW 60rpm)", 1e6 / std::f64::consts::TAU, "N*mm");
     read("(* (/ 1rad 1mm) (* 2mm2 1rad/s))", 2.0, "mm/s");
-    // A slot reads it the same way; a turning rate and a frequency are never read as each other; a root that
-    // halves an angle's power is no quantity; and `rad->deg` of an angle with its unit is its degrees, once.
     let slot = |limits: &str| {
         let src = format!("(body b (shape (- x 1))) (assembly root (instance a b (at) {limits}))");
         Doc::load_str_in(&CORE, &src, "t", Path::new("."), &[]).map(|d| {
@@ -1011,31 +866,22 @@ fn a_value_carries_the_unit_it_was_said_in() {
         assert!((number(value).0 - is).abs() < 1e-12, "{value}");
     }
     assert!((number("(deg->rad 180)").0 - std::f64::consts::PI).abs() < 1e-12 && (number("(deg->rad 2rad)").0 - 2.0).abs() < 1e-12);
-    // What has no quantity keeps its powers: it is never a pure number to be given a unit again, and is a
-    // quantity again when what is left is one. What truly cancels is a pure number.
     assert_eq!([number("(* (pow 2N 2) 1N)").1, number("(+ (* 2N 3s) 1)").1, number("(* (floor (* 2N 3mm)) 1N)").1, number("(* (exp 2N) 1mm)").1], [Some("?"); 4]);
     assert_eq!([number("(* (/ (* 2N 3s) 1s) 1mm)"), number("(/ (* 2N 3s) (* 2N 3s))"), number("(* 1m (/ 1 1mm))")], [(6.0, Some("N*mm")), (1.0, None), (1000.0, None)]);
-    // A quantity scaled by pure numbers keeps the unit it was said in; its root and its square are what they are.
     assert_eq!([number("(* (/ 6 3) 5lbf)").1, number("(/ 5lbf (+ 1 1))").1, number("(sqrt 4mm2)").1, number("(sqrt 4mm)").1], [Some("lbf"), Some("lbf"), Some("mm"), Some("?")]);
-    // A temperature is a point on its scale, in every scale: it is not multiplied. A difference is an amount.
     for point in ["300K", "20degC", "68degF"] {
         let e = Doc::load_str_in(&CORE, &format!("(def v (* 2 {point}))"), "t", Path::new("."), &[]).err().unwrap();
         assert!(e.message.starts_with(&format!("a temperature is a point on its scale, not an amount: {point} (t:1) cannot be multiplied")), "{}", e.message);
     }
     assert_eq!([number("(* 2 (- 300K 290K))").0, number("(* 2 (- 30degC 20degC))").0, number("(* 9 (- 100degF 50degF))").0], [20.0, 20.0, 250.0]);
-    // A sum's terms are one quantity.
     let e = load("(+ 1g 1psi)").unwrap();
     assert!(e.starts_with("'+' takes values of one quantity, but 1g (t:1) is a mass and 1psi (t:1) is a pressure"), "{e}");
 }
 
-/// Every way of giving a temperature a unit that a refusal hints is one
-/// that loads when written as the hint writes it: a temperature is a point
-/// on its scale, never multiplied, so `(* 1degC e)` is no hint for one.
 #[test]
 fn a_temperature_hint_loads_as_written() {
     let load = |src: &str| Doc::load_str_in(&CORE, &format!("(import \"std\")\n{src}"), "t", Path::new("."), &[]);
     let refused = |src: &str| load(src).err().unwrap_or_else(|| panic!("{src}: accepted"));
-    // Each (refused source, the form the refusal says to write, where it goes in the source).
     let sum = "(param hot 20degC) (def k 3) (def v (+ hot k))";
     let e = refused(sum);
     for (form, replaces) in [("(+ 0degC k)", "k))"), ("(/ (- X 0degC) (- 1degC 0degC))", "hot k")] {
@@ -1046,18 +892,14 @@ fn a_temperature_hint_loads_as_written() {
         };
         assert!(load(&followed).is_ok(), "{followed}: {:?}", load(&followed).err());
     }
-    // A slot that takes a temperature, given a bare value worked out.
     let case = "(def k 3) (param hot 20degC (cases 20degC (* 2 k)))";
     let e = refused(case);
     assert!(e.message.ends_with("or of the value worked out: (+ 0degC (* 2 k))"), "{}", e.message);
     assert!(load(&case.replace("(* 2 k)", "(+ 0degC (* 2 k))")).is_ok());
-    // A body's bare temperature read with a default said in degC.
     let e = refused("(body a (shape (box 1 1 1)) (attr T 5)) (def f (by-body a T 20degC))");
     let form = "(+ 0degC (by-body a T 20))";
     assert!(e.message.ends_with(form), "{}", e.message);
     assert!(load(&format!("(body a (shape (box 1 1 1)) (attr T 5)) (def f {form})")).is_ok());
-    // A temperature scaled: each form its hint writes, in its own scale, loads and is what it says: 160 of
-    // that scale (in degC, as ink holds a temperature), and 80 of its steps (in K, as it holds a difference).
     let at = |src: &str| {
         let d = load(&format!("(def v {src})")).unwrap_or_else(|e| panic!("{src}: {e:?}"));
         let v = d.defs.iter().find(|(n, _)| n == "v").map(|(_, v)| v.clone()).unwrap();
@@ -1078,8 +920,6 @@ fn a_temperature_hint_loads_as_written() {
             assert!((at(&form) - is).abs() < 1e-9, "{form}: {} is not {is}", at(&form));
         }
     }
-    // Beside a temperature difference, an amount: what the hint adds is a difference too, so the sum is
-    // one (13 K), not a temperature.
     let diff = "(def k 3) (def v (+ (- 30degC 20degC) k))";
     let e = refused(diff);
     for form in ["(* k (- 1degC 0degC))", "(/ X (- 1degC 0degC))"] {
@@ -1092,9 +932,6 @@ fn a_temperature_hint_loads_as_written() {
     assert!(e.message.ends_with("say it is a difference too: (* 3 (- 1degC 0degC))"), "{}", e.message);
 }
 
-/// A temperature in degF or K reads a point on its scale, so a change
-/// (a tolerance, an accuracy) in one is refused in a sum too, whichever
-/// term it is.
 #[test]
 fn a_sum_keeps_a_unit_with_a_zero_of_its_own() {
     for dev in ["(+ 1degC 33.8degF)", "(+ 33.8degF 1degC)", "(+ 1degC 1K)"] {
@@ -1102,8 +939,6 @@ fn a_sum_keeps_a_unit_with_a_zero_of_its_own() {
         let e = Doc::load_str_in(&CORE, &src, "t", Path::new("."), &[]).err().unwrap_or_else(|| panic!("{dev}: accepted"));
         assert!(e.message.starts_with("a tolerance's deviation is a change"), "{dev}: {}", e.message);
     }
-    // A deviation with a unit is its default's quantity; a bare term
-    // beside a length is in mm, beside another quantity it is refused.
     let e = Doc::load_str_in(&CORE, "(param temp 20degC (tol -1degC (+ 1 1K)))", "t", Path::new("."), &[]).err().unwrap();
     assert!(e.message.starts_with("'+' takes values of one quantity, but 1K (t:1) is a temperature and 1 is a bare number"), "{}", e.message);
     let e = Doc::load_str_in(&CORE, "(param dim 1mm (tol -1g 1g))", "t", Path::new("."), &[]).err().unwrap();
@@ -1111,9 +946,6 @@ fn a_sum_keeps_a_unit_with_a_zero_of_its_own() {
     assert!(Doc::load_str_in(&CORE, "(param dim 1mm (tol (- 0.1 1um) (+ 0.1 1um)))", "t", Path::new("."), &[]).is_ok());
 }
 
-/// A bare number is a length (its square an area, its cube a volume), a
-/// pure number or a pose's angle. Where another quantity is read it is
-/// refused, naming the unit to write; nothing (0) and no limit stand.
 #[test]
 fn a_bare_number_where_another_quantity_is_read_is_refused_naming_its_unit() {
     let load = |src: &str| Doc::load_str_in(&CORE, &format!("(import \"std\")\n{src}"), "t", Path::new("."), &[]).err().map(|e| e.message);
@@ -1123,12 +955,10 @@ fn a_bare_number_where_another_quantity_is_read_is_refused_naming_its_unit() {
         (ball("(attr density 0.0027)"), "attr density takes a density, and 0.0027 is a bare number: say its unit (0.0027g/mm3, if it is in g/mm3)"),
         (ball("(attr mass (* 2 m))"), "attr mass takes a mass, and (* 2 m) is a bare number: say it where its number is written (5g), or of the value worked out: (* 1g (* 2 m))"),
         ("(t-span 0 2)".into(), "t-span takes a time, and 2 is a bare number: say its unit (2s, if it is in s)"),
-        // A turn's limits are angles: a time is not one.
         (
             "(body b (shape (- x 1)))\n(assembly a (instance i b (at) (turn z 10deg) (limits -1s 1s)))".into(),
             "limits takes an angle (deg, or a number with its unit: deg rad), but s is a time, written -1s (t:3)",
         ),
-        // A bare term beside a quantity: nothing says its unit.
         (
             "(t-span 0 1s)\n(def late (- t 300))".into(),
             "'-' takes values of one quantity, but a time worked out at t:3 is a time and 300 is a bare number: say its unit (300s, if it is in s)",
@@ -1137,7 +967,6 @@ fn a_bare_number_where_another_quantity_is_read_is_refused_naming_its_unit() {
             "(param p 2MPa)\n(def q (+ p (* 2 0.1)))".into(),
             "'+' takes values of one quantity, but 2MPa (t:2) is a pressure or stress and (* 2 0.1) is a bare number: it says no unit, so it is a length in mm or a pure number. If it is a pressure or stress, say so: (* 1MPa (* 2 0.1)); if the other is meant as a plain number, take its unit out: (/ X 1MPa)",
         ),
-        // A value claim's two sides are one quantity.
         (
             "(param p 2MPa)\n(body b (shape (sphere 1)))\n(require r (value p < 5))".into(),
             "a value claim takes values of one quantity, but 2MPa (t:2) is a pressure or stress and 5 is a bare number: say its unit (5MPa, if it is in MPa)",
@@ -1146,13 +975,11 @@ fn a_bare_number_where_another_quantity_is_read_is_refused_naming_its_unit() {
             "(param p 2MPa)\n(body b (shape (sphere 1)))\n(require r (value p < 5N))".into(),
             "'value' takes values of one quantity, but 2MPa (t:2) is a pressure or stress and 5N (t:4) is a force",
         ),
-        // A unit lost in a function is no number of another's.
         (
             ball("(attr mass (exp 1g))"),
             "attr mass takes a mass (g), but the value worked out at t:3 lost its unit in a function that takes a pure number: divide what goes in by its unit first ((/ x 1mm), (/ t 1s))",
         ),
         ("(param hot 20degC (tol -1 1degC))".into(), "param hot is written 20degC; give tol bound -1 a unit"),
-        // A count is told it is one, not to become a force (3 N, whatever the force).
         (
             "(def f (vec 1N 2N 2N))\n(body b (shape (sphere 1)))\n(require r (value (len f) < 10N))".into(),
             "a value claim takes values of one quantity, but 10N (t:4) is a force and (len f) is a bare number: len counts a list's items, a pure number; a vector's size, which keeps its unit, is std's (norm V), or (len3 X Y Z)",
@@ -1160,14 +987,11 @@ fn a_bare_number_where_another_quantity_is_read_is_refused_naming_its_unit() {
     ] {
         assert_eq!(load(&src).as_deref(), Some(says), "{src}");
     }
-    // A value of a known dimension that is not the slot's is no number of its unit either: a product with a
-    // unit, made of a formula that had already mixed a bare number with a united one, is refused, not rescaled.
     let e = load(&ball("(attr mass (* 1g (/ m 2s)))")).unwrap();
     assert!(e.starts_with("attr mass takes a mass (g), but the value worked out at t:3 is g/s, not a mass"), "{e}");
     for src in [
         ball("(attr mass 5g)"),
         ball("(attr mass 0)"),
-        // A zero written with its unit says the unit of what is added to it.
         "(def r 5)\n(def rate (+ 0deg/s r))\n(body b (shape (sphere 1)) (attr mass (+ 0g (* 2 r))))".into(),
         "(t-span 0 1s)\n(def late (max 0 (- t 0.3s)))".into(),
         ball("(attr mass (* 1g 2 m))"),
@@ -1180,9 +1004,6 @@ fn a_bare_number_where_another_quantity_is_read_is_refused_naming_its_unit() {
     }
 }
 
-/// by-body's material numbers are bare: what is refused on the way to
-/// a conductivity says the one form that works, `(* 1W/m/K (by-body
-/// root k 0.2))` (SIM.md), and it loads.
 #[test]
 fn by_body_says_the_form_that_works() {
     let load = |k: &str| {
@@ -1198,8 +1019,6 @@ fn by_body_says_the_form_that_works() {
     assert_eq!(load("(* 1W/m/K (by-body root k 0.2))"), None);
 }
 
-/// A `for` makes numbers of its list's values: each keeps the unit its
-/// value was said in.
 #[test]
 fn a_for_keeps_its_values_units() {
     let load = |list: &str| Doc::load_str_in(&CORE, &format!("(for q {list} (body b (shape (- x 1)) (attr mass q)))"), "t", Path::new("."), &[]).err().map(|e| e.message);
@@ -1210,8 +1029,6 @@ fn a_for_keeps_its_values_units() {
     assert_eq!(load("(vec 5g)"), None);
 }
 
-/// A --param value in a unit is checked as its default would be:
-/// against the default's quantity, and where the param is used.
 #[test]
 fn a_param_given_in_a_unit_is_said_in_it() {
     let dir = Scratch::new("param-units");
@@ -1231,7 +1048,6 @@ fn a_param_given_in_a_unit_is_said_in_it() {
     says("5", "50psi", "written 50psi (--param m)");
     says("5", "1psi:2psi", "attr mass takes a mass");
     says("5", "1g:2psi", "--param m: a range's ends are one quantity, but g is a mass and psi is a pressure");
-    // A mass is given with its unit, as it is written with one.
     says("5g", "50", "param m is written 5g; give m=50 a unit");
     says("5g", "1mg:2", "give both ends of the range a unit");
     for given in ["50g", "1g:2g", "1mg:2g"] {
@@ -1239,10 +1055,6 @@ fn a_param_given_in_a_unit_is_said_in_it() {
     }
 }
 
-/// A value given a param keeps its unit wherever it travels: to a
-/// range by the name its form gives it, through a reload that changes
-/// the value (an optimizer's design), and across a range's ends (degF
-/// over degC, as in a sum, whichever end it is).
 #[test]
 fn a_given_unit_travels_with_its_value() {
     let dir = Scratch::new("given-travels");
@@ -1252,21 +1064,194 @@ fn a_given_unit_travels_with_its_value() {
         let a = crate::command::Args::parse(&["eval".into(), f.display().to_string(), "--param".into(), given.into()]);
         crate::command::param_args(&a).and_then(|p| crate::view::ModelView::load_in(&CORE, &f, &p.values, 0.0))
     };
-    // An unnamed range, by its form's name.
     let size = "(body b (shape (- (max (abs x) (abs y) (abs z)) (ranged 1mm 5mm))))";
     let e = run("size.ink", size, "b 0=500psi").err().expect("a pressure as a length");
     assert!(e.message.contains("--param b 0: b 0 is a length, written 1mm") && e.message.contains("but psi is a pressure"), "{}", e.message);
     assert!(run("size.ink", size, "b 0=0.1in").is_ok());
-    // A reload changing the value keeps its unit: m is a pressure.
     let opt = "(param m 0)\n(def v (if (> m 1) m 2mm3))\n(body b (shape (- (max (abs x) (abs y) (abs z)) 0.5)))\n(require a (volume (shape-of b) < v))";
     let v = run("opt.ink", opt, "m=50psi").unwrap_or_else(|e| panic!("{e:?}"));
     let e = v.reload(&[("m".into(), 3.0.into())]).err().expect("a pressure as a volume");
     assert!(e.message.starts_with("volume takes a volume") && e.message.contains("(--param m)"), "{}", e.message);
     assert!(run("opt.ink", opt, "m=50").unwrap().reload(&[("m".into(), 3.0.into())]).is_ok());
-    // A range's ends: degF or K is kept over degC, either way round.
     let eps = "(param eps 1) (for v (vec eps) (require a (value 1 > 0) (accuracy v)))";
     for given in ["eps=1degC:274.15K", "eps=274.15K:1degC"] {
         let e = run("eps.ink", eps, given).err().unwrap_or_else(|| panic!("{given}: accepted"));
         assert!(e.message.starts_with("an accuracy is a change, and K reads a point on its scale"), "{given}: {}", e.message);
     }
+}
+
+#[test]
+fn polygon_allowances_are_numbered_in_the_order_built() {
+    let src = "(fn tri (w) (polygon (vec (vec 0 0) (vec w 0) (vec w 40))))\n(def a (tri 60))\n(def b (min (tri 30) (tri 20) (tri 10)))\n(def c (tri 60))";
+    let d = Doc::load_str_in(&CORE, src, "test", Path::new("."), &[]).unwrap();
+    let names: Vec<&str> = d.allowances.iter().map(|a| d.params[a.0].name.as_str()).collect();
+    let want: Vec<String> = (0..names.len()).map(|i| format!("polygon allowance {i}")).collect();
+    assert!(names.len() >= 5 && names == want, "{names:?}");
+}
+
+#[test]
+fn a_typical_strength_tagged_after_a_first_ask_is_found() {
+    let mut d = Doc::load_str_in(&CORE, "(def a 1)", "test", Path::new("."), &[]).unwrap();
+    let one = d.g.constant(1.0);
+    let other = d.g.tag("a construction", one);
+    assert!(d.inexact(&[other], &[]).typical.is_empty());
+    let typical = d.g.tag("typical strength: steel yield (typical)", one);
+    assert_eq!(d.inexact(&[typical], &[]).typical, vec!["steel yield (typical)".to_string()]);
+    assert!(d.inexact(&[other], &[]).typical.is_empty());
+}
+
+#[test]
+fn a_root_defined_in_an_import_is_loaded_with_its_coordinates() {
+    let dir = Scratch::new("imported-root-coords");
+    std::fs::write(dir.join("slide.ink"), "(body weight (shape (- x 1)))\n(assembly (lift (height 0)) (instance weight weight (at) (slide z height)))\n").unwrap();
+    let root = "(assembly root (instance mount (mount 0)) (instance held s.lift))\n";
+    std::fs::write(dir.join("mount.ink"), format!("(import \"slide.ink\" as s)\n(assembly (mount (pos 0)) (instance lift (s.lift pos)))\n{root}")).unwrap();
+    std::fs::write(dir.join("again.ink"), "(import \"mount.ink\")\n").unwrap();
+    let cases = [
+        ("own", "(import \"mount.ink\" as m)\n(assembly root (instance mount (m.mount 0)) (instance held m.s.lift))\n", "root"),
+        ("inherited", "(import \"mount.ink\")\n", "root"),
+        ("inherited-twice", "(import \"again.ink\")\n", "root"),
+        ("namespaced", "(import \"mount.ink\" as m)\n", "m.root"),
+        ("both", "(import \"mount.ink\" as m)\n(import \"again.ink\")\n", "root"),
+    ];
+    for (tag, src, target) in cases {
+        let f = dir.join(format!("{tag}.ink"));
+        std::fs::write(&f, src).unwrap();
+        let d = Doc::load_file_in(&CORE, &f, &[]).unwrap_or_else(|e| panic!("{tag}: {e:?}"));
+        assert!(d.coords.is_empty(), "{tag}: a load as written builds no coordinates");
+        let c = d.with_coordinates(target).unwrap_or_else(|e| panic!("{tag}: {e:?}"));
+        let names: Vec<&str> = c.coords.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["mount.pos", "held.height"], "{tag}");
+        let ks: Vec<usize> = c.coords.iter().map(|c| c.param).collect();
+        assert_eq!(ks, [d.params.len(), d.params.len() + 1], "{tag}: a param each, at 0");
+        for (k, path) in ks.iter().zip([format!("{target}/mount/lift"), format!("{target}/held")]) {
+            let lift = c.assembly(&path).unwrap_or_else(|| panic!("{tag}: no {path}"));
+            let drive = lift.instances[0].joint.as_ref().unwrap().drive;
+            assert!(c.g.depends_on(drive, |v| v == Var::Param(*k as u32)), "{tag}: {path} reads its coordinate");
+        }
+    }
+}
+
+#[test]
+fn the_turns_that_swap_axes_are_the_cubes_24_read_exactly() {
+    let rodrigues = |a: [f64; 3], deg: f64| -> [[f64; 3]; 3] {
+        let n = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+        let u = a.map(|c| c / n);
+        let (s, c) = deg.to_radians().sin_cos();
+        let k = [[0.0, -u[2], u[1]], [u[2], 0.0, -u[0]], [-u[1], u[0], 0.0]];
+        std::array::from_fn(|i| std::array::from_fn(|j| if i == j { c } else { 0.0 } + s * k[i][j] + (1.0 - c) * u[i] * u[j]))
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let signs = [-1.0, 0.0, 1.0];
+    for (x, y, z) in (0..27).map(|i| (signs[i / 9], signs[i / 3 % 3], signs[i % 3])) {
+        let n = [x, y, z].iter().filter(|&&c| c != 0.0).count();
+        if n == 0 {
+            continue;
+        }
+        let step = [90, 180, 120][n - 1];
+        for scale in [1.0, 0.57735, 3.0] {
+            for k in (-720 / step)..=(720 / step) {
+                let deg = (k * step) as f64;
+                let m = transform::axis_swap([Some(x * scale), Some(y * scale), Some(z * scale)], Some(deg)).unwrap_or_else(|| panic!("({x} {y} {z}) {deg}"));
+                let f = rodrigues([x, y, z], deg);
+                for i in 0..3 {
+                    for j in 0..3 {
+                        assert!([0.0, 1.0, -1.0].contains(&m[i][j]) && (m[i][j] - f[i][j]).abs() < 1e-15, "({x} {y} {z}) {deg}: {m:?} vs {f:?}");
+                        let dot: f64 = (0..3).map(|k| m[k][i] * m[k][j]).sum();
+                        assert_eq!(dot, if i == j { 1.0 } else { 0.0 });
+                    }
+                }
+                let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+                assert_eq!(det, 1.0);
+                seen.insert(m.map(|r| r.map(|e| e as i8)));
+            }
+        }
+    }
+    assert_eq!(seen.len(), 24);
+    for (axis, deg) in [
+        ([1.0, 1.0, 1.0], 60.0),
+        ([1.0, 1.0, 1.0], 119.999999),
+        ([0.57735, 0.57735, 0.577351], 120.0),
+        ([1.0, 1.0, 0.0], 90.0),
+        ([1.0, 2.0, 0.0], 180.0),
+        ([1.0, 0.0, 0.0], 45.0),
+        ([1.0, 0.0, 0.0], f64::INFINITY),
+        ([0.0, 0.0, 0.0], 90.0),
+    ] {
+        assert_eq!(transform::axis_swap(axis.map(Some), Some(deg)), None, "{axis:?} {deg}");
+    }
+    assert_eq!(transform::axis_swap([Some(1.0), None, Some(1.0)], Some(180.0)), None);
+    assert_eq!(transform::axis_swap([Some(1.0); 3], None), None);
+}
+
+#[test]
+fn a_turn_about_the_cubes_diagonal_permutes_the_axes_exactly() {
+    let src = "(body b (shape x))
+               (assembly root (instance a b (at (rot 0.57735 0.57735 0.57735 120)))
+                              (instance c b (at (rot 0.57735 0.57735 0.57735 120) (rot -0.57735 -0.57735 -0.57735 120))))";
+    let d = Doc::load_str_in(&CORE, src, "t", Path::new("."), &[]).unwrap_or_else(|e| panic!("{e:?}"));
+    let root = d.assembly("root").unwrap();
+    let c = |e: NodeId| d.g.as_const(e);
+    let turned = root.instances[0].at.r.map(|row| row.map(c));
+    assert_eq!(turned, [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]].map(|row| row.map(Some)));
+    let back = root.instances[1].at.r.map(|row| row.map(c));
+    assert_eq!(back, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|row| row.map(Some)));
+    let src = "(def a (place (- x 3) (at (rot 1 1 1 120))))
+               (def b (place (- z 3) (at (rot -1 -1 -1 120))))";
+    let d = Doc::load_str_in(&CORE, src, "t", Path::new("."), &[]).unwrap_or_else(|e| panic!("{e:?}"));
+    let field = |name: &str| match d.def(name) {
+        Some(Value::Field(f, _)) => match d.g.nodes[*f as usize] {
+            crate::graph::Node::Tag(_, f) => f,
+            other => panic!("{name}: {other:?}"),
+        },
+        _ => panic!("{name} is a field"),
+    };
+    assert_eq!(field("a"), field("b"));
+}
+
+#[test]
+fn short_o_is_out_and_never_a_flags_value() {
+    let parse = |w: &[&str]| crate::command::Args::parse(&w.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    let a = parse(&["render", "m.ink", "--clean", "-o", "view.png"]);
+    assert_eq!((a.file.as_deref(), a.get("clean"), a.get("out"), a.extra.len()), (Some("m.ink"), Some("true"), Some("view.png"), 0));
+    let a = parse(&["render", "m.ink", "-o", "view.png", "--clean"]);
+    assert_eq!((a.get("clean"), a.get("out")), (Some("true"), Some("view.png")));
+    for bare in [&["render", "m.ink", "-o"][..], &["render", "m.ink", "-o", "--clean"], &["render", "m.ink", "--out"]] {
+        let a = parse(bare);
+        assert_eq!((a.file.as_deref(), a.get("out"), a.extra.len()), (Some("m.ink"), Some(""), 0), "{bare:?}");
+    }
+    assert_eq!(parse(&["eval", "m.ink", "--t", "-1"]).get("t"), Some("-1"));
+}
+
+#[test]
+fn a_registry_code_is_the_language_and_each_package_code() {
+    struct Coded(&'static str, Option<u128>);
+    impl Package for Coded {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        fn forms(&self) -> &'static [&'static str] {
+            &[]
+        }
+        fn code(&self) -> Option<u128> {
+            self.1
+        }
+        fn read(&self, r: &mut Reader, form: &Sexp, _: &str, _: &[Sexp]) -> R<std::sync::Arc<dyn Form>> {
+            Err(r.err(form, "no forms"))
+        }
+    }
+    static A: Coded = Coded("a", Some(1));
+    static A2: Coded = Coded("a", Some(2));
+    static B: Coded = Coded("b", Some(1));
+    static UNKNOWN: Coded = Coded("u", None);
+    let code = |p: &[&'static dyn Package]| Registry::new(Vec::leak(p.to_vec())).code();
+    let empty = code(&[]).unwrap();
+    assert_ne!(empty, crate::code());
+    let one = code(&[&A]).unwrap();
+    assert_ne!(one, empty);
+    assert_eq!(one, code(&[&A]).unwrap());
+    assert_ne!(one, code(&[&A2]).unwrap(), "a package's code is in it");
+    assert_ne!(one, code(&[&B]).unwrap(), "so is its name");
+    assert_ne!(code(&[&A, &B]), code(&[&B, &A]), "and their order: the first claims a form");
+    assert_eq!(code(&[&A, &UNKNOWN]), None, "a package that does not say its code leaves it unknown");
 }

@@ -2,16 +2,11 @@ use super::{Graph, Node, NodeId, Var};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 impl Graph {
-    /// All nodes reachable from `roots`, sorted ascending (a valid evaluation order).
+    /// Sorted ascending: a valid evaluation order.
     pub fn reachable(&self, roots: &[NodeId]) -> Vec<NodeId> {
         self.reach(roots, true, true)
     }
 
-    /// The nodes `roots`' values are built of: `reachable`, but not through
-    /// what only decides between them (a select's condition) or what a
-    /// derivative is taken of. A name found here is a piece of the shape;
-    /// one read only to decide (std's fillets test a ball against each
-    /// operand, moved) is not.
     pub fn pieces(&self, roots: &[NodeId]) -> Vec<NodeId> {
         let mut seen: HashSet<NodeId> = HashSet::default();
         let mut stack: Vec<NodeId> = roots.to_vec();
@@ -31,11 +26,7 @@ impl Graph {
         out
     }
 
-    /// `reachable`, through a read's value (Node::Read's `a`) or not, and
-    /// through a corner test's operands (`corners`) or not.
     pub(super) fn reach(&self, roots: &[NodeId], values: bool, corners: bool) -> Vec<NodeId> {
-        // Cost proportional to the subgraph, not the whole graph (graphs grow
-        // large when big assemblies are flattened; most queries touch little).
         let mut seen: HashSet<NodeId> = HashSet::default();
         let mut stack: Vec<NodeId> = roots.to_vec();
         let mut out = Vec::new();
@@ -67,9 +58,6 @@ impl Graph {
         out
     }
 
-    /// The sources of the sampled fields the fields at `roots` read (what
-    /// each was sampled from, and how far it may be from it), each once, in
-    /// the order the grids were made.
     pub fn sources(&self, roots: &[NodeId]) -> Vec<std::sync::Arc<crate::grid::Source>> {
         let mut read = vec![false; self.grids.len()];
         for n in self.reachable(roots) {
@@ -88,32 +76,17 @@ impl Graph {
         out
     }
 
-    /// Whether `root` reads a variable `pred` takes, through everything it
-    /// is built of. A corner test's operands are read at its point (`at`),
-    /// not at x y z: their coordinates count only as the point's do, so a
-    /// fillet warped to a fixed point reads no x y z.
     pub fn depends_on(&self, root: NodeId, pred: impl Fn(Var) -> bool) -> bool {
         self.reads_dyn(root, &pred, true)
     }
 
-    /// Whether `root`'s value reads a variable `pred` takes: `depends_on`,
-    /// but not through what only bounds it (a Lipschitz promise's frame and
-    /// constant, a derivative's mark), so a profile in x and y with a
-    /// distance promise does not read z.
     pub fn value_depends_on(&self, root: NodeId, pred: impl Fn(Var) -> bool) -> bool {
-        self.value_depends_on_dyn(root, &pred)
+        self.reads_dyn(root, &pred, false)
     }
 
-    fn value_depends_on_dyn(&self, root: NodeId, pred: &dyn Fn(Var) -> bool) -> bool {
-        self.reads_dyn(root, pred, false)
-    }
-
-    /// `depends_on` (`bounds`: through a Lipschitz promise's frame and
-    /// constant and a derivative's mark) or `value_depends_on` (not).
     fn reads_dyn(&self, root: NodeId, pred: &dyn Fn(Var) -> bool, bounds: bool) -> bool {
-        // Memoized post-order pass: bit 0/1/2 = reads X/Y/Z; bit 3 = reads a
-        // non-spatial var matching `pred`. Avoids exponential re-traversal
-        // through nested Node::CornerReach sub-graphs.
+        // Memoized post-order (bits 0-2: reads X/Y/Z; bit 3: a matching non-spatial
+        // var): avoids exponential re-traversal through nested CornerReach sub-graphs.
         let mut memo: HashMap<NodeId, u8> = HashMap::default();
         let mut stack = vec![(root, false)];
         while let Some((n, done)) = stack.pop() {

@@ -1,6 +1,3 @@
-//! A range of the question, `(ranged lo hi)`: claims are decided over all
-//! of it, nothing narrows it, and commands showing a value look at one.
-
 use super::*;
 
 const WITHDRAW: &str = "(import \"std\")\n(def out (ranged 0 50))\n(def tool (move (cylinder-z 3 20) 0 0 (+ 10 out)))\n\
@@ -12,8 +9,6 @@ fn msg(d: &Value) -> String {
 
 #[test]
 fn a_ranged_value_stays_ranged_under_nominal_and_refuses_a_param_where_claims_are_answered() {
-    // A tool withdrawn 0..50 mm past a ledge 41 mm up fails either way (as
-    // a (tol 0 50) param it held under --nominal).
     let s = Scratch::new("withdraw");
     let w = s.model("withdraw.ink", WITHDRAW);
     let (a, b) = (ink(["require", &w]), ink(["require", &w, "--nominal"]));
@@ -30,8 +25,6 @@ fn a_ranged_value_stays_ranged_under_nominal_and_refuses_a_param_where_claims_ar
         pretty(a),
         pretty(b)
     );
-    // require and interfere take no --param of it; eval looks at its
-    // witness's value, or the one given, within its range.
     for c in ["require", "interfere"] {
         let e = &ink_err([c, &w, "--param", "out=25"])["error"];
         assert!(e["message"].as_str().unwrap_or("").contains("'out' is (ranged 0 50)") && e["hint"].as_str().unwrap_or("").contains("ink eval"), "{c}: {}", pretty(e));
@@ -48,8 +41,6 @@ fn a_ranged_value_stays_ranged_under_nominal_and_refuses_a_param_where_claims_ar
 
 #[test]
 fn check_lists_a_ranges_span_warns_of_its_use_at_load_and_shows_it_at_its_at() {
-    // ink check evaluates its conditions at a value, lists the range, and
-    // warns of one used at load; a (ranged lo hi at) is shown at at.
     let s = Scratch::new("ranged-check");
     let c = s.model(
         "cond.ink",
@@ -69,9 +60,7 @@ fn check_lists_a_ranges_span_warns_of_its_use_at_load_and_shows_it_at_its_at() {
 
 #[test]
 fn nothing_narrows_a_ranged_value_neither_another_name_nor_a_4th_view_element() {
-    // (Nor does an import: it sets params, never a ranged value.)
     let s = Scratch::new("ranged-narrow");
-    // A view written with its own param ((vec dx dy dz s)) says so.
     let old = s.model(
         "old-view.ink",
         "(import \"std\")\n(param s 0 (tol 0 1))\n(def c (subtract (box 20 20 20) (box 12 12 12)))\n\
@@ -79,9 +68,6 @@ fn nothing_narrows_a_ranged_value_neither_another_name_nor_a_4th_view_element() 
     );
     let eo = msg(&ink_err(["check", &old]));
     assert!(eo.contains("drop its 4th element"), "{eo}");
-    // --param names a (ranged lo hi) as its witness does, and reaches its
-    // load-time uses too; another def of it is refused by --param
-    // (load-time uses would read it at another value).
     let al = s.model("alias.ink", "(import \"std\")\n(def u (ranged 0 1))\n(def u2 u)\n(def n (if (< u 0.5) 0 1))\n(def s (sphere (+ 1 n u)))\n");
     let r = value_at(&al, "s", &serde_json::json!([0, 0, 0]), &["--param", "u=0.9"]);
     let e = msg(&ink_err(["eval", &al, "--target", "s", "--points", "[[0,0,0]]", "--param", "u2=0.9"]));
@@ -91,9 +77,6 @@ fn nothing_narrows_a_ranged_value_neither_another_name_nor_a_4th_view_element() 
 
 #[test]
 fn a_claims_generated_range_name_leaves_param_to_the_param_of_its_name() {
-    // A generated name has a space, which no declared name has: a claim's
-    // range named travel 0 leaves --param travel to the param travel; it is
-    // itself looked at by --param.
     let s = Scratch::new("ranged-names");
     let t = s.model("travel.ink", "(require travel (value (ranged 0 1) <= 1))\n(param travel 10)\n(def reading travel)\n");
     let o = serde_json::json!([0, 0, 0]);
@@ -107,8 +90,6 @@ fn a_claims_generated_range_name_leaves_param_to_the_param_of_its_name() {
 
 #[test]
 fn an_access_claim_fails_under_nominal_its_views_named_by_the_claim() {
-    // std's hidden ranges each view over its own (ranged 0 1), named by the
-    // claim: under --nominal an access claim is decided as on a normal run.
     let d = ink(["require", &root("examples/machining-access.ink"), "--nominal", "--name", "t-slot-reaches"]);
     let a = &d["requirements"][0];
     let mut params: Vec<&str> = a["params"].as_object().unwrap().keys().map(String::as_str).collect();

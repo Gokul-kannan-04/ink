@@ -26,15 +26,18 @@ A geometric counterexample gives a point and, for a moving pair, a moment.
 
 <img src="docs/media/pick-and-place.webp" alt="A pick-and-place arm moving bearings over a guard" width="49%"> <img src="docs/media/check-fail.webp" alt="The same arm with a taller guard: the check finds where the gripper passes through it" width="49%">
 
-### Export
-
-STL, 3MF and GLB meshes, and DXF outlines to cut. More formats are coming.
-
 ### Simulation
 
 Strength, stiffness, vibration and heat studies on the field itself, with
-no mesh; topology layouts; and the efforts a motion asks of its motors. Every answer says how it was found and how far to
-trust it.
+no mesh; topology layouts; and the efforts a motion asks of its motors.
+Every answer says how it was found and how far to trust it.
+
+### Making it
+
+STL, 3MF and GLB meshes, and DXF outlines to cut; more formats are coming.
+[Manufacturing checks](docs/IR.md#manufacturing-checks) (walls, gaps,
+undercuts, overhangs, bridges, voids) are claims like any other, and
+`ink print-check` gives fast advice for an FDM printer.
 
 ## What's in the box
 
@@ -45,7 +48,7 @@ trust it.
   lattices, sheet metal and more
 - [Examples](examples/), [demos](demos/) and [benchmarks](benchmarks/)
 - [What ink's answers promise](docs/CORE.md)
-- [Facts, ratings and requirements](docs/CLAIMS.md): how a design asks
+- [Facts, ratings and requirements](docs/IR.md#facts-and-requirements): how a design asks
   whether its parts are within their ratings
 - [Contributing](CONTRIBUTING.md)
 
@@ -88,7 +91,7 @@ To run ink yourself instead, build it (Rust 1.95 or newer) and add
 cargo build --release
 ```
 
-For the simulation packages too, build ext's `ink` instead
+For the simulation packages too, build simulation's `ink` instead
 (`../sim/target/release/ink`):
 
 <!-- not run: it builds the binary the tests run -->

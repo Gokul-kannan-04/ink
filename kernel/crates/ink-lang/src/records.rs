@@ -1,18 +1,9 @@
-//! Per-sample output of batch commands (eval's points, ray's rays, a solve's
-//! probes, a slice's loops), a table: the columns named once and
-//! a row per sample; a mass's targets, records. `--keys` picks what each
-//! record holds. A record's bulk (a slice's points, a mass's inertia) is
-//! built only when `--keys` names it (`names`).
-
 use crate::InkError;
 use crate::command::Args;
 use serde_json::{Value as J, json};
 
 pub struct Records {
-    /// Paths into a record: keys joined by dots (a key may hold dots
-    /// itself, as a param's does). None: everything.
     keys: Option<Vec<String>>,
-    /// Keys a command asked about (`wants`) and may have left out.
     asked: std::cell::RefCell<Vec<String>>,
 }
 
@@ -22,41 +13,28 @@ impl Records {
         Records { keys, asked: Default::default() }
     }
 
-    /// Whether the output holds anything of the top-level key `key` (a
-    /// command can skip computing what is not wanted).
     pub fn wants(&self, key: &str) -> bool {
         self.ask(key);
         self.keys.as_ref().is_none_or(|ks| ks.iter().any(|k| k == key || k.strip_prefix(key).is_some_and(|r| r.starts_with('.'))))
     }
 
-    /// Whether `--keys` names `path` or a path inside it (not one
-    /// around it): a part of a record left out unless asked for.
     pub fn names(&self, path: &str) -> bool {
         self.ask(path);
         self.keys.as_ref().is_some_and(|ks| ks.iter().any(|k| k == path || k.strip_prefix(path).is_some_and(|r| r.starts_with('.'))))
     }
 
-    /// Whether `--keys` names `path` itself, whole.
     pub fn names_exactly(&self, path: &str) -> bool {
         self.keys.as_ref().is_some_and(|ks| ks.iter().any(|k| k == path))
     }
 
-    /// `key` is one a record may hold: a typo's hint lists it.
     fn ask(&self, key: &str) {
         if !self.asked.borrow().iter().any(|k| k == key) {
             self.asked.borrow_mut().push(key.to_string());
         }
     }
 
-    /// The records as a table: {columns, rows}. Keys in `keep` say how far
-    /// a record can be trusted, or why it is empty (an undefined case the
-    /// value passed through, a probe outside the grid): they stay whatever
-    /// is picked, listed apart, as [row, value] pairs for the rows that
-    /// have them.
     pub fn shape(&self, records: Vec<J>, keep: &[&str]) -> Result<J, InkError> {
         let paths = self.paths(&records, keep)?;
-        // Columns: the leaves of what is picked, objects opened (a null
-        // where others hold an object stands for its leaves, all null).
         let flat: Vec<Vec<(Vec<String>, J)>> = records
             .iter()
             .map(|r| {
@@ -88,9 +66,6 @@ impl Records {
         Ok(out)
     }
 
-    /// The records, each holding its keys in `ids` (what it is of), what
-    /// --keys picks (all of it, without) and its keys in `keep` (how far it
-    /// can be trusted, or why it lacks what is picked): a mass's targets.
     pub fn picked(&self, records: Vec<J>, ids: &[&str], keep: &[&str]) -> Result<Vec<J>, InkError> {
         let paths: Vec<String> = self.paths(&records, keep)?.into_iter().filter(|p| !ids.contains(&p.as_str())).collect();
         Ok(records
@@ -111,12 +86,12 @@ impl Records {
             .collect())
     }
 
-    /// What is picked of each record, `keep` aside. A key no record has is
-    /// a typo, unless the records say why they lack it (a probe outside the
-    /// grid).
     fn paths(&self, records: &[J], keep: &[&str]) -> Result<Vec<String>, InkError> {
         let keys = || records.iter().filter_map(|r| r.as_object()).flat_map(|m| m.keys());
-        let paths: Vec<String> = self.keys.clone().unwrap_or_else(|| union(keys())).into_iter().filter(|p| !keep.contains(&p.as_str())).collect();
+        let Some(asked) = self.keys.clone() else {
+            return Ok(union(keys()).into_iter().filter(|p| !keep.contains(&p.as_str())).collect());
+        };
+        let paths: Vec<String> = asked.into_iter().filter(|p| !keep.contains(&p.as_str())).collect();
         let whole: Vec<&J> = records.iter().filter(|r| keep.iter().all(|&k| r.get(k).is_none())).collect();
         for p in &paths {
             if !whole.is_empty() && whole.iter().all(|r| pick(r, p).is_none()) {
@@ -131,7 +106,6 @@ impl Records {
     }
 }
 
-/// The distinct items, in order of first appearance.
 fn union<'a, T: PartialEq + Clone + 'a>(items: impl Iterator<Item = &'a T>) -> Vec<T> {
     let mut out: Vec<T> = Vec::new();
     for x in items {
@@ -142,8 +116,6 @@ fn union<'a, T: PartialEq + Clone + 'a>(items: impl Iterator<Item = &'a T>) -> V
     out
 }
 
-/// The part of `v` at `path`, nested as in `v`; passing through a null
-/// gives the null. None: `path` names nothing in `v`.
 fn pick(v: &J, path: &str) -> Option<J> {
     let J::Object(m) = v else { return v.is_null().then_some(J::Null) };
     if let Some(x) = m.get(path) {
@@ -171,7 +143,6 @@ fn merge(into: &mut J, from: J) {
     }
 }
 
-/// The leaves of `v` (arrays and scalars; objects are opened), by path.
 fn leaves(v: &J, at: &mut Vec<String>, out: &mut Vec<(Vec<String>, J)>) {
     match v {
         J::Object(m) => {
@@ -185,7 +156,6 @@ fn leaves(v: &J, at: &mut Vec<String>, out: &mut Vec<(Vec<String>, J)>) {
     }
 }
 
-/// `--compact` printing: no whitespace, except a line per table row.
 pub fn to_compact(v: &J) -> String {
     fn write(v: &J, s: &mut String) {
         match v {
@@ -229,9 +199,6 @@ pub fn to_compact(v: &J) -> String {
     s
 }
 
-/// Default printing: indented, but a value that fits on its line (a
-/// vector, a matrix, a small object) printed on it, so a frame is a line
-/// and not twelve.
 pub fn to_pretty(v: &J) -> String {
     const WIDTH: usize = 100;
     fn flat(v: &J, s: &mut String) {
@@ -257,7 +224,6 @@ pub fn to_pretty(v: &J) -> String {
             _ => s.push_str(&v.to_string()),
         }
     }
-    // `v` starting at column `col`, its lines indented by `indent`.
     fn write(v: &J, indent: usize, col: usize, s: &mut String) {
         let mut one = String::new();
         flat(v, &mut one);
@@ -292,4 +258,19 @@ pub fn to_pretty(v: &J) -> String {
     let mut s = String::new();
     write(v, 0, 0, &mut s);
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_no_keys_a_key_only_kept_records_hold_is_no_typo() {
+        let all = Records { keys: None, asked: Default::default() };
+        let records = vec![json!({"target": "a", "mass": 1}), json!({"target": "b", "mass": 2, "sampled": true, "unsettled": "2%"})];
+        let out = all.picked(records.clone(), &["target"], &["unsettled"]).unwrap();
+        assert_eq!(out, records);
+        let typo = Records { keys: Some(vec!["sampled".into()]), asked: Default::default() };
+        assert!(typo.picked(records, &["target"], &["unsettled"]).is_err());
+    }
 }

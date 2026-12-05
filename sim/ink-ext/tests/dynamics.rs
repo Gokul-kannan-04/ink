@@ -1,19 +1,9 @@
-//! Efforts read from measured masses through the library: a light
-//! member's imbalance beside a heavy one. (The loops closed by a solve
-//! that were here left with the kernel's solver.)
-
 use ink_ext as ink;
 
 mod common;
 
 use ink::claims::{ClaimOptions, Status, run_asserts};
 
-/// A 196 kg plate (order 2, measured exactly) spinning at 100 rev/s with a
-/// 1 mm^3 lump riding it 5 mm off the axis (m r = 0.03925 g mm): the lump's
-/// imbalance swings the plate's reaction by m r w^2 = 0.0155 N. Rounding is
-/// each member's own (1e-9 of its mass at its reach), so the plate's size
-/// does not zero the lump's. The span ends at a quarter turn, where the
-/// measured force witnesses a failure. The reported band is 0.0155 N.
 #[test]
 fn a_light_members_imbalance_is_kept_beside_a_heavy_one() {
     let src = r#"(import "std") (gravity 0 0 -9.81m/s2) (t-span 0 0.1625s)
@@ -35,6 +25,7 @@ fn a_light_members_imbalance_is_kept_beside_a_heavy_one() {
     let motion = c.motion.as_ref().unwrap();
     let t = motion.motion.t.unwrap();
     let omega = 100.0 * std::f64::consts::TAU;
+    // 1 mm^3 lump (7.85 g/cm^3) at r = 5 mm -> m*r = 0.03925 g*mm.
     let force = 1e-6 * 0.03925 * omega.powi(2) * (omega * t).sin().abs();
     assert!(force > 0.006198 && matches!(c.evidence, ink::claims::Evidence::Value(v) if (v - force).abs() < 1e-7), "{c:?}");
     assert!(motion.basis.as_ref().unwrap().contains("root/s/plate (0.0155 N"));

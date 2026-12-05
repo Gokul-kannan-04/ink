@@ -418,9 +418,12 @@
 ; is never drawn but decides distances near the wedge's edges, so a
 ; feature that reaches into its neighbours' wedges should include them.
 ; For n copies of any shape at their own places use pattern-polar.
+; The angle is counted in copies (s) through degrees, pi exact: across
+; atan2's cut s moves by exactly n, so the wedge is the same on both sides,
+; and a turn by 360 / n degrees is exactly a copy (no rounded 2 pi / n).
 (fn repeat-polar (f n)
-  (let ((p (/ (* 2 pi) n))
-        (a (- (mod (+ (atan2 y x) (* 0.5 p)) p) (* 0.5 p)))
+  (let ((s (/ (* n (rad->deg (atan2 y x))) 360))
+        (a (deg->rad (/ (* 360 (- s (floor (+ s 0.5)))) n)))
         (r (len2 x y)))
     (warp f (* r (cos a)) (* r (sin a)) z)))
 
@@ -441,14 +444,28 @@
 ; along z, its y along x).
 (fn extrude-x (g x0 x1) (warp (extrude-z g x0 x1) y z x))
 (fn extrude-y (g y0 y1) (warp (extrude-z g y0 y1) z x y))
-; The same, its top edge bevelled c at 45 degrees, or rounded to radius r:
-; raised letters, a plate's edge. Exact where g is a distance inside (a
-; polygon's, lettering's); a part of g thinner than 2c (2r) loses its top.
+; The same, its top edge (at z1 only) bevelled c at 45 degrees, or rounded
+; to radius r: raised letters, a plate's edge. Exact where g is a distance
+; inside (a polygon's, lettering's); a part of g thinner than 2c (2r) loses
+; its top.
 (fn extrude-z-chamfer (g z0 z1 c)
   (max (extrude-z g z0 z1) (* (sqrt 0.5) (+ g (- z (- z1 c))))))
 (fn extrude-z-round (g z0 z1 r)
   (let ((a (+ g r)) (b (- z (- z1 r))))
     (max (- z0 z) (- (+ (len2 (max a 0) (max b 0)) (min (max a b) 0)) r))))
+; Each end's edge bevelled its own: c0 at z0, c1 at z1, 0 (or less)
+; disabling that end's bevel. A part printed on its
+; z1 face bevels only the face you see: (extrude-z-chamfer-ends g z0 z1 1.5 0).
+; c0 and c1 may be ranged or move with t. Both bevels trim independently;
+; in an overlap, the wider bevel can reach the opposite end. With fixed
+; end heights and widths and an exact distance profile g, the field is exact
+; inside and may underestimate distance outside. Spatially varying widths
+; have no distance guarantee.
+(fn extrude-z-chamfer-ends (g z0 z1 c0 c1)
+  (let ((h (sqrt 0.5)))
+    (max (extrude-z g z0 z1)
+         (* h (+ g (- z (- z1 (max c1 0)))))
+         (* h (+ g (- (+ z0 (max c0 0)) z))))))
 
 ; A flat design wrapped round a cylinder of radius r about z: its x runs
 ; round the cylinder (the length along its surface at r, counter-clockwise
@@ -1448,13 +1465,21 @@
 ; composed or marks placed on their letters, kerning. Each glyph is its
 ; outline (lines and arcs within 4e-4 em of the font's curves, the regions
 ; a font's overlapping contours fill joined). Tracking is added between
-; characters, not inside a ligature. Lines run left to right: no
-; right-to-left or vertical text.
+; characters, not inside a ligature. A line runs in one direction, as
+; the Unicode bidirectional algorithm orders it: left to right, or right
+; to left where its letters are of a right-to-left script (Hebrew, Arabic),
+; with the spaces and punctuation among them. A line it would cut into
+; runs of both directions (a Latin word or a number in Hebrew, Arabic-Indic
+; digits after Arabic letters), or holding a control of the direction or
+; a paragraph's end, is an error: set each direction as a lettering of
+; its own. Brackets are not resolved as a pair, so a few lines of one
+; direction are refused as both ((١)٢). No vertical text.
 ;
 ; Styles compose as fields. With g = (lettering-2d L):
 ;   raised        (min plate (extrude-z g t (+ t 1)))
 ;   engraved      (subtract plate (extrude-z g (- t 0.6) (+ t 1)))
 ;   bevelled or rounded tops   extrude-z-chamfer, extrude-z-round
+;                 (either end: extrude-z-chamfer-ends)
 ;   outlined      (shell g 0.8): a line 0.8 wide on the letters' edge;
 ;                 (max g (neg (+ g 0.8))): hollow letters, walls 0.8
 ;   bolder, a backing plate the letters share
@@ -1493,7 +1518,9 @@
 (fn lettering-glyph (L g) (scale (nth g 0) (nth L 1)))
 
 (fn lettering-2d (L)
-  (fold min inf (map (lambda (g) (move (lettering-glyph L g) (nth g 1) (nth g 2) 0)) (lettering-inked L))))
+  (let ((gs (lettering-inked L)))
+    (if (== (len gs) 0) inf
+      (reduce min (map (lambda (g) (move (lettering-glyph L g) (nth g 1) (nth g 2) 0)) gs)))))
 
 (fn lettering-box (L)
   (let ((k (nth L 1)) (gs (lettering-inked L)))
@@ -1506,11 +1533,13 @@
         (vec (side 0 min) (side 1 min) (side 2 max) (side 3 max))))))
 
 (fn lettering-along-2d (L P s)
-  (fold min inf
-    (map (lambda (g)
-           (let ((half (* 0.5 (nth L 1) (get (nth g 3) "advance"))))
-             (place (move (lettering-glyph L g) (neg half) (nth g 2) 0) (path-at P (+ s (nth g 1) half)))))
-         (lettering-inked L))))
+  (let ((gs (lettering-inked L)))
+    (if (== (len gs) 0) inf
+      (reduce min
+        (map (lambda (g)
+               (let ((half (* 0.5 (nth L 1) (get (nth g 3) "advance"))))
+                 (place (move (lettering-glyph L g) (neg half) (nth g 2) 0) (path-at P (+ s (nth g 1) half)))))
+             gs)))))
 
 (fn lettering-around-2d (L r a out)
   (let ((th (deg->rad (+ a 180))))
@@ -1621,80 +1650,21 @@
 
 ; ---------------------------------------------------------------- printing
 ;
-; Unsupported material on a +z build. From each solid point, try the
-; vertical and eight slanted segments one reading height down. Any air
-; above the bed breaks that segment. Each direction searches its own
-; position, so a floor or adjacent wall beyond a gap cannot stand in.
+; Printability on a +z build within the claim's physical accuracy tolerance.
+; (overhangs f z0 a h): unsupported material above bed z0 whose lookdown
+; segment of height h within angle a of vertical cannot stay within the
+; claim's accuracy of solid material or the bed.
 (fn overhangs (f z0 a h)
-  (print-overhang-mask f z0 a h (ranged 0 1 0.5)))
-; (empty (unbridged part z0 a h l w)) checks whether each overhanging
-; ceiling can bridge at most l between touching supports. A ceiling that
-; bridges along x or y holds; one that bridges along neither is not
-; settled, as a bridge may run another way. (unbridged-along part z0 a h l
-; w dx dy) checks along the direction (dx, dy) alone, and fails where a
-; ceiling does not bridge along it. For a slot turned by A degrees, pass
-; (nth (sin-cos-deg A) 1) (nth (sin-cos-deg A) 0) so the roof certificate
-; sees the exact direction.
-; A support column must be solid through the full 0.3 mm below its row.
-; A rib can carry another roof; the check also reads the rib's underside.
-; A row fails if it breaks into air before reaching support, or runs
-; unsupported for floor(l/w) steps of w. A failure may therefore be a
-; span over (floor(l/w) - 1) w, or one on a support thinner than w.
-; A pass can prove an angled segment stays in solid, or prove the roof
-; spans between bearings with unbroken support columns: walls at any
-; angle, where the part is upright prisms of its own numbers.
-; A shared face can carry a row where both pieces have material up to it.
-(fn unbridged (source z0 a h l w) (bridges source z0 a h l w (vec (vec 1 0) (vec 0 1)) 0))
+  (print-overhang f z0 a h))
+; (empty (unbridged part z0 a h l w)) checks whether every overhanging ceiling
+; bridges at most clear span l between bearings at least w wide (and solid
+; down height h) along x or y, within the claim's physical accuracy tolerance.
+; (unbridged-along part z0 a h l w dx dy) checks along direction (dx, dy)
+; alone, and fails where a ceiling cannot bridge along it.
+(fn unbridged (source z0 a h l w)
+  (print-bridge source z0 a h l w (vec (vec 1 0) (vec 0 1)) 0))
 (fn unbridged-along (source z0 a h l w dx dy)
-  (let ((n (len2 dx dy))) (bridges source z0 a h l w (vec (vec (/ dx n) (/ dy n))) 1)))
-; Rows along each direction of dirs; with sure 1, a ceiling no row bridges
-; fails, else it is only not shown to bridge.
-(fn bridges (source z0 a h l w dirs sure)
-  (let ((c 0.3)
-        (support (bridge-support source z0 a h c l w dirs))
-        ; Read proven internal faces as material in the failure probes too.
-        (f (nth support 2))
-        (k (floor (/ l w)))
-        (e 0.05)
-        ; below 0 where g is air, g at or above 0 (as material is g below 0)
-        (air (lambda (g) (select g 1 -1)))
-        ; d under it, air with nothing within d tan a beside, d above the bed
-        (lean (lambda (d)
-          (let ((r (* d (tan (deg->rad a))))
-                (beside (reduce min (map (lambda (i) (let ((u (deg->rad (* 45 i)))) (move f (* r (cos u)) (* r (sin u)) d)))
-                                         (range 8)))))
-            (max (air (move f 0 0 d)) (air beside) (- (+ z0 d) z)))))
-        ; The row is in the ceiling skin. A vertical segment can cross
-        ; air even when its lower endpoint is back in material.
-        (skin (max source (move f 0 0 e) (move f e 0 0) (move f (neg e) 0 0) (move f 0 e 0) (move f 0 (neg e) 0)))
-        ; The first flag assumes the row starts in material and admits any
-        ; column with air below it. The second admits any possible overhang
-        ; whose ceiling and angled support have not been settled directly.
-        (bare-column (nth support 0))
-        (over (min (lean h) (lean c)))
-        (ss (map (lambda (d) (* l (ranged -1 1))) dirs))
-        (run (lambda (dx dy bare-column s)
-          (let ((row (lambda (u dz) (move f (* -1 u dx) (* -1 u dy) dz)))
-                (js (concat (range (neg k) 0) (range 1 (+ k 1))))
-                ; Does the support column at step j along the row contain air?
-                ; Read as air alone, so a seam in f (an atan2's cut) forks its
-                ; own copy, not every copy after it.
-                (bare (map (lambda (j) (move bare-column (* -1 j w dx) (* -1 j w dy) 0)) js))
-                (pick (lambda (j) (nth bare (if (< j 0) (+ j k) (+ j k -1)))))
-                ; no support at k steps in a row, this point among them (its
-                ; own step none, as a ceiling): longer than l
-                (long (apply min (map (lambda (i) (apply max (map pick (concat (range (- i (- k 1)) 0) (range 1 (+ i 1))))))
-                                      (range k))))
-                ; air on the row at s, no support at the steps before it
-                (before (map (lambda (j) (min (pick j) (if (> j 0) (- s (* j w)) (- (* j w) s)))) js)))
-            (min long (apply max (concat (vec (air (row s 0))) before)))))))
-    ; A sampled air point can disprove contact. A pass needs a bound
-    ; over the entire column. A bare column at an anchor also includes an air endpoint.
-    (let ((bare (min (air f) (air (move f 0 0 c)) (air (move f 0 0 (* 0.5 c)))))
-          (rows (lambda (b) (apply max (map (lambda (i) (let ((d (nth dirs i))) (run (nth d 0) (nth d 1) b (nth ss i)))) (range (len dirs))))))
-          (certain (if (> sure 0) (max skin over (rows bare) bare) 1))
-          (possible (max source bare-column (- z0 z) (nth support 1) (rows (min (air f) bare-column)))))
-      (bridge-region certain possible))))
+  (print-bridge source z0 a h l w (vec (vec dx dy)) 1))
 
 ; ---------------------------------------------------------------- sheet metal
 ;

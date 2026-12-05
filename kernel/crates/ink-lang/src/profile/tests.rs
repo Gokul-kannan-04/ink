@@ -1,8 +1,9 @@
-//! polygon against the exact signed distance to its lines and arcs, at
-//! random points and densely off its edges: the sign is exact and the value
-//! never exceeds the distance.
-
 use super::*;
+
+fn edge(pts: &[[f64; 3]], i: usize) -> (P, P, f64) {
+    let q = pts[(i + 1) % pts.len()];
+    ([pts[i][0], pts[i][1]], [q[0], q[1]], pts[i][2])
+}
 
 fn ev(t: &T, x: f64, y: f64) -> f64 {
     match t {
@@ -14,11 +15,6 @@ fn ev(t: &T, x: f64, y: f64) -> f64 {
     }
 }
 
-/// The exact signed distance to a profile of lines and arcs: to its nearest
-/// edge (a segment, or an arc: off its circle within its sweep, else to its
-/// nearer end), negative inside, by the crossings of a ray along +x with its
-/// edges (an arc in pieces monotone in y, split at its circle's top and
-/// bottom; each piece's ends half-open in y, as a segment's).
 fn exact(pts: &[[f64; 3]], x: f64, y: f64) -> f64 {
     use std::f64::consts::{FRAC_PI_2, PI, TAU};
     let (n, p) = (pts.len(), [x, y]);
@@ -30,7 +26,7 @@ fn exact(pts: &[[f64; 3]], x: f64, y: f64) -> f64 {
         }
     };
     for i in 0..n {
-        let (a, q, b) = ([pts[i][0], pts[i][1]], [pts[(i + 1) % n][0], pts[(i + 1) % n][1]], pts[i][2]);
+        let (a, q, b) = edge(pts, i);
         if b == 0.0 {
             cross_at(a, q, &|| a[0] + (y - a[1]) * (q[0] - a[0]) / (q[1] - a[1]));
             let e = sub(q, a);
@@ -38,13 +34,11 @@ fn exact(pts: &[[f64; 3]], x: f64, y: f64) -> f64 {
             d = d.min(norm(sub(p, add(a, mul(e, t)))));
             continue;
         }
-        // From a, turning by the sweep (b > 0: counter-clockwise).
         let arc = arc_of(a, q, b);
         let (u, ua) = (sub(p, arc.c), sub(a, arc.c));
         let (t0, sweep) = (ua[1].atan2(ua[0]), 4.0 * b.atan());
         let turn = (b.signum() * cross(ua, u)).atan2(dot(ua, u)).rem_euclid(TAU);
         d = d.min(if turn <= sweep.abs() { (norm(u) - arc.r).abs() } else { norm(sub(p, a)).min(norm(sub(p, q))) });
-        // Its pieces, split where it passes its circle's top or bottom.
         let mut cuts: Vec<(f64, P)> = vec![(0.0, a)];
         let first = ((t0 - FRAC_PI_2) / PI).floor() as i64 - 1;
         for k in first..first + 6 {
@@ -65,11 +59,6 @@ fn exact(pts: &[[f64; 3]], x: f64, y: f64) -> f64 {
     if inside { -d } else { d }
 }
 
-/// The field's sign against the exact section's, densely: at points off each
-/// edge (along its normal, at distances from 1e-6 to 1 of the profile's
-/// size) and over its box. Its sign is the section's but where both are
-/// within polygon's allowance (100 eps) of 0; it is never more than the
-/// distance.
 fn signs(f: impl Fn(f64, f64) -> f64, sec: &[[f64; 3]], what: &str) {
     let n = sec.len();
     let (lo, hi) = (0..2).fold(([f64::MAX; 2], [f64::MIN; 2]), |(mut lo, mut hi), k| {
@@ -87,7 +76,7 @@ fn signs(f: impl Fn(f64, f64) -> f64, sec: &[[f64; 3]], what: &str) {
         assert!(v.abs() <= d.abs() * (1.0 + 1e-9) + allow, "{what}: over the distance at ({x}, {y}): {v} against {d}");
     };
     for i in 0..n {
-        let (a, q, b) = ([sec[i][0], sec[i][1]], [sec[(i + 1) % n][0], sec[(i + 1) % n][1]], sec[i][2]);
+        let (a, q, b) = edge(sec, i);
         for k in 1..24 {
             let u = k as f64 / 24.0;
             let (at, nrm) = if b == 0.0 {
@@ -127,7 +116,6 @@ impl Rng {
     }
 }
 
-/// A star of n points, radii in [r0, r1], with bulges on some edges.
 fn star(rng: &mut Rng, n: usize, r0: f64, r1: f64, bulge: f64, cw: bool) -> Vec<[f64; 3]> {
     let mut v: Vec<[f64; 3]> = (0..n)
         .map(|i| {
@@ -145,11 +133,10 @@ fn star(rng: &mut Rng, n: usize, r0: f64, r1: f64, bulge: f64, cw: bool) -> Vec<
 }
 
 fn simple(pts: &[[f64; 3]]) -> bool {
-    // Densely sampled, as `exact` does, then no two segments cross.
     let n = pts.len();
     let mut poly: Vec<P> = Vec::new();
     for i in 0..n {
-        let (a, q, b) = ([pts[i][0], pts[i][1]], [pts[(i + 1) % n][0], pts[(i + 1) % n][1]], pts[i][2]);
+        let (a, q, b) = edge(pts, i);
         for s in 0..40 {
             let u = s as f64 / 40.0;
             poly.push(if b == 0.0 {
@@ -178,15 +165,11 @@ fn check(pts: &[[f64; 3]], rng: &mut Rng, what: &str) {
     for _ in 0..200 {
         let (x, y) = (rng.range(lo[0], hi[0]), rng.range(lo[1], hi[1]));
         let (f, d) = (ev(&t, x, y), exact(pts, x, y));
-        // The dense sampling is within ~1e-5 of the arcs.
         if d.abs() > 1e-4 {
             assert_eq!(f < 0.0, d < 0.0, "{what}: sign at ({x}, {y}): {f} against {d}: {pts:?}");
         }
         assert!(f.abs() <= d.abs() + 1e-4, "{what}: over the distance at ({x}, {y}): {f} against {d}: {pts:?}");
     }
-    // On each half-plane's line and each disc's circle, where two terms
-    // could cancel to a zero off the boundary (a crease: an interval proof
-    // cannot cross it, a ray can stop on it), the sign is strict and right.
     fn leaves(t: &T, out: &mut Vec<T>) {
         match t {
             T::Lin(..) | T::Disc(..) => out.push(t.clone()),
@@ -243,8 +226,6 @@ fn collinear_arc_chords_keep_their_bumps() {
     let v = ev(&t, -21.95, -15.45);
     assert!(v < 0.0, "inside the convex r2.5 arc: {v}");
     signs(|x, y| ev(&t, x, y), &pts, "collinear tangent arcs");
-    // Straight, convex and concave edges may share the same hull line.
-    // Their curves still bound separate circular segments.
     for bs in [[-0.2, -0.2], [0.2, 0.2], [0.2, 0.0], [0.0, 0.2], [0.2, -0.2]] {
         let pts = [[0.0, 0.0, bs[0]], [4.0, 0.0, bs[1]], [8.0, 0.0, 0.0], [8.0, 6.0, 0.0], [0.0, 6.0, 0.0]];
         let t = polygon(&pts).unwrap();
@@ -254,8 +235,6 @@ fn collinear_arc_chords_keep_their_bumps() {
 
 #[test]
 fn a_circular_wave_strip_keeps_its_trough() {
-    // An arc next to a line it crosses: 1561T4's native tangent circular strip. The lower and
-    // upper boundaries at x=-4.7625 are 4.639204166667 and 4.969404166667.
     let pts = [
         [-9.525, 6.2055375, -0.160222927551],
         [-7.14375, 5.422370833, 0.328888888889],
@@ -285,8 +264,6 @@ fn random_tangent_arc_and_line_strips_have_the_winding_sign() {
         let count = 2 + (rng.f() * 5.0) as usize;
         let (mut p, mut heading) = ([0.0, 0.0], 0.0f64);
         let (mut lower, mut upper) = (Vec::new(), Vec::new());
-        // Integrate arcs and tangent lines; the other boundary is their
-        // normal offset, with the same sweep and a changed radius.
         let mut edge = |turn: f64, size: f64| {
             let b = (turn / 4.0).tan();
             lower.push([p[0], p[1], b]);
@@ -302,8 +279,6 @@ fn random_tangent_arc_and_line_strips_have_the_winding_sign() {
         edge(0.0, rng.range(0.5, 3.0));
         edge(-angle, rng.range(2.0, 8.0));
         for k in 0..count {
-            // With no intervening line these chords are collinear, even
-            // with unequal radii: precisely the case star profiles miss.
             if case % 3 == 0 {
                 edge(0.0, rng.range(0.2, 2.0));
             }
@@ -311,12 +286,11 @@ fn random_tangent_arc_and_line_strips_have_the_winding_sign() {
         }
         edge(if count.is_multiple_of(2) { angle } else { -angle }, rng.range(2.0, 8.0));
         edge(0.0, rng.range(0.5, 3.0));
-        edge(0.0, 0.0); // The cap, then the other boundary back to the start.
+        edge(0.0, 0.0);
         let mut pts = lower;
         for k in (0..upper.len()).rev() {
             pts.push([upper[k][0], upper[k][1], if k == 0 { 0.0 } else { -upper[k - 1][2] }]);
         }
-        // Either winding, in an arbitrary frame.
         if case % 2 == 0 {
             let n = pts.len();
             pts = (0..n).map(|k| [pts[n - 1 - k][0], pts[n - 1 - k][1], -pts[(2 * n - 2 - k) % n][2]]).collect();
@@ -336,7 +310,6 @@ fn random_tangent_arc_and_line_strips_have_the_winding_sign() {
 fn polygons_and_arcs() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let q = (std::f64::consts::PI / 8.0).tan();
-    // A rounded rectangle and a slot.
     let rr = [[4.0, -6.0, q], [6.0, -4.0, 0.0], [6.0, 4.0, q], [4.0, 6.0, 0.0], [-4.0, 6.0, q], [-6.0, 4.0, 0.0], [-6.0, -4.0, q], [-4.0, -6.0, 0.0]];
     let slot = [[-8.0, -2.0, 0.0], [8.0, -2.0, 1.0], [8.0, 2.0, 0.0], [-8.0, 2.0, 1.0]];
     for (p, name) in [(&rr[..], "rounded rectangle"), (&slot[..], "slot")] {
@@ -356,12 +329,6 @@ fn polygons_and_arcs() {
     }
 }
 
-/// 1678-26a-0409's outer loop: a circle with six lobes and concave fillets
-/// between, 24 tangent arcs, each fillet meeting a lobe or the circle at an
-/// inflection. Its hull is the lobes' common tangents; its pockets' fillets
-/// are not the segments added past their chords, which would make the field
-/// 0 on a chord inside a fillet's disc (2e-5 at (154.7818, 306.9589),
-/// outside; -4e-5 at (153.7563, 304.1839), inside).
 const LOBES: [[f64; 3]; 24] = [
     [160.076496, 320.509146, -0.071943],
     [163.615709, 322.552512, 0.219551],
@@ -389,8 +356,6 @@ const LOBES: [[f64; 3]; 24] = [
     [158.420837, 320.112755, 0.219551],
 ];
 
-/// A plate's corners with ears (a lobe between two fillets; its first
-/// contact is discarded when renumbered), and a run of S bends.
 const EARS: [[f64; 3]; 16] = [
     [91.2812, 35.3019, -0.12284188688065735],
     [91.8392, 37.5387, 0.7401667088289183],
@@ -436,7 +401,6 @@ const BENDS: [[f64; 3]; 24] = [
     [-13.74815, 14.2875, 0.0],
 ];
 
-/// Stars of arcs with every corner rounded, as their solved sections.
 fn rounded_stars(rng: &mut Rng, count: usize) -> Vec<Vec<[f64; 3]>> {
     let mut out = Vec::new();
     while out.len() < count {
@@ -453,10 +417,6 @@ fn rounded_stars(rng: &mut Rng, count: usize) -> Vec<Vec<[f64; 3]>> {
 
 #[test]
 fn tangent_arcs_leave_no_crease() {
-    // Arcs meeting tangent with either curvature: 0409's lobes, a plate's
-    // corners with ears (a lobe between two fillets), a run of S bends, and
-    // stars of arcs with every corner rounded. The sign is exact off the
-    // boundary at random points and on every term's line or circle.
     let mut rng = Rng(7);
     let t = polygon(&LOBES).unwrap();
     for (x, y) in [(154.7818, 306.9589), (153.7563, 304.1839)] {
@@ -464,9 +424,6 @@ fn tangent_arcs_leave_no_crease() {
         assert!(f.abs() > 1e-4 && (f < 0.0) == (d < 0.0), "0409 at ({x}, {y}): {f} against {d}");
     }
     check(&LOBES, &mut rng, "0409's outer loop");
-    // Its lobes are split once each side, where the hull's common tangents
-    // touch them: the hull and six pockets, 114 terms (with the hull split
-    // at its farthest points again and again, 19 pieces and 198 terms).
     let (t, _, tr) = build(&LOBES, allowance(&LOBES)).unwrap();
     fn terms(t: &T) -> usize {
         match t {
@@ -486,11 +443,22 @@ fn tangent_arcs_leave_no_crease() {
 
 static CORE: crate::Registry = crate::Registry::new(&[]);
 
-/// The field `src` evaluates to, at points.
-fn field(src: &str) -> impl Fn([f64; 3]) -> f64 + use<> {
-    let d = Doc::load_str_in(&CORE, &format!("(def f {src})"), "test", std::path::Path::new("."), &[]).unwrap_or_else(|e| panic!("{e:?}"));
+fn load(src: &str) -> R<Doc> {
+    Doc::load_str_in(&CORE, src, "test", std::path::Path::new("."), &[])
+}
+
+fn def_f(d: &Doc) -> NodeId {
     let Value::Field(f, _) = d.def("f").unwrap().clone() else { panic!() };
-    let t = crate::tape::Tape::new(&d.g, f);
+    f
+}
+
+fn tape_of(src: &str) -> crate::tape::Tape {
+    let d = load(src).unwrap_or_else(|e| panic!("{e:?}"));
+    crate::tape::Tape::new(&d.g, def_f(&d))
+}
+
+fn field(src: &str) -> impl Fn([f64; 3]) -> f64 + use<> {
+    let t = tape_of(&format!("(def f {src})"));
     move |p| crate::eval::eval_point(&t, &at_rest(), p)
 }
 
@@ -499,14 +467,19 @@ fn ink_points(pts: &[[f64; 4]]) -> String {
     format!("(vec {})", v.join(" "))
 }
 
-/// An annular window between circles of radii 11 and 20 and two spokes
-/// 2.4 from its axis, each corner rounded to 1.5 (a moulded wheel's
-/// windows), counter-clockwise and not; an L (a pocket under a lid),
-/// rounded inside and at the corners away from its pocket's mouth, and
-/// rounded at its mouth too (the lid tangent to the round); and a hexagon
-/// with a bump between fillets on one side (the hull's lines from two
-/// corners touch the bump; its joins are smooth, so it is drafted alike).
-/// Each with its drafts.
+fn drafted_src(pts: &[[f64; 4]], drafts: &[f64], z0: f64, z1: f64) -> String {
+    let ds: Vec<String> = drafts.iter().map(|d| d.to_string()).collect();
+    format!("(polygon {} (vec {}) {z0} {z1})", ink_points(pts), ds.join(" "))
+}
+
+fn drafted_walls(pts: &[[f64; 4]], drafts: &[f64]) -> walls::Walls {
+    walls::Walls::new(pts, &drafts.iter().map(|d| d.to_radians().tan()).collect::<Vec<_>>()).unwrap()
+}
+
+fn section(pts: &[[f64; 4]]) -> Vec<[f64; 3]> {
+    walls::Walls::new(pts, &vec![0.0; pts.len()]).unwrap().solve(0.0).unwrap().0
+}
+
 fn profiles() -> Vec<(&'static str, Vec<[f64; 4]>, Vec<f64>)> {
     let (ri, ro, hs, ang, r) = (11.0f64, 20.0f64, 2.4f64, std::f64::consts::PI / 5.0, 1.5);
     let (n, v) = ([-ang.cos(), ang.sin()], [ang.sin(), ang.cos()]);
@@ -530,18 +503,22 @@ fn profiles() -> Vec<(&'static str, Vec<[f64; 4]>, Vec<f64>)> {
         [-3.6662, -6.35, 0.0, 0.0],
         [3.6662, -6.35, 0.0, 0.0],
     ];
-    let varied = |p: &Vec<[f64; 4]>| (0..p.len()).map(|i| [3.0, -2.0, 1.0, 4.0, 2.0, -1.0][i % 6]).collect();
+    let varied = |len: usize| (0..len).map(|i| [3.0, -2.0, 1.0, 4.0, 2.0, -1.0][i % 6]).collect();
     let alike = vec![2.0; bump.len()];
-    vec![("window", varied(&w), w), ("window, clockwise", varied(&cw), cw), ("L", varied(&l), l), ("L rounded at its mouth", varied(&mouth), mouth), ("bump", alike, bump)]
-        .into_iter()
-        .map(|(n, d, p)| (n, p, d))
-        .collect()
+    vec![
+        ("window", varied(w.len()), w),
+        ("window, clockwise", varied(cw.len()), cw),
+        ("L", varied(l.len()), l),
+        ("L rounded at its mouth", varied(mouth.len()), mouth),
+        ("bump", alike, bump),
+    ]
+    .into_iter()
+    .map(|(n, d, p)| (n, p, d))
+    .collect()
 }
 
 #[test]
 fn rounded_corners_are_tangent_arcs() {
-    // A rectangle rounded at its corners is the rectangle of lines and
-    // quarter arcs.
     let q = (std::f64::consts::PI / 8.0).tan();
     let w = walls::Walls::new(&[[-6.0, -6.0, 0.0, 2.0], [6.0, -6.0, 0.0, 2.0], [6.0, 6.0, 0.0, 2.0], [-6.0, 6.0, 0.0, 2.0]], &[0.0; 4]).unwrap();
     let (got, _) = w.solve(0.0).unwrap();
@@ -552,26 +529,17 @@ fn rounded_corners_are_tangent_arcs() {
     }
     let mut rng = Rng(5);
     for (name, p, _) in profiles() {
-        let (pts, _) = walls::Walls::new(&p, &vec![0.0; p.len()]).unwrap().solve(0.0).unwrap();
-        check(&pts, &mut rng, name);
+        check(&section(&p), &mut rng, name);
     }
 }
 
 #[test]
 fn drafted_profiles_lean_their_walls_and_keep_their_rounds() {
-    // Each wall leans by its own draft and each round keeps its radius:
-    // against the profile solved at each height, the field's sign is the
-    // same and its value never over the distance, at the span's ends and
-    // between (corners, rounds and the hull's contacts on their curves;
-    // within the dense sampling's 1e-4); beyond the span the profile is
-    // straight. The field is 1-Lipschitz in x, y and z, out to far beyond
-    // its box.
     let mut rng = Rng(11);
     for (name, p, drafts) in profiles() {
         let (z0, z1) = (-6.0, 8.0);
-        let ds: Vec<String> = drafts.iter().map(|d| d.to_string()).collect();
-        let f = field(&format!("(polygon {} (vec {}) {z0} {z1})", ink_points(&p), ds.join(" ")));
-        let w = walls::Walls::new(&p, &drafts.iter().map(|d| d.to_radians().tan()).collect::<Vec<_>>()).unwrap();
+        let f = field(&drafted_src(&p, &drafts, z0, z1));
+        let w = drafted_walls(&p, &drafts);
         for k in 0..40 {
             let z = match k {
                 0 => z0,
@@ -602,8 +570,6 @@ fn drafted_profiles_lean_their_walls_and_keep_their_rounds() {
 
 #[test]
 fn a_drafted_circle_leans_out_either_way_round() {
-    // A circle of two half arcs has no chord area: its turn is its arcs'
-    // (clockwise, it leaned in: 1678-26c-1311's drafted bore).
     for b in [1.0, -1.0] {
         let f = field(&format!("(polygon (vec (vec -4 0 {b}) (vec 4 0 {b})) 10 -5 5)"));
         for z in [-5.0, 0.0, 5.0] {
@@ -614,49 +580,56 @@ fn a_drafted_circle_leans_out_either_way_round() {
 }
 
 #[test]
+fn a_file_loaded_again_solves_its_polygons_once_to_the_node() {
+    let src = "(param w 10)
+(def drafted (polygon (vec (vec -5 -2) (vec 5 -2 0 1) (vec 5 2) (vec -5 2 0.3)) (vec 4 2 4 2) 0 w))
+(def again (polygon (vec (vec -5 -2) (vec 5 -2 0 1) (vec 5 2) (vec -5 2 0.3)) (vec 4 2 4 2) 0 w))
+(def rounded (polygon (vec (vec 0 0) (vec 3 0 0 0.5) (vec 3 2) (vec 0 2))))
+(body plate (shape (max (min drafted again rounded) (- z w))))
+(assembly (lift (height 0)) (instance p plate (at) (slide z height)))
+(assembly root (instance a (lift 2)) (instance b (lift 3)))
+";
+    let d = load(src).unwrap_or_else(|e| panic!("{e:?}"));
+    let r = d.reloader().expect("loaded from a source");
+    let memo = &r.origin.polygons;
+    let solved = |m: &Solved| (m.flat.lock().unwrap().len(), m.drafted.lock().unwrap().len());
+    let first: Vec<_> = memo.drafted.lock().unwrap().values().cloned().collect();
+    assert_eq!(first.len(), 1);
+    let before = solved(memo);
+    let c = r.with_coordinates("root").unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(c.coords.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["a.height", "b.height"]);
+    assert_eq!(solved(memo), before, "loaded again, no polygon is solved again");
+    assert!(std::sync::Arc::ptr_eq(&first[0], memo.drafted.lock().unwrap().values().next().unwrap()));
+    let fresh = Reload { origin: Origin { polygons: Default::default(), ..r.origin.clone() }, ..r.clone() };
+    let f = fresh.with_coordinates("root").unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(solved(&fresh.origin.polygons), before);
+    assert_eq!(format!("{:?}", c.g.nodes), format!("{:?}", f.g.nodes));
+    assert_eq!(c.params.iter().map(|p| &p.name).collect::<Vec<_>>(), f.params.iter().map(|p| &p.name).collect::<Vec<_>>());
+    assert_eq!(format!("{:?}", c.coords), format!("{:?}", f.coords));
+}
+
+#[test]
 fn drafts_that_change_a_profile_are_refused() {
-    let err = |src: &str| Doc::load_str_in(&CORE, &format!("(def f {src})"), "test", std::path::Path::new("."), &[]).err().unwrap().message;
-    // A thin slot's walls meet when they lean in far enough, at z = 0.5 /
-    // tan 10 = 2.836: it closes there, empty beyond.
-    // polygon's construction holds one construction over its span: refused
-    // there, saying where.
+    let err = |src: &str| refused(src).expect("refused");
     let e = err("(polygon (vec (vec 0 0) (vec 10 0) (vec 10 1) (vec 0 1)) (vec -10 0 -10 0) 0 10)");
     assert!(e.contains("walls cross, at z = 2.83"), "{e}");
-    // Tangent walls that lean differently part.
     let e = err("(polygon (vec (vec -5 -2) (vec 5 -2 1) (vec 5 2) (vec -5 2 1)) (vec 0 -2 0 -2) 0 5)");
     assert!(e.contains("no longer meet"), "{e}");
-    // A round on a smooth corner.
     let e = err("(polygon (vec (vec -5 -2) (vec 5 -2 1 1) (vec 5 2) (vec -5 2 1)))");
     assert!(e.contains("smooth"), "{e}");
-    // (A round at a pocket's mouth, the lid tangent to it, builds: its
-    // contact moves on its curve, not the chord of its path:
-    // drafted_profiles_lean_their_walls_and_keep_their_rounds.)
-    // Walls crossing at an end are refused saying where it holds:
-    // WCP-1708-002's wedge as written (6 decimals): its triangle closes at
-    // z = -1.130932, 1e-6 inside the span's end, six times the allowance for
-    // its size, and its walls cross from there on.
     let e = err("(polygon (vec (vec 13.752523 -6.746875 0.004319) (vec 14.516837 -6.502706) (vec 14.516837 -6.746875)) (vec 0 34.051877 0) -1.130933 1.130933)");
     assert!(e.contains("walls cross, at z = -1.130933") && e.contains("it holds from z = -1.13093"), "{e}");
 }
 
 #[test]
 fn a_curves_derivative_holds_its_value() {
-    // The field's bounds on a curve's rate are its derivative's intervals:
-    // they hold the real value. d(t / 3) is not folded to the float nearest
-    // 1/3, a point below it.
     use curve::{Ex, kx, xdiv, xlin};
     use ink_core::interval::I;
     let d = Ex::d(&xdiv(&xlin(0.0, 1.0), &kx(3.0))).at(I::point(0.5));
-    let third = 1.0 / 3.0; // below 1/3
+    let third = 1.0 / 3.0;
     assert!(d.lo <= third && d.hi > third, "{d:?}");
 }
 
-/// A REV omni hub's moulded slab: a 44-edge loop drafted 1 and 2 degrees.
-/// A pocket's arc ends tangent to its lid at the lid's corner, so it
-/// reaches the lid exactly at every height: its reach is a length times a
-/// moving radius, and taken at their extremes over the span it would be
-/// 0.63 past the lid (refused at z0 itself). Decided exactly, it holds, and the
-/// field is the profile solved at each height (the_sign_is_the_sections_densely).
 fn slab() -> (Vec<[f64; 4]>, Vec<f64>, f64, f64) {
     let p: Vec<[f64; 4]> = vec![
         [-15.5315, 17.0928, 0.0, 0.0],
@@ -710,15 +683,6 @@ fn slab() -> (Vec<[f64; 4]>, Vec<f64>, f64, f64) {
 
 #[test]
 fn the_sign_is_the_sections_densely() {
-    // The sign everywhere off the boundary is the solved section's, densely
-    // (`signs`): the profiles of tangent arcs, and drafted, at many heights,
-    // its curves lowered as the proof reads them (a round's centre on its
-    // curve under the tangent from it: the drafted window, its field +4e-6
-    // at a point 1e-6 inside were the tangent to read the centre's chord;
-    // and a corner where a line meets an arc wall nearly tangentially, whose
-    // field would be 0 were its rate bounded over fixed parts of the span).
-    // The points those would get wrong: 1e-6 inside the window (-1.0e-6 is
-    // the distance), and in the near-tangent profile (-1.088).
     let (_, w, _) = profiles().remove(0);
     let f = field(&format!("(polygon {} (vec 7.5 -5 2.5 10) -6 8)", ink_points(&w)));
     let v = f([3.383960840828903, 10.281094040663824, 1.0]);
@@ -730,7 +694,7 @@ fn the_sign_is_the_sections_densely() {
     let mut flat: Vec<(String, Vec<[f64; 3]>)> = vec![("0409's outer loop".into(), LOBES.to_vec()), ("ears".into(), EARS.to_vec()), ("S bends".into(), BENDS.to_vec())];
     flat.extend(rounded_stars(&mut rng, 40).into_iter().map(|s| ("rounded star".into(), s)));
     for (name, p, _) in profiles() {
-        flat.push((name.into(), walls::Walls::new(&p, &vec![0.0; p.len()]).unwrap().solve(0.0).unwrap().0));
+        flat.push((name.into(), section(&p)));
     }
     use rayon::prelude::*;
     flat.par_iter().for_each(|(name, sec)| {
@@ -741,7 +705,6 @@ fn the_sign_is_the_sections_densely() {
 
 #[test]
 fn the_sign_of_a_drafted_profile_is_its_sections_at_every_height() {
-    // The profiles above, drafted, at 24 heights.
     use rayon::prelude::*;
     let window = profiles().remove(0).1;
     let mut drafted: Vec<(String, Vec<[f64; 4]>, Vec<f64>, f64, f64)> = profiles().into_iter().map(|(n, p, d)| (n.to_string(), p, d, -6.0, 8.0)).collect();
@@ -753,17 +716,13 @@ fn the_sign_of_a_drafted_profile_is_its_sections_at_every_height() {
     drafted.par_iter().for_each(|(name, p, drafts, z0, z1)| drafted_signs(p, drafts, *z0, *z1, 24, name).unwrap());
 }
 
-/// A drafted profile's field against its section solved at each of k + 1
-/// heights over its span (`signs`; at an end where the profile degenerates,
-/// 1e-6 of the span inside it); where polygon refuses it, why.
 fn drafted_signs(p: &[[f64; 4]], drafts: &[f64], z0: f64, z1: f64, k: usize, name: &str) -> Result<(), String> {
-    let ds: Vec<String> = drafts.iter().map(|d| d.to_string()).collect();
-    let src = format!("(polygon {} (vec {}) {z0} {z1})", ink_points(p), ds.join(" "));
-    if let Err(e) = Doc::load_str_in(&CORE, &format!("(def f {src})"), "test", std::path::Path::new("."), &[]) {
-        return Err(format!("{name}: {}: {src}", e.message));
+    let src = drafted_src(p, drafts, z0, z1);
+    if let Some(e) = refused(&src) {
+        return Err(format!("{name}: {e}: {src}"));
     }
     let f = field(&src);
-    let w = walls::Walls::new(p, &drafts.iter().map(|d| d.to_radians().tan()).collect::<Vec<_>>()).unwrap();
+    let w = drafted_walls(p, drafts);
     use rayon::prelude::*;
     (0..=k).into_par_iter().for_each(|i| {
         let mut z = z0 + (z1 - z0) * i as f64 / k as f64;
@@ -776,11 +735,6 @@ fn drafted_signs(p: &[[f64; 4]], drafts: &[f64], z0: f64, z1: f64, k: usize, nam
     Ok(())
 }
 
-/// Sections of moulded hubs as step2ink reads them (6 decimals, bulges 5):
-/// REV-21-2476's rim between two roller pockets, and AndyMark am-3340's
-/// hub half at two heights. Each has rounds meeting arcs nearly tangent,
-/// some at a reflex corner (a r 48.9 arc into a r 1.54 round, 0.02 rad;
-/// a r 73 arc into a r 0.13 round, 0.0044 rad: a bridge 13 eps deep).
 const HUBS: [&[[f64; 3]]; 3] = [
     &[
         [0.0, 0.0, 0.0],
@@ -836,17 +790,12 @@ const HUBS: [&[[f64; 3]]; 3] = [
     ],
 ];
 
+fn decimals(sec: &[[f64; 3]], q: f64) -> Vec<[f64; 3]> {
+    sec.iter().map(|p| [(p[0] * q).round() / q, (p[1] * q).round() / q, (p[2] * q * 10.0).round() / q / 10.0]).collect()
+}
+
 #[test]
 fn rounded_data_is_read_exactly() {
-    // Tangent arcs and rounds whose numbers are rounded, as a STEP reader
-    // writes them, leave joins a little off tangent either way: hull lines
-    // that miss an arc by less than its sag, reflex corners a hair deep.
-    // Each builds (the hull, followed round the arcs, keeps one turned past
-    // its start; a reflex corner needs no cut the contacts leave within its
-    // gap), its sign exact off the boundary and its value never over the
-    // distance (`check`, `signs`): the hubs, the stars rounded to 2, 4 and
-    // 6 decimals, and a repeated point (the edge on from it is its last
-    // copy's, not the first's bulge).
     let mut rng = Rng(21);
     for (k, sec) in HUBS.iter().enumerate() {
         let t = polygon(sec).unwrap_or_else(|e| panic!("hub {k}: {e}"));
@@ -855,8 +804,7 @@ fn rounded_data_is_read_exactly() {
     }
     let stars = rounded_stars(&mut rng, 150);
     for (k, sec) in stars.iter().enumerate() {
-        let q = [1e2, 1e4, 1e6][k % 3];
-        let r: Vec<[f64; 3]> = sec.iter().map(|p| [(p[0] * q).round() / q, (p[1] * q).round() / q, (p[2] * q * 10.0).round() / q / 10.0]).collect();
+        let r = decimals(sec, [1e2, 1e4, 1e6][k % 3]);
         if !simple(&r) {
             continue;
         }
@@ -870,15 +818,6 @@ fn rounded_data_is_read_exactly() {
 
 #[test]
 fn edges_in_an_arcs_segment_are_kept_out() {
-    // The profile is its chord polygon with each arc's segment added or
-    // taken away, so nothing else may reach into a segment. A quarter turn
-    // of radius 20 closed by two lines meeting 3 inside it (a crescent: its
-    // chord triangle is simple and turns the other way, which would make
-    // the field +2.08 at a point 0.91 inside); and the same arc over a
-    // polyline of 8 lines g inside it (a curved band: the polyline crosses
-    // the arc's chord, so the chord polygon's area would turn the loop over;
-    // at g = 1e-4 the arc is halved into 256 pieces before its chords clear
-    // the polyline, past a cap of 8 n + 64 points).
     let mut rng = Rng(9);
     let q = (std::f64::consts::PI / 8.0).tan();
     let mut profiles = vec![vec![[20.0, 0.0, q], [0.0, 20.0, 0.0], [12.0, 12.0, 0.0]]];
@@ -899,12 +838,6 @@ fn edges_in_an_arcs_segment_are_kept_out() {
 
 #[test]
 fn drafts_that_change_a_construction_are_read_in_pieces() {
-    // As the walls lean, a profile's construction can change partway: a
-    // point crosses a hull line, a contact runs off its arc's end. Each such
-    // span is read in pieces, not refused ("built differently"), each
-    // proven over its part, and the field is the section's at every height.
-    // A notch whose inner corners are rounded, drafted in 45 deg: the hull
-    // line from the far corner touches the round, then runs to its end.
     let notch = vec![
         [10.0, -10.0, 0.0, 0.0],
         [10.0, -5.0, 0.0, 0.0],
@@ -918,18 +851,11 @@ fn drafts_that_change_a_construction_are_read_in_pieces() {
     for (z0, z1) in [(0.0, 2.0), (1.0, 2.0)] {
         drafted_signs(&notch, &[-45.0; 8], z0, z1, 32, "notch").unwrap();
     }
-    // AndyMark am-3340's hub (8 in MK mecanum) as moulded.py reads its
-    // section at x 16.98 (4 decimals), drafted 2 deg: joins tangent only to
-    // that rounding: a reflex join a hair deep is not refused as its corner
-    // changing kind, nor two arcs meeting nearly tangent (r 49 and 1.5,
-    // 6e-4 rad) as an arc's corner turning out past its neighbour by the
-    // larger radius's sag.
     for (k, hub) in HUB_LOOPS.iter().enumerate() {
         drafted_signs(hub, &vec![2.0; hub.len()], -2.075, 2.075, 8, &format!("hub loop {k}")).unwrap();
     }
 }
 
-/// Loops of am-3340's hub section (drafts_that_change_a_construction_are_read_in_pieces).
 const HUB_LOOPS: [&[[f64; 4]]; 3] = [
     &[
         [-5.5098, 14.8959, -0.04722, 0.0],
@@ -982,14 +908,6 @@ const HUB_LOOPS: [&[[f64; 4]]; 3] = [
 
 #[test]
 fn rounded_data_is_drafted_exactly() {
-    // Stars of tangent arcs and rounds, their numbers rounded as a STEP
-    // reader writes them (2, 4 and 6 decimals: joins tangent only to that),
-    // drafted at angles each way over spans of several heights, some edges
-    // leaning more than others (so hulls and pockets change as they lean).
-    // At heights over its span each one's field is its section's. Each
-    // builds, including where the profile built again where its
-    // construction stops holding is built the same way. The stars side by
-    // side (each alone takes the test 15 s).
     use rayon::prelude::*;
     let mut rng = Rng(23);
     let stars = rounded_stars(&mut rng, 60);
@@ -997,17 +915,15 @@ fn rounded_data_is_drafted_exactly() {
         .par_iter()
         .enumerate()
         .filter_map(|(k, sec)| {
-            let q = [1e2, 1e4, 1e6][k % 3];
-            let p: Vec<[f64; 4]> = sec.iter().map(|p| [(p[0] * q).round() / q, (p[1] * q).round() / q, (p[2] * q * 10.0).round() / q / 10.0, 0.0]).collect();
-            let r: Vec<[f64; 3]> = p.iter().map(|p| [p[0], p[1], p[2]]).collect();
+            let r = decimals(sec, [1e2, 1e4, 1e6][k % 3]);
             if !simple(&r) {
                 return None;
             }
+            let p: Vec<[f64; 4]> = r.iter().map(|p| [p[0], p[1], p[2], 0.0]).collect();
             let a = [-7.0, -2.0, 2.0, 7.0][k % 4];
             let drafts: Vec<f64> = (0..p.len()).map(|i| if k % 5 == 0 { a * [1.0, 0.5, 1.5][i % 3] } else { a }).collect();
             let (z0, z1) = [(-3.0, 3.0), (0.0, 5.0), (-5.0, 1.0)][k % 3];
-            // Drafted in, a thin part can close: only spans solved simple.
-            let w = walls::Walls::new(&p, &drafts.iter().map(|d| d.to_radians().tan()).collect::<Vec<_>>()).unwrap();
+            let w = drafted_walls(&p, &drafts);
             if (0..=8).any(|i| w.solve(z0 + (z1 - z0) * i as f64 / 8.0).map_or(true, |s| !simple(&s.0))) {
                 return None;
             }
@@ -1020,19 +936,9 @@ fn rounded_data_is_drafted_exactly() {
 }
 
 #[test]
-// Its points are rounded data: a -6.28 there is a coordinate, not tau.
+// -6.28 is a test coordinate, not tau.
 #[allow(clippy::approx_constant)]
 fn a_construction_built_alike_where_it_stops_is_built_again_farther_on() {
-    // Where a drafted profile's construction stops holding, the profile
-    // built again there can be built the same way (its build's tolerance
-    // takes the change as not yet made), and each is not refused ("built
-    // again there it does not carry on"): rounded data whose arc runs out past a
-    // hull line; a nut strip, its 45 degree chamfers drafted from
-    // a slot's rounds; REV's MPM saddle mount's plate, chamfered 45 degrees
-    // into an undrafted fillet: at its bottom face the chamfer is tangent to
-    // the fillet, so above it the corner turns reflex at a rate without
-    // bound. The next construction is built where the profile builds
-    // differently, and the field is the section's at every height.
     let rounded: Vec<[f64; 4]> = [
         [10.02, -1.53, 0.456],
         [10.72, 0.51, 0.0],
@@ -1077,60 +983,17 @@ fn a_construction_built_alike_where_it_stops_is_built_again_farther_on() {
     .to_vec();
     let drafts = [45.0, 0.0, 0.0, 0.0, 45.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
     drafted_signs(&strip, &drafts, -0.25, 0.25, 12, "nut strip").unwrap();
-    // Beyond the span the profile is straight, and its field is its end
-    // section's: the strip's last piece, built just past where a hull line's
-    // contact is born, has that line turning so fast its scale is 4e-6, and
-    // the bar's body beyond read -1.6e-6 at 4.1 deep.
-    let ds: Vec<String> = drafts.iter().map(|d| d.to_string()).collect();
-    let f = field(&format!("(polygon {} (vec {}) -0.25 0.25)", ink_points(&strip), ds.join(" ")));
+    let f = field(&drafted_src(&strip, &drafts, -0.25, 0.25));
     for z in [-3.0, 0.5, 5.5] {
         let v = f([-10.0, 0.0, z]);
         assert!(v <= -(z.abs() - 0.25).min(4.1275) + 1e-9, "the strip's body at z = {z}: {v}");
     }
-    let plate: Vec<[f64; 4]> = [
-        [-11.46338, -51.554063, -0.198912],
-        [-11.807997, -51.411317, 0.0],
-        [-23.471317, -39.747997, -0.198912],
-        [-23.614062, -39.40338, 0.0],
-        [-23.614062, 39.403432, -0.198912],
-        [-23.471317, 39.74805, 0.0],
-        [-20.69805, 42.521317, -0.198912],
-        [-20.353432, 42.664062, 0.0],
-        [20.35338, 42.664062, -0.198912],
-        [20.697997, 42.521317, 0.0],
-        [23.662613, 39.556701, -0.009867],
-        [23.675942, 39.542836, 0.0],
-        [32.053351, 30.476652, -0.403232],
-        [32.7025, 29.802599, 0.0],
-        [32.7025, -11.088539, -0.279351],
-        [32.340152, -11.686481, 0.0],
-        [23.673373, -39.467099, -0.121339],
-        [23.552742, -39.666572, 0.0],
-        [11.807997, -51.411317, -0.198912],
-        [11.46338, -51.554063, 0.0],
-        [6.661305, -51.554062, -0.199387],
-        [6.183469, -51.7525, 0.0],
-        [-6.183469, -51.7525, -0.199387],
-        [-6.661305, -51.554062, 0.0],
-    ]
-    .map(|p| [p[0], p[1], p[2], 0.0])
-    .to_vec();
-    let chamfers = [-45.0, -45.0, -45.0, -45.0, -45.0, -45.0, -45.0, -45.0, -45.0, -45.0, -45.0, -45.0, 0.0, 0.0, 0.0, -45.0, -45.0, -45.0, -45.0, -45.0, 0.0, 0.0, 0.0, -45.0];
-    drafted_signs(&plate, &chamfers, -0.198437, 0.198437, 12, "MPM saddle mount").unwrap();
+    let (plate, chamfers, z0, z1) = mpm_plate();
+    drafted_signs(&plate, &chamfers, z0, z1, 12, "MPM saddle mount").unwrap();
 }
 
 #[test]
 fn a_drafted_profile_may_degenerate_at_its_ends() {
-    // A chamfer drafted to where it runs out at a corner: at the span's end
-    // an edge, or the whole section, reaches zero (in rounded data, a hair
-    // past it), and none is refused there ("its walls cross"). Each holds
-    // over the span to within the allowance of its ends, and the field is
-    // the section's at every height (at an end, just inside it): 1678's
-    // wedge (part 1115), a triangle whose 45 degree wall meets its far
-    // corner at z0; part-44's strip, chamfered 45 degrees both sides to a
-    // ridge; REV-21-3005-p05's needle; and AndyMark's winch spool's tooth,
-    // whose 45 degree chamfered arc shrinks to the point its sides meet at,
-    // 5e-8 past z0 as written.
     let wedge = [[36.83, 319.0875, 0.0, 0.0], [36.83, 317.5, 0.0, 0.0], [38.4175, 317.5, 0.0, 0.0]];
     drafted_signs(&wedge, &[45.0, 0.0, 0.0], -1.5875, 1.5875, 8, "wedge").unwrap();
     let ridge = [[-393.133162, -92.10675, 0.0, 0.0], [-392.68415, -92.42425, 0.0, 0.0], [-392.68415, -47.27575, 0.0, 0.0], [-393.133162, -47.59325, 0.0, 0.0]];
@@ -1142,8 +1005,6 @@ fn a_drafted_profile_may_degenerate_at_its_ends() {
     drafted_signs(&tooth, &[-45.0, 0.0, 0.0, 0.0], -0.418794, 0.418794, 8, "spool tooth").unwrap();
 }
 
-/// REV's MPM saddle mount's plate (`a_construction_built_alike_where_it_stops_is_built_again_farther_on`):
-/// chamfered 45 degrees over z0..z1 into undrafted fillets at a tab.
 fn mpm_plate() -> (Vec<[f64; 4]>, Vec<f64>, f64, f64) {
     let plate: Vec<[f64; 4]> = [
         [-11.46338, -51.554063, -0.198912],
@@ -1178,8 +1039,6 @@ fn mpm_plate() -> (Vec<[f64; 4]>, Vec<f64>, f64, f64) {
     (plate, chamfers, -0.198437, 0.198437)
 }
 
-/// The distance from (x, y, z) to a drafted profile's walls (straight beyond
-/// its span), from its sections every 1/200 of the span.
 fn wall_distance(w: &walls::Walls, z0: f64, z1: f64) -> impl Fn(f64, f64, f64) -> f64 {
     let zs: Vec<f64> = (0..=200).map(|i| z0 + (z1 - z0) * i as f64 / 200.0).collect();
     let secs: Vec<Vec<[f64; 3]>> = zs.iter().map(|&z| w.solve(z).unwrap().0).collect();
@@ -1199,18 +1058,11 @@ fn wall_distance(w: &walls::Walls, z0: f64, z1: f64) -> impl Fn(f64, f64, f64) -
 
 #[test]
 fn a_drafted_wall_reads_its_plane() {
-    // A drafted line wall is its plane, signed and linear: inside a square
-    // drafted 45 degrees the field is the 3D distance to the nearer leaning
-    // wall, and past its corner the nearer plane's (the walls mitre, as an
-    // undrafted polygon's half-planes do). A wall scaled by how fast its ends
-    // slide along it (sqrt 2 per mm of z here) reads 0.816 of the distance.
     let f = field("(polygon (vec (vec -5 -5) (vec 5 -5) (vec 5 5) (vec -5 5)) -45 0 2)");
     for (p, want) in [([3.8, 0.0, 1.0], -0.2 * 0.5f64.sqrt()), ([3.5, 0.0, 1.0], -0.5 * 0.5f64.sqrt()), ([4.5, 4.5, 1.0], 0.5 * 0.5f64.sqrt())] {
         let v = f(p);
         assert!((v - want).abs() < 1e-9, "at {p:?}: {v}, the distance {want}");
     }
-    // So past a 1 degree square's corner (the distance to the box its wall
-    // sweeps reads 0.885 of that plane's there).
     let f = field("(polygon (vec (vec -5 -5) (vec 5 -5) (vec 5 5) (vec -5 5)) 1 0 10)");
     let a = 1f64.to_radians();
     let want = (5.8 - (5.0 + 5.0 * a.tan())) * a.cos();
@@ -1220,26 +1072,10 @@ fn a_drafted_wall_reads_its_plane() {
 
 #[test]
 fn a_drafted_field_reads_the_distance_to_its_walls() {
-    // MPM's plate, chamfered 45 degrees into undrafted fillets: the lines its
-    // construction adds (hull lines over its pockets, its arcs' chords) turn
-    // and grow as the walls lean. Each reads the distance across it, scaled
-    // by its own rate near it (scaled once over the profile's box, the field
-    // would read 0.001 of the distance inside: -0.0063 at 6.4 deep, a mesh
-    // of it 0.3 off). Within 0.3 of the walls, at
-    // heights its construction holds through, the field is mostly the 3D
-    // distance to the walls (a median of 0.9 at each height), at least a
-    // tenth of it where a corner slides fast along a fillet it meets nearly
-    // tangentially (0.14 there), never over it, and its slope at most 1.
-    // One construction tree stays within 4000 instructions; a separate
-    // distance tree signed by the construction would duplicate that work.
     let (p, d, z0, z1) = mpm_plate();
-    let ds: Vec<String> = d.iter().map(|d| d.to_string()).collect();
-    let src = format!("(polygon {} (vec {}) {z0} {z1})", ink_points(&p), ds.join(" "));
-    let doc = Doc::load_str_in(&CORE, &format!("(def f {src})"), "test", std::path::Path::new("."), &[]).unwrap_or_else(|e| panic!("{e:?}"));
-    let Value::Field(fid, _) = doc.def("f").unwrap().clone() else { panic!() };
-    let tape = crate::tape::Tape::new(&doc.g, fid);
+    let tape = tape_of(&format!("(def f {})", drafted_src(&p, &d, z0, z1)));
     assert!(tape.len() <= 4000, "{} instructions", tape.len());
-    let w = walls::Walls::new(&p, &d.iter().map(|d| d.to_radians().tan()).collect::<Vec<_>>()).unwrap();
+    let w = drafted_walls(&p, &d);
     let dist = wall_distance(&w, z0, z1);
     let mut rng = Rng(5);
     for z in [0.0, 0.1, 0.15] {
@@ -1272,15 +1108,8 @@ fn a_drafted_field_reads_the_distance_to_its_walls() {
 
 #[test]
 fn a_drafted_field_s_slope_is_at_most_1_where_its_construction_changes() {
-    // MPM's plate where two drafted pieces hand over: weighted across their
-    // overlap, (f_next - f_prev) times the weight's slope (1 / its 0.01 mm)
-    // read -2.66 and -0.79 4e-12 apart in z, a slope over 4e11.
     let (p, d, z0, z1) = mpm_plate();
-    let ds: Vec<String> = d.iter().map(|d| d.to_string()).collect();
-    let src = format!("(polygon {} (vec {}) {z0} {z1})", ink_points(&p), ds.join(" "));
-    let doc = Doc::load_str_in(&CORE, &format!("(def f {src})"), "test", std::path::Path::new("."), &[]).unwrap_or_else(|e| panic!("{e:?}"));
-    let Value::Field(fid, _) = doc.def("f").unwrap().clone() else { panic!() };
-    let tape = crate::tape::Tape::new(&doc.g, fid);
+    let tape = tape_of(&format!("(def f {})", drafted_src(&p, &d, z0, z1)));
     let at = |z: f64| crate::eval::eval_interval(&tape, &at_rest(), [29.0, 23.0, z].map(ink_core::interval::I::point), None);
     let (a, b) = (at(-0.168249779095), at(-0.168249779091));
     let apart = (b.lo - a.hi).max(a.lo - b.hi).max(0.0);
@@ -1289,26 +1118,12 @@ fn a_drafted_field_s_slope_is_at_most_1_where_its_construction_changes() {
 
 #[test]
 fn a_polygon_across_any_magnitudes_is_built() {
-    // From 1e-100 to 1e70: its small differences' products, at one scale
-    // for the whole loop, fall below the floats; it was refused as
-    // doubling back.
     let src = "(def f (polygon (vec (vec 0 0) (vec 1e-100 0) (vec 2e-100 1e-100) (vec 1e70 1e70) (vec 0 1e70))))";
-    let doc = Doc::load_str_in(&CORE, src, "test", std::path::Path::new("."), &[]).unwrap_or_else(|e| panic!("{e:?}"));
-    let Value::Field(fid, _) = doc.def("f").unwrap().clone() else { panic!() };
-    let tape = crate::tape::Tape::new(&doc.g, fid);
-    let at = |p: [f64; 3]| crate::eval::eval_interval(&tape, &at_rest(), p.map(ink_core::interval::I::point), None);
-    assert!(at([1e60, 1e69, 0.0]).hi < 0.0 && at([1e69, 1e60, 0.0]).lo > 0.0);
+    assert!(interval_at(src, [1e60, 1e69]).hi < 0.0 && interval_at(src, [1e69, 1e60]).lo > 0.0);
 }
 
 #[test]
 fn a_drafted_line_is_read_about_its_middle() {
-    // A 10 square, corners rounded 0.02, its bottom edge an arc bowed by
-    // a bulge of 2.9e-9 (at the size where a bow is kept, not dropped),
-    // drafted 45 degrees or mixed: the lines its construction adds there
-    // slope alike read about their middle or an end, and read about an
-    // end, the bound at a point 0.3 microns outside spanned 0 (in probes
-    // of arc bounds: 90 of 160 went unknown, 30 more excluded the side
-    // they are on). Each point's bound there is on its side.
     let outline = |drafts: &str| format!("(polygon (vec (vec 0 0 -2.9e-09 0.02) (vec 10 0 0 0.02) (vec 10 10 0 0.02) (vec 0 10 0 0.02)) (vec {drafts}) 0 0.5)");
     let ctx = at_rest();
     for (src, p) in [
@@ -1317,9 +1132,7 @@ fn a_drafted_line_is_read_about_its_middle() {
         (outline("-17 7 23 -11"), [0.032487754636732445, 0.047742755832634313, 0.137]),
         (outline("-17 7 23 -11"), [0.10304780685314548, 0.1587229936052508, 0.5]),
     ] {
-        let doc = Doc::load_str_in(&CORE, &format!("(def f {src})"), "test", std::path::Path::new("."), &[]).unwrap_or_else(|e| panic!("{e:?}"));
-        let Value::Field(f, _) = doc.def("f").unwrap().clone() else { panic!() };
-        let t = crate::tape::Tape::new(&doc.g, f);
+        let t = tape_of(&format!("(def f {src})"));
         let v = crate::eval::eval_interval(&t, &ctx, p.map(ink_core::interval::I::point), None);
         assert!(v.lo > 0.0, "{src} at {p:?}: [{:e}, {:e}] spans 0, 3e-7 outside", v.lo, v.hi);
     }
@@ -1327,23 +1140,10 @@ fn a_drafted_line_is_read_about_its_middle() {
 
 #[test]
 fn a_drafted_profile_prunes_to_a_short_formula_in_small_cells() {
-    // A rectangle stepped 0.2 down its bottom by a small concave arc,
-    // drafted 45 degrees: the lines its construction adds there (the arc's
-    // chord, lines to it) run between points under 0.05 apart, each moving
-    // about 1 per unit z, so a normal read from two of them has no bound
-    // over a cell taller than they are apart, and neither had the field
-    // there however small the cell (MPM's saddle plate: 233 of its 3,636
-    // instructions left at 0.006, three quarters of the cells its surface
-    // was not near). Each line's promised slope bounds it instead. Followed
-    // down an octree, the cells the surface may cross, each's bound at most
-    // its diagonal wide and its pruned formula short.
     use ink_core::interval::I;
     let src = "(polygon (vec (vec -10 -0.2) (vec -10 10) (vec 10 10) (vec 10 -0.4) (vec 0 -0.4 -0.2) (vec -0.5 -0.2)) -45 -0.2 0.2)";
-    let doc = Doc::load_str_in(&CORE, &format!("(def f {src})"), "test", std::path::Path::new("."), &[]).unwrap_or_else(|e| panic!("{e:?}"));
-    let Value::Field(fid, _) = doc.def("f").unwrap().clone() else { panic!() };
     let ctx = at_rest();
-    let root = std::sync::Arc::new(crate::tape::Tape::new(&doc.g, fid));
-    // Cubes from one 24 across about it, 2^-12 of it at the finest.
+    let root = std::sync::Arc::new(tape_of(&format!("(def f {src})")));
     let mut cells = vec![([-12.0, -7.0, -12.0], 24.0, root)];
     let mut rng = Rng(0x9e3779b97f4a7c15);
     let (mut widest, mut lens) = (0.0f64, Vec::new());
@@ -1375,8 +1175,7 @@ fn a_drafted_profile_prunes_to_a_short_formula_in_small_cells() {
     assert!(widest <= 1.0 + 1e-9 && median <= 32, "widest {widest} of a cell's diagonal, median {median} instructions");
 }
 
-/// A double-double number (hi + lo, about 32 digits): enough to see a
-/// slope past 1 by an ulp.
+// Double-double (~32 digits) to detect ULP-level slope excess.
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
 struct Dd(f64, f64);
 
@@ -1416,7 +1215,6 @@ impl Dd {
     }
 }
 
-/// The value and gradient of a tape at p, in double-double arithmetic.
 fn dd_grad(t: &crate::tape::Tape, p: [f64; 3]) -> (Dd, [Dd; 3]) {
     use crate::graph::{BinOp, UnOp, Var};
     use crate::tape::Op;
@@ -1427,7 +1225,6 @@ fn dd_grad(t: &crate::tape::Tape, p: [f64; 3]) -> (Dd, [Dd; 3]) {
         let lin = |f: &dyn Fn(Dd, Dd) -> Dd, (x, dx): (Dd, [Dd; 3]), (y, dy): (Dd, [Dd; 3])| (f(x, y), [0, 1, 2].map(|k| f(dx[k], dy[k])));
         let r = match ins.op {
             Op::Const(c) => (Dd::k(c), [z; 3]),
-            // A number known within bounds: its point value, as a point reads.
             Op::Within(_) => (v[ins.c as usize].0, [z; 3]),
             Op::Var(Var::X | Var::Y | Var::Z) => {
                 let j = match ins.op {
@@ -1474,7 +1271,6 @@ fn dd_grad(t: &crate::tape::Tape, p: [f64; 3]) -> (Dd, [Dd; 3]) {
                 let r = x.sqrt();
                 (r, dx.map(|d| if r.0 > 0.0 { d.div(r.mul(Dd::k(2.0))) } else { z }))
             }
-            // Its allowance (Doc::allowed), at 0: no value, no slope.
             Op::Var(Var::Param(_)) => (z, [z; 3]),
             op => panic!("{op:?} in a drafted field"),
         };
@@ -1483,10 +1279,8 @@ fn dd_grad(t: &crate::tape::Tape, p: [f64; 3]) -> (Dd, [Dd; 3]) {
     v[v.len() - 1]
 }
 
-/// Each promised leaf of the drafted field `src`, read in real numbers from
-/// its constants as computed: its worst slope past its promise, and where.
 fn promise_excess(src: &str) -> Option<(Dd, [f64; 3])> {
-    let doc = Doc::load_str_in(&CORE, &format!("(def f {src})"), "test", std::path::Path::new("."), &[]).ok()?;
+    let doc = load(&format!("(def f {src})")).ok()?;
     let mut worst: Option<(Dd, [f64; 3])> = None;
     for node in &doc.g.nodes {
         let crate::graph::Node::Lipschitz(a, k, _) = *node else { continue };
@@ -1509,39 +1303,24 @@ fn promise_excess(src: &str) -> Option<(Dd, [f64; 3])> {
 
 #[test]
 fn a_drafted_profiles_promises_hold_in_real_numbers() {
-    // Each promised leaf of a drafted profile, read in real numbers from its
-    // constants as computed, has a slope of at most its promise: its scale
-    // from its rate's bound rounded up, and down itself (rounded to nearest,
-    // each of these went over by 1e-17 to 1.4e-16). Steps by a small
-    // concave arc, drafted alike or not.
     for src in [
         "(polygon (vec (vec -96.70866030515135 -0.41653411565695303) (vec -96.70866030515135 96.70866030515135) (vec 96.70866030515135 96.70866030515135) (vec 96.70866030515135 -0.8330682313139061) (vec 0.0 -0.8330682313139061 -0.2939028637685043) (vec -2.5553740565951535 -0.41653411565695303)) (vec -2.6115328216160507 0 -2.6115328216160507 -2.6115328216160507 -2.6115328216160507 -2.6115328216160507) -0.1277687028297577 0.1277687028297577)",
         "(polygon (vec (vec -112.21413049019851 -0.12157340354488907) (vec -112.21413049019851 112.21413049019851) (vec 112.21413049019851 112.21413049019851) (vec 112.21413049019851 -0.24314680708977815) (vec 0.0 -0.24314680708977815 -0.23441377092754592) (vec -0.17593704088099904 -0.12157340354488907)) -0.9288834944677701 -0.008796852044049952 0.008796852044049952)",
         "(polygon (vec (vec -0.016565269827376064 -3.174596157293424e-06) (vec -0.016565269827376064 0.016565269827376064) (vec 0.016565269827376064 0.016565269827376064) (vec 0.016565269827376064 -6.349192314586848e-06) (vec 0.0 -6.349192314586848e-06 -0.5341988189136128) (vec -2.799769430685777e-05 -3.174596157293424e-06)) -18.48080005810317 -1.3998847153428887e-06 1.3998847153428887e-06)",
     ] {
         let (over, at) = promise_excess(src).expect("promised leaves");
-        // Double-double's own rounding is under 1e-28.
         assert!(over.0 <= 1e-28, "a promise exceeded by {} at {at:?}", over.0);
     }
 }
 
 #[test]
 fn a_drafted_profiles_planes_and_cones_slope_at_most_1() {
-    // A drafted line wall's plane, scaled coefficient by coefficient by 1 /
-    // hypot(1, its slope), read 11258999068426241 / 11258999068426240 at
-    // the slanted edge of (0, 0) (3, 4) (0, 4) drafted 0 over 0..1; each
-    // plane is scaled once from all its coefficients, rounded down. A cone
-    // drafted 1e-8 degrees, its rate's hypot rounded to 1, was promised
-    // unscaled: its scale is rounded down too.
-    let doc = Doc::load_str_in(&CORE, "(def f (polygon (vec (vec 0 0) (vec 3 4) (vec 0 4)) 0 0 1))", "test", std::path::Path::new("."), &[]).unwrap();
-    let Value::Field(fid, _) = doc.def("f").unwrap().clone() else { panic!() };
-    let t = crate::tape::Tape::new(&doc.g, fid);
+    let t = tape_of("(def f (polygon (vec (vec 0 0) (vec 3 4) (vec 0 4)) 0 0 1))");
     for x in [-1.0, 0.5, 1.5, 2.0, 3.5] {
         for y in [-1.0, 1.0, 2.25, 3.0, 4.5] {
             for z in [0.25, 0.5, 0.75] {
                 let (_, g) = dd_grad(&t, [x, y, z]);
                 let slope = g[0].mul(g[0]).add(g[1].mul(g[1])).add(g[2].mul(g[2])).sqrt();
-                // Double-double's own rounding is under 1e-28.
                 assert!(slope <= Dd::k(1.0 + 1e-28), "sloped {} + {} at {:?}", slope.0, slope.1, [x, y, z]);
             }
         }
@@ -1552,13 +1331,8 @@ fn a_drafted_profiles_planes_and_cones_slope_at_most_1() {
 
 #[test]
 fn a_filled_round_keeps_its_profile_in_its_box() {
-    // An L whose inner corner is rounded (a fill, which adds material):
-    // the field is positive over a large box beside it, so the body is
-    // proven bounded.
     let src = "(def f (polygon (vec (vec 0 0) (vec 2 0) (vec 2 1) (vec 1 1 0 0.3) (vec 1 2) (vec 0 2))))";
-    let doc = Doc::load_str_in(&CORE, src, "test", std::path::Path::new("."), &[]).unwrap_or_else(|e| panic!("{e:?}"));
-    let Value::Field(fid, _) = doc.def("f").unwrap().clone() else { panic!() };
-    let tape = crate::tape::Tape::new(&doc.g, fid);
+    let tape = tape_of(src);
     let ctx = at_rest();
     let i = ink_core::interval::I::new;
     for b in [[i(3.0, 1e6), i(-1e6, 1e6)], [i(-1e6, 1e6), i(3.0, 1e6)], [i(-1e6, -1.0), i(-1e6, 1e6)]] {
@@ -1571,16 +1345,8 @@ fn a_filled_round_keeps_its_profile_in_its_box() {
 
 #[test]
 fn a_fill_is_held_to_its_corner() {
-    // A leadscrew thread's section, its two inner corners rounded 0.12
-    // (fills). Each fill's triangle must be proven apart from the other
-    // edges by its corners' hull in order: read as the corners in the
-    // order found, one fill's triangle took in the other flank, and
-    // (0.98, -0.12), inside the other fill's circle (outside the profile),
-    // read inside.
     let src = "(def f (polygon (vec (vec 0.8666265877365439 -0.02900635094611581) (vec 1.0 -0.06474364905389207 0 0.12) (vec 1.0 -0.1875) (vec 2.0 -0.1875) (vec 2.0 0.1875) (vec 1.0 0.1875) (vec 1.0 0.06474364905389207 0 0.12) (vec 0.8666265877365439 0.02900635094611581))))";
-    let doc = Doc::load_str_in(&CORE, src, "test", std::path::Path::new("."), &[]).unwrap_or_else(|e| panic!("{e:?}"));
-    let Value::Field(fid, _) = doc.def("f").unwrap().clone() else { panic!() };
-    let tape = crate::tape::Tape::new(&doc.g, fid);
+    let tape = tape_of(src);
     let ctx = at_rest();
     for (p, outside) in [([0.98, -0.12], true), ([0.98, 0.12], true), ([0.99, -0.08], false), ([0.96, 0.0], false)] {
         let v = crate::eval::eval_point(&tape, &ctx, [p[0], p[1], 0.0]);
@@ -1589,21 +1355,13 @@ fn a_fill_is_held_to_its_corner() {
 }
 
 fn interval_at(src: &str, p: [f64; 2]) -> ink_core::interval::I {
-    let doc = Doc::load_str_in(&CORE, src, "test", std::path::Path::new("."), &[]).unwrap_or_else(|e| panic!("{e:?}"));
-    let Value::Field(fid, _) = doc.def("f").unwrap().clone() else { panic!() };
-    let tape = crate::tape::Tape::new(&doc.g, fid);
+    let tape = tape_of(src);
     let i = ink_core::interval::I::point;
     crate::eval::eval_interval(&tape, &at_rest(), [i(p[0]), i(p[1]), i(0.0)], None)
 }
 
 #[test]
 fn a_round_s_triangle_is_bounded() {
-    // A round 0.006 beside an arc of bulge 0.37, at a sharp corner: the
-    // line cutting its wedge beyond the corner crosses one of the wedge's
-    // rays behind its centre, so the wedge runs on past it, across the
-    // whole profile. Its triangle's bound (the hull of where the normals
-    // meet that line) held none of that, and (1, 0.68), deep inside, read
-    // outside.
     let src = "(def f (polygon (vec (vec 0.023 -0.054 0.37) (vec 0 0 0 0.006) (vec 0.55 -1.56) (vec 2 -2) (vec 2 2) (vec 0.1 2) (vec 0.1 -0.1))))";
     let v = interval_at(src, [1.0, 0.68]);
     assert!(v.hi < -0.8, "{v:?}");
@@ -1611,11 +1369,6 @@ fn a_round_s_triangle_is_bounded() {
 
 #[test]
 fn a_round_s_hold_is_rounded_out_at_its_exact_corners() {
-    // A round 0.25 at (0, 1e8) between square edges: its centre less the
-    // corner, (0.25, 0.25), is exact, and its triangle reaches
-    // y = 1e8 + 0.25. Its bound took both ends of each exact coordinate
-    // down, so it stopped an ulp short, and a tab whose lower edge lies
-    // there passed as apart: (-0.5, 1e8 + 0.25), inside the tab, read 0.
     let src = "(def f (polygon (vec (vec 0 100000002.0) (vec 0 100000000.0 0 0.25) (vec 2 100000000.0) (vec 2 100000003.0) (vec -1 100000003.0) (vec -1 100000000.24999999) (vec -0.4 100000000.24999999) (vec -0.4 100000000.25000001) (vec -0.9 100000000.25000001) (vec -0.9 100000002.0))))";
     let v = interval_at(src, [-0.5, 100000000.25]);
     assert!(v.hi < 0.0, "{v:?}");
@@ -1623,28 +1376,19 @@ fn a_round_s_hold_is_rounded_out_at_its_exact_corners() {
 
 #[test]
 fn two_arcs_whose_circles_round_alike_are_two_circles() {
-    // Two unit squares whose bottom arcs' bulges differ by 2^-55: their
-    // circles' bounds round to the same floats, but they are two exact
-    // circles, so their difference at (0.5, 0), -2^-56 there, is not 0.
     let src = "(def f (- (polygon (vec (vec 0 0 0.24876511400000006) (vec 1 0) (vec 1 1) (vec 0 1))) (polygon (vec (vec 0 0 0.24876511400000004) (vec 1 0) (vec 1 1) (vec 0 1)))))";
     let v = interval_at(src, [0.5, 0.0]);
     let truth = -(0.24876511400000006f64 - 0.24876511400000004) / 2.0;
     assert!(v.lo <= truth && truth <= v.hi, "{v:?} {truth}");
 }
 
-/// Two numbers +1/2 and -1/2 exactly, from two unit squares whose arcs'
-/// bulges differ by 2^-55 (their circles' bounds the same floats): each
-/// square reads -b/2 at (0.5, 0), scaled up by 2^56 about the mean.
 const TWO_ARC_NUMBERS: &str = "(def a (+ 0.5 (* 72057594037927936 (+ (warp (polygon (vec (vec 0 0 0.24876511400000004) (vec 1 0) (vec 1 1) (vec 0 1))) 0.5 0 0) 0.12438255700000002)))) (def b (+ 0.5 (* 72057594037927936 (+ (warp (polygon (vec (vec 0 0 0.24876511400000006) (vec 1 0) (vec 1 1) (vec 0 1))) 0.5 0 0) 0.12438255700000002)))) (def c (select a -1 1)) (def d (select b -1 1))";
 
 #[test]
 fn one_arc_number_twice_and_two_arc_numbers_key_apart() {
-    // c c is a square (at least 0), c d is not (it is -1): a key that read
-    // their bounds alone gave both one key, so a grid baked of one was
-    // read with the other's error bound.
     let key = |f: &str| {
-        let doc = Doc::load_str_in(&CORE, &format!("{TWO_ARC_NUMBERS} (def f {f})"), "test", std::path::Path::new("."), &[]).unwrap_or_else(|e| panic!("{e:?}"));
-        let Value::Field(fid, _) = doc.def("f").unwrap().clone() else { panic!() };
+        let doc = load(&format!("{TWO_ARC_NUMBERS} (def f {f})")).unwrap_or_else(|e| panic!("{e:?}"));
+        let fid = def_f(&doc);
         let mut fp = crate::graph::Fingerprint::default();
         doc.g.fingerprint(&[fid], &[], false, &mut fp);
         fp.value()
@@ -1654,14 +1398,7 @@ fn one_arc_number_twice_and_two_arc_numbers_key_apart() {
 
 #[test]
 fn a_select_between_two_arc_numbers_may_switch() {
-    // select(x - y, x + a, x + b), a = 1/2 and b = -1/2: along y = z = 0
-    // it changes sign at -1/2, at its jump at 0, and at 1/2. Its branches
-    // read as one expression (a and b alike by their bounds), so it was
-    // taken as continuous there, one sheet.
-    let doc =
-        Doc::load_str_in(&CORE, &format!("{TWO_ARC_NUMBERS} (def f (select (- x y) (+ x a) (+ x b)))"), "test", std::path::Path::new("."), &[]).unwrap_or_else(|e| panic!("{e:?}"));
-    let Value::Field(fid, _) = doc.def("f").unwrap().clone() else { panic!() };
-    let t = crate::tape::Tape::new(&doc.g, fid);
+    let t = tape_of(&format!("{TWO_ARC_NUMBERS} (def f (select (- x y) (+ x a) (+ x b)))"));
     let region = [ink_core::interval::I::new(-2.0, 2.0), ink_core::interval::I::point(0.0), ink_core::interval::I::point(0.0)];
     let mut choices = vec![crate::tape::BOTH; t.len()];
     crate::eval::eval_interval(&t, &at_rest(), region, Some(&mut choices));
@@ -1670,15 +1407,10 @@ fn a_select_between_two_arc_numbers_may_switch() {
 
 #[test]
 fn a_select_of_an_arc_number_and_its_double_is_continuous() {
-    // select(h - j, h, j) with j = 2 h is min(h, j), continuous whatever
-    // the arc's number a in h = x + a: a number known within bounds is
-    // one constant, so the select is one field, no seam.
     let src = format!(
         "{TWO_ARC_NUMBERS} (def h (+ x (warp (polygon (vec (vec 0 0 0.24876511400000004) (vec 1 0) (vec 1 1) (vec 0 1))) 0.5 0 0))) (def j (* 2 h)) (def f (select (- h j) h j))"
     );
-    let doc = Doc::load_str_in(&CORE, &src, "test", std::path::Path::new("."), &[]).unwrap_or_else(|e| panic!("{e:?}"));
-    let Value::Field(fid, _) = doc.def("f").unwrap().clone() else { panic!() };
-    let t = crate::tape::Tape::new(&doc.g, fid);
+    let t = tape_of(&src);
     let region = [ink_core::interval::I::new(-1.0, 1.0), ink_core::interval::I::point(0.0), ink_core::interval::I::point(0.0)];
     let mut choices = vec![crate::tape::BOTH; t.len()];
     crate::eval::eval_interval(&t, &at_rest(), region, Some(&mut choices));
@@ -1687,34 +1419,20 @@ fn a_select_of_an_arc_number_and_its_double_is_continuous() {
 
 #[test]
 fn an_arc_past_a_hull_line_over_a_pocket_keeps_its_segment() {
-    // A hole of SHERPA-MINI's core: its 143 degree arc's segment pokes past
-    // a hull line with a pocket under it. That line giving way to the
-    // segment let the pocket (which reads past its own lid) take part of
-    // the segment: (-0.34, 5.39), 1.1 inside, read 0.34 outside.
     let pts = "(vec (vec -6.5 -0.0 -0.71552) (vec 5.1456 3.9715 0.37636) (vec 6.4396 3.7179 -0.08405) (vec 7.7838 4.2218 0.0) (vec 7.8162 4.23 0.0) (vec 23.2851 9.0561 -0.50583) (vec 24.5829 8.1015 -0.03748) (vec 24.5717 7.9522 0.0) (vec 22.5925 -5.1567 -0.37098) (vec 21.4962 -6.1 0.0) (vec 9.3 -6.1 -0.41421) (vec 7.8 -4.6 0.0) (vec 7.8 -4.4665 0.34513) (vec 7.5717 -4.1752 -0.07135) (vec 6.4396 -3.7179 0.37636) (vec 5.1456 -3.9715 -0.71552))";
-    let doc = Doc::load_str_in(&CORE, &format!("(def f (polygon {pts}))"), "test", std::path::Path::new("."), &[]).unwrap_or_else(|e| panic!("{e:?}"));
-    let Value::Field(fid, _) = doc.def("f").unwrap().clone() else { panic!() };
-    let tape = crate::tape::Tape::new(&doc.g, fid);
+    let tape = tape_of(&format!("(def f (polygon {pts}))"));
     let v = crate::eval::eval_point(&tape, &at_rest(), [-0.3396011352538846, 5.392036247253436, 0.0]);
     assert!((v + 1.0973).abs() < 1e-3, "{v}");
 }
 
 #[test]
 fn a_mesh_of_a_drafted_chamfer_lies_on_its_walls() {
-    // A uniform mesh of MPM's plate where its chamfer meets the undrafted
-    // fillet of its tab: each vertex, placed by the field's values at its
-    // cell's corners, is within a sixth of a cell of the walls (a field read
-    // at a thousandth of the distance inside and in full outside would set
-    // vertices up to a cell inside them).
     let (p, d, z0, z1) = mpm_plate();
-    let ds: Vec<String> = d.iter().map(|d| d.to_string()).collect();
-    let src = format!("(max (polygon {} (vec {}) {z0} {z1}) (- (abs z) {z1}))", ink_points(&p), ds.join(" "));
-    let doc = Doc::load_str_in(&CORE, &format!("(def f {src})"), "test", std::path::Path::new("."), &[]).unwrap_or_else(|e| panic!("{e:?}"));
-    let Value::Field(fid, _) = doc.def("f").unwrap().clone() else { panic!() };
-    let tape = std::sync::Arc::new(crate::tape::Tape::new(&doc.g, fid));
+    let src = format!("(max {} (- (abs z) {z1}))", drafted_src(&p, &d, z0, z1));
+    let tape = std::sync::Arc::new(tape_of(&format!("(def f {src})")));
     let h = 0.05;
     let m = ink_kernel::mesh::mesh(&tape, &at_rest(), [-8.0, -52.5, -0.3], [-5.0, -50.5, 0.3], h);
-    let w = walls::Walls::new(&p, &d.iter().map(|d| d.to_radians().tan()).collect::<Vec<_>>()).unwrap();
+    let w = drafted_walls(&p, &d);
     let dist = wall_distance(&w, z0, z1);
     assert!(m.verts.len() > 1000, "{} vertices", m.verts.len());
     let worst = m.verts.iter().map(|&[x, y, z]| dist(x, y, z).min((z.abs() - z1).abs())).fold(0.0, f64::max);
@@ -1723,34 +1441,20 @@ fn a_mesh_of_a_drafted_chamfer_lies_on_its_walls() {
 
 #[test]
 fn a_drafted_wall_has_its_normal_on_it() {
-    // WCP's ball-bearing block chamfers its edges with a drafted polygon
-    // whose undrafted walls are axis-aligned: a mesh's crossings land exactly
-    // on them. There the field is 0 and its slope is across the wall (a
-    // distance along the wall, unsigned, is 0 there with no slope, and the
-    // vertices lose the wall's normal: 0.42 off at cells of 0.45).
     let src = "(polygon (vec (vec 23.7109 66.675) (vec 3.9751 66.675) (vec 3.9751 69.85) (vec 23.7109 69.85 -0.414214) (vec 28.1051 65.4558) (vec 28.1051 34.925) (vec 24.9301 34.925) (vec 24.9301 65.4558 0.414214)) (vec 0 -45 0 0 0 -45 0 0) -3.175 3.175)";
-    let d = Doc::load_str_in(&CORE, &format!("(def f {src})"), "test", std::path::Path::new("."), &[]).unwrap();
-    let Value::Field(fid, _) = d.def("f").unwrap().clone() else { panic!() };
-    let t = crate::tape::Tape::new(&d.g, fid);
+    let t = tape_of(&format!("(def f {src})"));
     let pts: Vec<[f64; 3]> = [10.0, 15.115, 20.0].iter().flat_map(|&x| [-2.5, 0.0, 2.667534].map(|z| [x, 66.675, z])).collect();
     for (p, g) in pts.iter().zip(crate::eval::eval_grads(&t, &at_rest(), &pts)) {
         assert!(g[0] == 0.0 && g[2] < -0.1 && g[1].abs() < 1e-9 && g[3].abs() < 1e-9, "on the wall at {p:?}: {g:?}");
     }
 }
 
-/// Why polygon refuses `src`, if it does.
 fn refused(src: &str) -> Option<String> {
-    Doc::load_str_in(&CORE, &format!("(def f {src})"), "test", std::path::Path::new("."), &[]).err().map(|e| e.message)
+    load(&format!("(def f {src})")).err().map(|e| e.message)
 }
 
 #[test]
 fn a_drafted_profile_keeps_motion_small_beside_its_coordinates() {
-    // A rounded square 1e7 from the origin, drafted 45 degrees over 8e-6:
-    // its walls move 8e-6, 570 times its allowance (100 eps, 1.4e-6) and
-    // under the 1e-5 its paths read as rounding beside a coordinate of 1e7.
-    // Frozen, its rounds would stand still and its box clip its right wall
-    // at z = 0. At z = 6e-6 the right wall is at x0 + 10 + 6e-6, the lower
-    // right round's centre at (x0 + 9 + z, 1 - z).
     let x0 = 1e7;
     let src = format!("(polygon (vec (vec {x0} 0 0 1) (vec {} 0 0 1) (vec {} 10 0 1) (vec {x0} 10 0 1)) 45 0 0.000008)", x0 + 10.0, x0 + 10.0);
     if let Some(e) = refused(&src) {
@@ -1760,7 +1464,6 @@ fn a_drafted_profile_keeps_motion_small_beside_its_coordinates() {
     let z = 6e-6;
     assert!(f([x0 + 10.0 + 3e-6, 5.0, z]) < 0.0, "3e-6 inside the moving right wall");
     assert!(f([x0 + 10.0 + 9e-6, 5.0, z]) > 0.0, "3e-6 outside the moving right wall");
-    // Along the round's diagonal, 4e-6 inside it (outside the frozen one).
     let (c, u) = ([x0 + 9.0 + z, 1.0 - z], std::f64::consts::FRAC_1_SQRT_2);
     assert!(f([c[0] + u * (1.0 - 4e-6), c[1] - u * (1.0 - 4e-6), z]) < 0.0, "4e-6 inside the moving round");
     assert!(f([c[0] + u * (1.0 + 4e-6), c[1] - u * (1.0 + 4e-6), z]) > 0.0, "4e-6 outside the moving round");
@@ -1768,12 +1471,6 @@ fn a_drafted_profile_keeps_motion_small_beside_its_coordinates() {
 
 #[test]
 fn a_drafted_shallow_arc_keeps_its_radius_growing() {
-    // An arc of radius 1e8 (sagitta 1.25e-7) drafted 45 degrees over 5e-5:
-    // its radius grows by 5e-5, 35 times the allowance (1.4e-6) and under
-    // the 1e-4 its path reads as rounding beside the radius. Frozen, the
-    // arc would stand still while its corners moved on. At z = 2.5e-5 its
-    // bottom at x = 0 is at y = -1.25e-7 - z (the probe 1.26e-5 inside it is
-    // inside, as a claim of accuracy 0).
     let src = "(polygon (vec (vec -5 0 0.000000025) (vec 5 0) (vec 5 10) (vec -5 10)) (vec 45 0 0 0) 0 0.00005)";
     if let Some(e) = refused(src) {
         panic!("refused: {e}");
@@ -1787,50 +1484,26 @@ fn a_drafted_shallow_arc_keeps_its_radius_growing() {
 
 #[test]
 fn a_drafted_profile_far_from_the_origin_is_read() {
-    // 1e12 from the origin. A rounded square drafted 45
-    // degrees over 0.5: with its motion read as rounding beside 1e12 its
-    // rounds would stand still while its walls moved, and the point 0.125
-    // inside its lower right round at z = 0.25 (centre (x0 + 9.25, 0.75),
-    // radius 1) read outside, as a claim of accuracy 0. Its walls are axis-aligned, so
-    // its paths are exact: it is read right.
-    let e = Doc::load_str_in(
-        &CORE,
-        "(def f (polygon (vec (vec 1000000000000 0 0 1) (vec 1000000000010 0 0 1) (vec 1000000000010 10 0 1) (vec 1000000000000 10 0 1)) 45 0 0.5))",
-        "test",
-        std::path::Path::new("."),
-        &[],
-    );
-    // Read by polygon's construction, it holds or is refused.
+    let e = load("(def f (polygon (vec (vec 1000000000000 0 0 1) (vec 1000000000010 0 0 1) (vec 1000000000010 10 0 1) (vec 1000000000000 10 0 1)) 45 0 0.5))");
     if let Ok(d) = e {
-        let Value::Field(f, _) = d.def("f").unwrap().clone() else { panic!() };
+        let f = def_f(&d);
         let t = crate::tape::Tape::new(&d.g, f);
         let f = |p| crate::eval::eval_point(&t, &at_rest(), p);
         let x0 = 1e12;
         assert!(f([x0 + 10.125, 0.75, 0.25]) < 0.0 && f([x0 + 10.375, 0.75, 0.25]) > 0.0);
     }
-    // A strip whose sides lean in to meet at z = 0.25 closes there, at
-    // 1e12 as at the origin.
     for x in [1e12, 0.0] {
-        // Its section changes within the span: refused, saying where.
         let src = format!("(def f (polygon (vec (vec {x} 0) (vec {} 0) (vec {} 10) (vec {x} 10)) (vec 0 -45 0 -45) 0 0.5))", x + 0.5, x + 0.5);
-        let e = Doc::load_str_in(&CORE, &src, "test", std::path::Path::new("."), &[]).err().expect("refused").message;
+        let e = load(&src).err().expect("refused").message;
         assert!(e.contains("walls cross, at z = 0.2"), "{src}: {e}");
     }
-    // The square turned (its sides along 3-4-5 triangles), so its walls'
-    // data round: 1e10 from the origin a coordinate's rounding (1.9e-6) is
-    // the allowance's 2e-6, and its paths could not be shown on its walls
-    // within it. Built exactly (each wall the plane through its drawn edge,
-    // each corner and round moving with its walls' bounds), it is read
-    // right: 0.01 either side of its first wall, offset 0.25 at z = 0.25.
     for x0 in [1e9, 1e10, 1e12] {
         let p = |dx: f64, dy: f64| format!("(vec {} {dy} 0 1)", x0 + dx);
-        // Built within its allowance and read right, or refused where its
-        // rounds' paths cannot be shown within it (rounding beside 1e10).
         let src = format!("(def f (polygon (vec {} {} {} {}) 45 0 0.5))", p(0.0, 0.0), p(8.0, 6.0), p(2.0, 14.0), p(-6.0, 8.0));
-        match Doc::load_str_in(&CORE, &src, "test", std::path::Path::new("."), &[]) {
+        match load(&src) {
             Err(e) => assert!(e.message.contains("refused, not built unproven"), "{x0}: {}", e.message),
             Ok(d) => {
-                let Value::Field(f, _) = d.def("f").unwrap().clone() else { panic!() };
+                let f = def_f(&d);
                 let t = crate::tape::Tape::new(&d.g, f);
                 let at = |dd: f64| crate::eval::eval_point(&t, &at_rest(), [x0 + 4.0 + 0.6 * dd, 3.0 - 0.8 * dd, 0.25]);
                 assert!(at(0.24) < 0.0 && at(0.26) > 0.0, "{x0}: {} {}", at(0.24), at(0.26));
@@ -1842,9 +1515,6 @@ fn a_drafted_profile_far_from_the_origin_is_read() {
 
 #[test]
 fn a_drafted_polygon_s_box_is_outward() {
-    // The box a drafted polygon is cut by holds its emitted walls over the
-    // span, grown by the allowance, rounded outward: its right side past
-    // the real 10 + 0.1 tan(45) (above the float 10.1).
     let w = walls::Walls::new(&[[0.0, 0.0, 0.0, 0.0], [10.0, 0.0, 0.0, 0.0], [10.0, 10.0, 0.0, 0.0], [0.0, 10.0, 0.0, 0.0]], &[0.0, 45f64.to_radians().tan(), 0.0, 0.0]).unwrap();
     let d = w.drafted(0.0, 0.1).unwrap();
     assert!(d.hi[0] > 10.1 && d.hi[0] < 10.1 + 1e-5 && d.lo[0] < 0.0 && d.lo[1] < 0.0 && d.hi[1] > 10.0, "{:?} {:?}", d.lo, d.hi);
@@ -1852,9 +1522,6 @@ fn a_drafted_polygon_s_box_is_outward() {
 
 #[test]
 fn a_contact_s_identities_are_taken_only_where_lowering_keeps_them() {
-    // The graph folds an operation on two constants in floats as it is
-    // lowered; `touch` folds so too, and says so: its tangency is an
-    // identity of what the field reads only where nothing folded.
     use curve::{kx, pk, xlin};
     let fixed = curve::touch(&pk([0.0, 0.0]), &kx(1.0), &pk([3.0, 1.0]), &kx(0.0), 1.0);
     assert!(fixed.1, "fixed circles fold");
@@ -1865,23 +1532,13 @@ fn a_contact_s_identities_are_taken_only_where_lowering_keeps_them() {
 
 #[test]
 fn a_polygon_that_crosses_itself_is_refused_where_it_does() {
-    // An arc crossing the line beside it, near (0.08, 0): its chords do not
-    // cross, and no corner is inside its segment.
     let pts = [[5.04004, -1.33967668, 0.132669958832], [0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, -5.0, 0.0], [5.04004, -5.0, 0.0]];
     let e = polygon(&pts).expect_err("refused");
     assert!(e.contains("crosses itself at (0.08"), "{e}");
-    // A fillet's outside, as STEP data writes it: a line, then a quarter
-    // arc leaving tangent to it, back along it. Its bulge rounded to 1e-6
-    // lifts the arc over the line, meeting it again 3.6e-6 from the corner
-    // across a sliver 1e-12 thick, far within the allowance. Accepted.
     let cusp = [[-8.045452, 2.4257, 0.0], [-5.619752, 2.4257, 0.414214], [-8.045452, 0.0, 0.0]];
     if let Err(e) = polygon(&cusp) {
         panic!("a rounded cusp: {e}");
     }
-    // A quarter arc crossing the line beside it far out on a profile 1e6
-    // across, whose allowance (100 eps) is 0.1 and then 0.21: its sliver
-    // (the arc's sag over the chord to the crossing) is 0.1056 and 0.2401,
-    // over the allowance though d^2 / 8 r reads 0.1 and 0.2113. Refused.
     let q = -(std::f64::consts::PI / 8.0).tan();
     for (pts, what) in [
         (vec![[1.0, 1.0, q], [0.0, 0.0, 0.0], [2.0, 1.0, 0.0], [1e6, 1.0, 0.0], [1e6, 100.0, 0.0], [1.0, 100.0, 0.0]], "sag 0.1056"),
@@ -1893,8 +1550,6 @@ fn a_polygon_that_crosses_itself_is_refused_where_it_does() {
         let e = polygon(&pts).expect_err(what);
         assert!(e.contains("crosses itself"), "{what}: {e}");
     }
-    // Stars with arcs whose edges, densely sampled, cross: every one is
-    // refused.
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
     let mut tried = 0;
     while tried < 300 {
@@ -1913,10 +1568,6 @@ fn a_polygon_that_crosses_itself_is_refused_where_it_does() {
 
 #[test]
 fn a_drafted_arc_s_kite_holds_its_segment_at_every_height() {
-    // Five arcs drafted each its own way (random, found by checking against
-    // sections): kites of neighbouring arcs overlapped, and a point across
-    // a chord brought in toward it at z = 0 was not across it at the span's
-    // end (kite points move), so a point 0.9 inside read outside there.
     let p = [
         [3.817476960510768, 1.4132037021445196, 0.3988299480498855, 0.0],
         [0.2132427884221318, 4.46646300085881, 0.3183941415556502, 0.0],
@@ -1928,21 +1579,10 @@ fn a_drafted_arc_s_kite_holds_its_segment_at_every_height() {
     drafted_signs(&p, &dr, -1.142905790518473, 0.685698611180729, 24, "five arcs").unwrap();
 }
 
-/// The context a profile is read in: the only params a test's profiles
-/// read are their allowances (Doc::allowed), each at 0.
 fn at_rest() -> crate::eval::Ctx {
     crate::eval::Ctx::new(0.0, vec![0.0; 256])
 }
 
-/// A moulded connector's section (Aptiv 12010996's housing, a band 2.7
-/// thick) read by its walls: its arc beside a 1.15 mm tab runs to nothing
-/// at z = 1.1676, where the construction changes. The line through that
-/// arc's ends turned ever faster there, and scaled to keep the field's
-/// slope at most 1 it read about 0 through the tab (-1e-6 at its centre);
-/// read square to the radius through the arc's middle it does not turn. And
-/// the two pieces either side of the change, each cut there, read no deeper
-/// than the distance to it: where both hold material, so does the profile.
-/// The tab's centre is 0.575 deep below the change, at it and above it.
 #[test]
 fn a_drafted_tab_keeps_its_depth_where_an_arc_runs_to_nothing() {
     let pts = [
@@ -1964,29 +1604,18 @@ fn a_drafted_tab_keeps_its_depth_where_an_arc_runs_to_nothing() {
         [6.5272, 3.0, 0.0, 0.0],
     ];
     let drafts: [f64; 16] = [0.0, -1.0, -0.778, 0.575, -1.0, -1.0, 0.0, 51.34, 0.0, -1.0, -1.0, 0.575, -0.778, -1.0, 0.0, 0.844];
-    let slopes: Vec<f64> = drafts.iter().map(|a| a.to_radians().tan()).collect();
-    let w = walls::Walls::new(&pts, &slopes).unwrap();
+    let w = drafted_walls(&pts, &drafts);
     let d = w.drafted(-1.35, 1.35).unwrap();
-    let mut doc = Doc::load_str_in(&CORE, "(def f 0)", "test", std::path::Path::new("."), &[]).unwrap();
+    let mut doc = load("(def f 0)").unwrap();
     let f = doc.walls_drafted(&w, &d, &pts).unwrap();
     let t = crate::tape::Tape::new(&doc.g, f);
     let at = |p: [f64; 3]| crate::eval::eval_point(&t, &at_rest(), p);
     for z in [1.0, 1.16764, 1.2] {
         assert!((at([-8.0, 0.0, z]) + 0.575).abs() < 1e-6, "z = {z}: {}", at([-8.0, 0.0, z]));
     }
-    // Aptiv's index tab, 0.048 deep below the change.
     assert!(at([-10.1725, 0.0, 1.15]) < -0.048, "{}", at([-10.1725, 0.0, 1.15]));
-    // Through the join (1.16764) and the pieces either side: slope at most 1
-    // (gradients, and differences between points), and in the tab along its
-    // middle, so never above the distance (a field of slope 1, not above 0
-    // in the shape, is at most the distance to it).
-    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-    let mut rnd = |a: f64, b: f64| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        a + (b - a) * ((seed >> 11) as f64 / (1u64 << 53) as f64)
-    };
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut rnd = |a: f64, b: f64| rng.range(a, b);
     let pts: Vec<[f64; 3]> = (0..4000).map(|_| [rnd(-12.0, -5.0), rnd(-2.5, 2.5), rnd(0.8, 1.5)]).collect();
     for (p, g) in pts.iter().zip(crate::eval::eval_grads(&t, &at_rest(), &pts)) {
         assert!(g[1] * g[1] + g[2] * g[2] + g[3] * g[3] <= 1.0 + 1e-9, "{p:?}: {g:?}");

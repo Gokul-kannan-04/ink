@@ -1,5 +1,27 @@
 # Changes
 
+## 0.2.2
+
+### New
+- **`ink print-check`** checks an FDM print mesh for bed contact, steep overhangs, mid-air islands, and unbridged holes in ~35 ms and returns a single `printable` verdict (with `--max-overhang`, `--layer-height`, and `--bead-width`).
+- **`ink render --highlight-overhangs`** highlights steep overhangs in red and swaps the top view for an underside view; renders also get studio lighting, ambient occlusion, and smoother edges.
+- **Tolerance-based printability & cavity claims:** `overhangs`, `unbridged`, `unbridged-along`, and `cavities` now decide within each claim's `accuracy` instead of demanding exact zeros — settling flush seams, cones, countersinks, and rotated walls cleanly, with concrete failure witnesses.
+- **`ink solve --setup`** (and MCP `"setup": true`) runs study setup without solving, caches setups, and returns support reactions right away when a matching solve is already cached (~0.1 s instead of 6.5 s on a multi-part arm).
+- **Local mesh refinement:** `(refine field h)` lets a simulation study request finer cells around a feature like a fillet.
+- **CLI & stdlib quality of life:** repeatable `--name` on `ink check` / `ink require`, `-o FILE` short flag, repeatable `--hide NAME` and `--clean` on `ink render`, `extrude-z-chamfer-ends` in `std`, right-to-left Hebrew/Arabic lettering, and source file fingerprints in `ink check` JSON.
+
+### Faster
+- **Assembly checks (`ink check`):** 2.8× faster on multi-instance assemblies by surveying each distinct part once (13.1 s → 4.6 s on a 292-body swerve module).
+- **Swept-surface renders:** 1.6×–2.6× faster with half the CPU instructions (`examples/curves.ink` 13.2 s → ~5 s; swept pipe 1.85 s → 1.14 s).
+- **Outline lettering:** 2.5× faster `require` (`examples/nameplate.ink` 8.2 s → 3.2 s) and ~1.35× faster renders.
+- **Simulation holds & corners:** ~10× fewer solver iterations on holds ending just short of a part face (eliminating artificial edge stiffening), and >2× faster cold sharp-corner surveys on the truss bridge.
+- **STL grids & extrusions:** up to 2× faster dense STL distance grids (byte-identical), ~4× faster constant-span extrusion thickness, and reused kinematics across dynamics ratings.
+
+### Fixed
+- **Simulation soundness:** detect thin union branches missed by FEM samples; weight buckling search starts by occupancy and compressive strain (recovering the real mode on fine helical-spring grids); separate singular sharp-corner stress from the rest of the part; keep loads on held material from moving adjacent free material; fix off-axis layered materials.
+- **Drivetrains & motion:** chain planetary stage losses properly, compute carrier-frame friction, bound shared-coordinate drives, recognize skewed-axis spinners and belt gantries, remove spurious clamp velocity jumps, and pin motion failures to the exact drive period.
+- **Kernel & CLI:** always report why overflow/underflow/cancellation value claims cannot decide (while ignoring untaken `select` branches), keep flat faces flat during mesh simplification, enforce `--timeout` on `ink interfere` / `ink require`, and fix twist-overflow bounds, distant thin-wall thickness, and degenerate STL sliver NaNs.
+
 ## 0.2.1
 
 **A bridge over walls at an angle holds.** `unbridged` and

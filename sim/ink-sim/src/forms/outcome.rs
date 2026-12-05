@@ -1,44 +1,21 @@
-//! A solved study's metrics (`Outcome`) and the read error of a peak
-//! stress.
+//! A solved study's metrics (`Outcome`) and a peak stress's read error.
 use super::*;
 
-/// How far a peak stress may lie over its read beyond its grids' error, as
-/// a fraction of the read: `STRESS_OVER_READ_CELLS` over the cells its
-/// peak's concave radius spans (`peak_surface`), and at least
-/// `STRESS_OVER_READ`. A curve's cut cells read its peak low by a fraction
-/// that shrinks as its radius spans more cells, and three grids share the
-/// miss, so their differences do not show it all: a flexure's leaf root
-/// (a 0.75 mm fillet on 0.25 mm cells, 3 cells per radius) read 1.394
-/// against CalculiX's 1.647, 2.5% past its grids' error. Fitted on 150
-/// reads (81 inputs) with known answers (closed forms, converged CalculiX)
-/// whose grids would decide: past their error the worst lay 2.2% over at
-/// 5 cells per radius (11% times the cells), twice that allowed; the floor
-/// keeps a bore whose field is not like a distance (8.5% over at 12 cells)
-/// unknown, as it was.
+/// A peak stress may lie over its read, beyond its grids' error, by this over the cells its
+/// concave radius spans (`peak_surface`), at least `STRESS_OVER_READ`: cut cells on a curve read
+/// low alike on all three grids. Fitted on 150 reads with known answers (closed forms, converged
+/// CalculiX): the worst lay 2.2% over at 5 cells per radius, so twice that is allowed; the floor
+/// keeps a bore whose field is not a distance (8.5% over at 12 cells) unknown.
 pub const STRESS_OVER_READ_CELLS: f64 = 0.22;
 pub const STRESS_OVER_READ: f64 = 0.04;
-/// How far a peak stress may lie under its read beyond its grids' error:
-/// at bonded interfaces, whatever the cells per radius, up to 8.2% (a ring
-/// 0.189 mm thick bonded across materials, its least safety factor), 1.2
-/// times that allowed.
+/// Under its read: bonded interfaces read up to 8.2% under (a 0.189 mm bonded ring); 1.2x that.
 pub const STRESS_UNDER_READ: f64 = 0.10;
 
-/// The read error of a peak stress or a safety factor (yield over
-/// stress, so its error inverted), its peak's concave radius spanning
-/// `cells` of the cells it is read in (infinite where none is in reach),
-/// and the solve's own field reaching `climbed` times the read between
-/// the surface's reads (`climbed_scalar`; 1 where it reaches no more):
-/// the fitted share over is of that. A convex edge oblique to the cells is
-/// read inside it, where stress in bending is lower (a square bar turned
-/// 37 degrees read 4% low on every grid, with its grids' error 0.3%,
-/// against a share over of 4%): what its field reaches on the edge counts.
-/// A peak on a curve under `RESOLVED_RADIUS_CELLS` of them is not read
-/// (its grid cannot see the part), and its allowance is that of one on
-/// that many: at a crease (none) an unbounded allowance (a safety factor's
-/// not a number) would make what a claim leaves out, the support margin's
-/// stress, answer it in place of the crease, and keep it unknown only
-/// while a support is near. So both factors are finite: the cells at
-/// least that many, the climb's at least 1 and, not finite, none.
+/// The read error of a peak stress, or a safety factor (inverted), its radius spanning `cells`
+/// and the field reaching `climbed` times the read between surface reads (`climbed_scalar`): a
+/// convex edge oblique to the cells is read inside it (a bar turned 37 degrees read 4% low on
+/// every grid). Both are clamped finite (cells to `RESOLVED_RADIUS_CELLS`, climb to at least 1):
+/// an unbounded allowance at a crease would let the excluded support-margin stress answer instead.
 fn stress_read(metric: &str, cells: f64, climbed: f64) -> Option<crate::lang::ReadError> {
     let cells = cells.max(RESOLVED_RADIUS_CELLS);
     let climbed = if climbed.is_finite() { climbed.max(1.0) } else { 1.0 };
@@ -51,23 +28,17 @@ fn stress_read(metric: &str, cells: f64, climbed: f64) -> Option<crate::lang::Re
     }
 }
 
-impl Outcome for SolvedStudy {
-    fn as_any(&self) -> Option<&dyn std::any::Any> {
-        Some(self)
-    }
-
-    fn failure(&self) -> Option<String> {
-        self.sol.valid().err()
-    }
-
-    fn metric(&self, metric: &str) -> Option<Measured> {
+impl SolvedStudy {
+    /// Uncached: `Outcome::metric` goes through `measured`.
+    pub(super) fn measure(&self, metric: &str) -> Option<Measured> {
         let sol = &self.sol;
-        let peak = |e: Result<crate::Extreme, String>, f: &dyn Fn(f64) -> f64| e.map(|e| (f(e.value), Some(e.at)));
+        // A dropped or unfinished solve reads nothing, so surveys no corners either.
+        let unavailable = self.dropped_material().or_else(|| sol.report.incomplete.first().map(|e| e.reason(&sol.report)));
+        let stress_metric = matches!(metric, "max-stress" | "min-safety-factor") && unavailable.is_none();
         let measured = match metric {
-            // Transient heat: the peak over time.
-            // Transient heat: the peak over time, where and when it is.
             "max-temperature" if sol.report.peak.is_some() => sol.valid().map(|_| sol.report.peak.map_or((f64::NAN, None), |p| (p.1, Some(p.2)))),
-            "max-temperature" => peak(sol.max_nodal(), &|v| v),
+            "max-temperature" => sol.max_nodal().map(|e| (e.value, Some(e.at))),
+            "max-displacement" | "max-stress" | "min-safety-factor" if unavailable.is_some() => Err(String::new()),
             "max-displacement" | "max-stress" | "min-safety-factor" => self.linear_value(metric).expect("one of its three"),
             "compliance" if self.moved => Err(MOVED_COMPLIANCE.to_string()),
             "compliance" => sol.valid().map(|_| (sol.report.energy, None)),
@@ -75,43 +46,24 @@ impl Outcome for SolvedStudy {
             "min-buckling-factor" => sol.valid().and_then(|_| self.buckling()).and_then(|b| {
                 b.valid()?;
                 let bk = b.report.buckle.as_ref().ok_or("the solve ran no buckling analysis")?;
-                // Infinite where nothing is compressed: no buckling mode.
                 bk.answer().map(|(_, f)| (f, f.is_finite().then_some(bk.at))).ok_or_else(|| bk.failure.clone().unwrap_or_else(|| "the buckling analysis found no factor".into()))
             }),
             _ => return None,
         };
-        let measured = self.dropped_material().or_else(|| sol.report.incomplete.first().map(|e| e.reason(&sol.report))).map_or(measured, Err);
+        let measured = unavailable.map_or(measured, Err);
         let at = measured.as_ref().ok().and_then(|m| m.1);
-        let beside = match metric {
-            "max-stress" | "min-safety-factor" => sol.max_cell_scalar().ok().and_then(|p| self.beside_support_warning(&p)),
-            _ => None,
-        };
-        // What the metric leaves out, each with the metric's value counting
-        // it: the stress peaks, the support margin of each fix that holds
-        // rigidly (a plane of symmetry has none); a buckle (of every static
-        // metric: a buckled member's stresses and displacements are
-        // unbounded); a gap the cells glue
-        // shut (`unseen`); the modes antisymmetric about a plane of
-        // symmetry. A claim that any would answer otherwise is undecided
-        // (`Excluded`). The last cannot be left out on purpose: no package
-        // exclusion names it (the whole part decides it).
+        let beside = stress_metric.then(|| sol.max_cell_scalar().ok().and_then(|p| self.beside_support_warning(&p))).flatten();
+        // Each exclusion's value counts it; symmetry modes have no package exclusion (the whole part decides them).
         let mut excluded = Vec::new();
-        if matches!(metric, "max-stress" | "min-safety-factor")
-            && let Some(e) = sol.max_near_supports()
-        {
+        if stress_metric && let Some(e) = sol.max_near_supports() {
             let held: Vec<&str> = self.fix_names.iter().zip(sol.plane_holds.iter().chain(std::iter::repeat(&false))).filter(|(_, p)| !**p).map(|(n, _)| n.as_str()).collect();
             excluded.push(crate::lang::Excluded {
                 possible: false,
                 key: "support-margin",
-                // The metric counting it: the larger peak, or the least
-                // safety factor.
                 value: if metric == "max-stress" {
                     sol.max_cell_scalar().map_or(e.value, |p| p.value.max(e.value))
                 } else {
-                    // Each point's own yield, and the bounds of its cells not
-                    // of one material: the stress's bound over a cell by a
-                    // rigid hold is its singular stress too (a graded bar's
-                    // fell from 17.8 to 13.9 as the cells halved).
+                    // A mixed cell's bound by a rigid hold is singular too (a graded bar's fell 17.8 to 13.9 as cells halved).
                     let bound = self.safety_factor_between_reads(true).map_or(f64::INFINITY, |e| e.value);
                     let near = self.min_safety_factor_near_supports().map_or(f64::INFINITY, |e| e.value).min(bound);
                     self.min_safety_factor().map_or(near, |p| p.value.min(near))
@@ -126,22 +78,20 @@ impl Outcome for SolvedStudy {
                 singular: true,
             });
         }
-        // A sharp inside corner anywhere on the surface read: the elastic
-        // stress there has no bound, so no `max-stress <` or
-        // `min-safety-factor >` is true of the part, wherever its cells
-        // read their peak (a shaft's keyway, its corners sharp, held `< 1e6`
-        // by the 160.7 MPa read at its shoulder's fillet).
-        if matches!(metric, "max-stress" | "min-safety-factor")
+        // A loaded sharp inside corner anywhere makes stress unbounded wherever the peak is read (a
+        // sharp keyway once passed `< 1e6` on its fillet's 160.7 MPa). One no load passes is no singularity.
+        if stress_metric
             && measured.is_ok()
-            && let Some(at) = *self.crease.get_or_init(|| sol.crease(&self.shape_field.0, &self.shape_field.1, self.judge, RESOLVED_RADIUS_CELLS))
+            && let Some(at) = sol.loaded_corner()
         {
+            let mm = (sol.crease_margin().unwrap_or(0.0) * 1e4).round() / 1e4;
             excluded.push(crate::lang::Excluded {
                 possible: false,
                 key: "sharp-corners",
                 value: if metric == "max-stress" { f64::INFINITY } else { 0.0 },
                 at: Some(at),
                 what: format!(
-                    "a sharp inside corner, or a round under about 0.4 of its cells (a crease to them), at [{:.3}, {:.3}, {:.3}]: wherever load passes it the elastic stress there is unbounded, whatever the cells read",
+                    "the stress within {mm} mm of a sharp inside corner, or a round under about 0.4 of its cells (a crease to them), that load passes, one at [{:.3}, {:.3}, {:.3}]: wherever load passes it the elastic stress there is unbounded, whatever the cells read",
                     at[0], at[1], at[2]
                 ),
                 decide: format!(
@@ -155,19 +105,11 @@ impl Outcome for SolvedStudy {
                 singular: true,
             });
         }
-        // A buckle: its linear buckling's band reaching 1 (the loads may
-        // buckle it), or no factor resolved (whether they do is not known).
-        // A safety factor counts it as the least factor that may buckle
-        // the part (its band's low end), where that is under its own.
         let sf = measured.as_ref().ok().filter(|_| metric == "min-safety-factor").map(|m| m.0);
-        // A yield strength that is not one value across a cell: each such
-        // cell bounded (its least yield over its stress's bound over the
-        // cell), and the claim that bound would change unknown.
-        // Away from the supports (the margins' cells count in theirs).
         if metric == "min-safety-factor"
+            && stress_metric
             && let Some(e) = self.safety_factor_between_reads(false)
         {
-            // The metric counting it: the least of the value and the bound.
             let value = measured.as_ref().map_or(e.value, |m| m.0.min(e.value));
             excluded.push(crate::lang::Excluded { possible: false,
                 key: "yield-between-reads",
@@ -228,11 +170,7 @@ impl Outcome for SolvedStudy {
                 singular: false,
             });
         }
-        // A supported part its supports leave free to move as a whole (a
-        // forgotten roller, a gap cutting it from them): each such motion a
-        // mode at 0 Hz, taken out of the modes. Its lowest frequency counts
-        // them unless the claim says it leaves them out; a study with no fix
-        // is of a free part, whose motions are none of its vibration.
+        // With no fix the part is free, and its rigid motions are no vibration.
         let rigid = sol.report.rigid_modes;
         if metric == "min-frequency" && rigid > 0 && !self.fix_names.is_empty() {
             excluded.push(crate::lang::Excluded {
@@ -245,10 +183,9 @@ impl Outcome for SolvedStudy {
                 singular: false,
             });
         }
-        // A peak stress on a surface its cells do not resolve: read only in
-        // part, alike on every grid (`RESOLVED_RADIUS_CELLS`).
         let k = RESOLVED_RADIUS_CELLS;
-        let curved = at.filter(|_| matches!(metric, "max-stress" | "min-safety-factor")).and_then(|p| self.peak_surface(p).map(|s| (p, s))).filter(|(_, (r, h))| r / h < k).map(|(p, (r, h))| {
+        let peak_surface = at.filter(|_| stress_metric).and_then(|p| self.peak_surface(p).map(|s| (p, s)));
+        let curved = peak_surface.filter(|(_, (r, h))| r / h < k).map(|(p, (r, h))| {
             let sig = crate::lang::claims::sig;
             if r == 0.0 {
                 return format!(
@@ -263,20 +200,18 @@ impl Outcome for SolvedStudy {
                 p[2],
                 sig(r),
                 sig(r / h),
-                // The claim's res at which its grid four times as coarse
-                // resolves it: its leaf cells here are h / sol.h of a grid's.
+                // The claim res whose 4x-coarser grid resolves it; leaf cells here are h / sol.h of a grid's.
                 sig(sol.h * r / (4.0 * k * h))
             )
         });
-        // An unresolved curve at the peak is no reason for finer grids.
-        // (An interface not flat along the cells is not on finer ones
-        // either.)
+        // Finer grids cannot fix an unresolved curve or a stepped interface.
         let stepped = sol.report.interface_stepped;
         let finer = curved.is_none() && stepped.is_none();
         let read_x = measured.as_ref().ok().map(|m| m.0);
         let band = measured.as_ref().ok().and_then(|_| self.buckling_band(metric).or_else(|| self.bound_band(metric)).or_else(|| self.time_band(metric)));
         let unbounded = self.unbounded(metric, &excluded, at);
         let extent = matches!(metric, "min-buckling-factor" | "min-frequency").then(|| sol.mode_extent(1)).flatten();
+        let cells = || ink_fem::cells_of(sol.h, sol.report.refine_depth);
         Some(Measured {
             value: measured.map(|m| m.0),
             at,
@@ -284,57 +219,41 @@ impl Outcome for SolvedStudy {
             finest: (sol.report.refine_depth > 0).then(|| sol.h / f64::from(1u32 << sol.report.refine_depth)),
             warnings: self.kinematics_warning().into_iter().chain(beside).chain(sol.report.warnings.iter().cloned()).chain(sol.report.incomplete.iter().map(|e| e.reason(&sol.report))).collect(),
             excluded,
-            // What the grid cannot see: a gap it glues shut, or a part
-            // with no cell at least half material (walls thinner than half
-            // a cell: their stiffness is averaged in, their stress unread);
-            // a peak stress on a surface curved tighter than its cells read.
             unseen: curved
                 .or(sol.report.glued
-                .map(|(cells, at, width)| {
+                .map(|(n, at, width)| {
                     let what = if width > 0.0 { format!("a gap about {width} mm wide at {at:?}") } else { format!("a gap or hairline whose sides bounds do not show joined, at {at:?},") };
                     format!(
-                        "{what} that its {} glue shut ({cells} cells hold material on both sides of air too thin for their samples to part): it solved the part with the gap filled",
-                        ink_fem::cells_of(sol.h, sol.report.refine_depth)
+                        "{what} that its {} glue shut ({n} cells hold material on both sides of air too thin for their samples to part): it solved the part with the gap filled",
+                        cells()
                     )
                 })
                 .or_else(|| {
-                    sol.report.thin_left.map(|(cells, at)| {
+                    sol.report.thin_left.map(|(n, at)| {
                         format!(
-                            "a feature thinner than two of its {} left: {cells} cells, one centred at {at:?}, hold material or air too thin for them beyond a taper's edge (a fin, a web or a ligament, held too stiff and read only in part; a slit or a clearance, its sides moved as one)",
-                            ink_fem::cells_of(sol.h, sol.report.refine_depth)
+                            "a feature thinner than two of its {} left: {n} cells, one centred at {at:?}, hold material or air too thin for them beyond a taper's edge (a fin, a web or a ligament, held too stiff and read only in part; a slit or a clearance, its sides moved as one)",
+                            cells()
                         )
                     })
                 })
-                .or_else(|| sol.report.material_left.map(|(cells, at)| ink_fem::material_left_what(cells, at, &ink_fem::cells_of(sol.h, sol.report.refine_depth))))
-                .or_else(|| sol.report.interface_shared.map(|(cells, at, plane)| ink_fem::interface_shared_what(cells, at, plane, &ink_fem::cells_of(sol.h, sol.report.refine_depth))))
-                .or_else(|| {
-                    stepped.map(|(cells, at)| ink_fem::interface_stepped_what(cells, at, &ink_fem::cells_of(sol.h, sol.report.refine_depth)))
-                })
+                .or_else(|| sol.report.material_left.map(|(n, at)| ink_fem::material_left_what(n, at, &cells())))
+                .or_else(|| sol.report.interface_shared.map(|(n, at, plane)| ink_fem::interface_shared_what(n, at, plane, &cells())))
+                .or_else(|| stepped.map(|(n, at)| ink_fem::interface_stepped_what(n, at, &cells())))
                 .or_else(|| sol.report.surface_measures.iter().find_map(|m| m.unseen()))
                 .or_else(|| {
                     (sol.report.unresolved_volume >= sol.report.volume).then(|| format!("no cell of {} mm is at least half material: its walls are thinner than half a cell", sol.h))
                 })),
             unseen_finer: finer,
-            // What the stiffness kept in void moves a reading by, at most (ink_fem::VOID_SHARE): of what a
-            // displacement or temperature varies by over the part, an offset carried whole being exact (a
-            // block moved 1000 mm, its deflection still growing, read "alike" against 3.2e-5 of 1000 mm; a
-            // block held at 1000 degC, its rise still growing, against 3.2e-5 of 1273 K); of the value else.
+            // Of the field's span, not its value: an offset carried whole is exact (a block moved
+            // 1000 mm once read "alike" against 3.2e-5 of 1000 mm while its deflection still grew).
             resolves: read_x.filter(|x| x.is_finite()).map_or(0.0, |x| {
                 ink_fem::VOID_SHARE * if matches!(metric, "max-displacement" | "max-temperature") { sol.span(x) } else { x.abs() }
             }),
             unbounded,
             extent,
-            // A reading that states nothing else of its precision (a
-            // displacement, a temperature) is known to what the solver can
-            // give it (`Solution::precision`): its grids differing by less
-            // agree.
-            read_error: stress_read(metric, at.filter(|_| matches!(metric, "max-stress" | "min-safety-factor")).and_then(|p| self.peak_surface(p)).map_or(f64::INFINITY, |(r, h)| r / h), self.climbed(metric))
+            read_error: stress_read(metric, peak_surface.map_or(f64::INFINITY, |(_, (r, h))| r / h), if stress_metric { self.climbed(metric) } else { 1.0 })
                 .or_else(|| band.is_none().then(|| {
-                    // (derived for a node's displacement or temperature: the
-                    // field's span is theirs. A frequency or a compliance has
-                    // its solve's residual alone until one is derived in its
-                    // units: a mode's span is its amplitude's, and a
-                    // compliance's floor came out 1e-6 over the load in N.)
+                    // Precision is derived for nodal fields only; others fall back to the residual.
                     if matches!(metric, "max-displacement" | "max-temperature") {
                         let p = read_x.map_or(f64::INFINITY, |x| sol.precision_at(x));
                         crate::lang::ReadError { below: Some(p), above: Some(p), proven: false, how: "the solver's precision: the stiffness it keeps in void and held material, 1e-6 of the material's, over its cells' share of the part, and its solve's residual, of the field's span over the part (not of an offset it carries whole)" }
@@ -348,12 +267,23 @@ impl Outcome for SolvedStudy {
             band,
         })
     }
+}
 
-    /// Compliance: minus the strain energy density on the boundary
-    /// (Hadamard's formula, one solve), for boundaries free of loads and
-    /// supports. It covers the shape only: a param any other input reads
-    /// (a material, a load, a support) is differenced. A study a fix moves
-    /// has no compliance.
+impl Outcome for SolvedStudy {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn failure(&self) -> Option<String> {
+        self.sol.valid().err()
+    }
+
+    fn metric(&self, metric: &str) -> Option<Measured> {
+        self.measured(metric)
+    }
+
+    /// Compliance by Hadamard's formula (minus the strain energy density on load- and support-free
+    /// boundaries): the shape only; params of other inputs are differenced.
     fn adjoint(&self, metric: &str) -> Option<Adjoint<'_>> {
         (metric == "compliance" && matches!(self.physics, StudyPhysics::Elastic { .. }) && self.sol.valid().is_ok() && !self.moved).then(|| Adjoint {
             shape: self.shape,
@@ -370,8 +300,7 @@ impl Outcome for SolvedStudy {
             return Some(format!("{why}. Refine (res r) or select a surface the cells resolve"));
         }
         if self.mode_field {
-            // A normalized eigenvector is meaningful even if the applied
-            // loads exceed the buckling load. Its rank still needs all modes.
+            // A normalized eigenvector means something past the buckling load; its rank still needs all modes.
             return self.hidden_modes_warning();
         }
         let b = self.sol.report.buckle.as_ref()?;
@@ -383,8 +312,6 @@ impl Outcome for SolvedStudy {
         if b.answer().is_none_or(|(low, _)| low <= 1.0) {
             return Some("the loads may buckle the part; a linear static field cannot determine the response. Lower the load, stiffen the part or refine (res r) to resolve its buckling factor".into());
         }
-        // Its stress as a field is each cell's at its centre: no peak on the surface, none by a support or
-        // at a sharp corner, no read's error, which `max-stress` and `min-safety-factor` measure and say.
         matches!(result, "von-mises").then(|| {
             "a study's von-mises field is each cell's stress at its centre, for showing and for shaping: it holds no peak on the surface, by a support or at a sharp corner, and no error \
              of its read. Claim the strength with (max-stress study < bound) or (min-safety-factor study > bound), which measure those"
@@ -408,7 +335,6 @@ impl Outcome for SolvedStudy {
             "temperature" if nd == 1 => (gf.node_values.clone(), nodes, gf.origin),
             _ => return None,
         };
-        // A cell's result covers its material; a node's, all of it.
         let cover = if dims == cells {
             values.iter().zip(&gf.cell_frac).map(|(v, f)| if v.is_nan() { 0.0 } else { *f }).collect()
         } else {
@@ -417,10 +343,7 @@ impl Outcome for SolvedStudy {
         Some(Samples { origin, h: gf.h, dims, values, cover })
     }
 
-    /// Vibration mode k of a modal study: the solution's shape k (1 mm
-    /// peak) and its stresses, which are
-    /// per that 1 mm of peak displacement (a mode's amplitude is arbitrary):
-    /// its description says so ("mode 2: 821.6 Hz, 1 mm peak").
+    /// Mode k scaled to a 1 mm peak, its stresses per that mm.
     fn mode(&self, k: usize) -> Result<(Box<dyn Outcome>, String), String> {
         let sig = |v: f64| {
             if !v.is_finite() {
@@ -435,7 +358,6 @@ impl Outcome for SolvedStudy {
             let sol = self.sol.mode(k).ok_or_else(|| format!("it gives {n} vibration mode{} (mode 1 to {n}: (modes n) asks for more)", if n == 1 { "" } else { "s" }))?;
             (sol, format!("mode {k}: {} Hz, 1 mm peak", sig(r.modes[k - 1].0)))
         } else if matches!(self.physics, StudyPhysics::Elastic { .. }) {
-            // A static study's modes are its buckling modes.
             let b = self.buckling()?;
             b.valid()?;
             let bk = b.report.buckle.as_ref().ok_or("the solve ran no buckling analysis")?;
@@ -447,28 +369,6 @@ impl Outcome for SolvedStudy {
         } else {
             return Err("it is no modal study (give it (modes n))".into());
         };
-        // The study's mode: every other field is the study's own.
-        Ok((
-            Box::new(SolvedStudy {
-                sol,
-                physics: self.physics,
-                yield_strength: self.yield_strength,
-                inputs: self.inputs.clone(),
-                fix_names: self.fix_names.clone(),
-                yield_field: self.yield_field.clone(),
-                stiffness: self.stiffness.clone(),
-                symmetry: self.symmetry.clone(),
-                alternate_low: self.alternate_low,
-                mode_field: true,
-                shape: self.shape,
-                shape_field: self.shape_field.clone(),
-                surfaces: Default::default(),
-                crease: Default::default(),
-                judge: self.judge,
-                moved: self.moved,
-                margin: self.margin,
-            }),
-            what,
-        ))
+        Ok((Box::new(self.with_solution(sol, true, std::sync::Arc::new(Readings::new()))), what))
     }
 }

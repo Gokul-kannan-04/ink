@@ -1,47 +1,12 @@
-//! The prover's answer to a claim as a fact of the claims core (`fact`):
-//! what `ink require` says of a claim beside the prover's own evidence.
-//!
-//! A fact carries the answer's verdict and numbers, and says what the
-//! prover's row leaves to its reader:
-//!
-//! - how strong: proven where the check guarantees an accuracy and needed
-//!   none of it (it held outright, or the accuracy is 0), proven to its
-//!   accuracy where it guarantees one otherwise, an estimate where it
-//!   guarantees none;
-//! - over how much of each variable it reads: t at one value where the
-//!   claim reads t and was asked at one moment (`Check::one_moment`), at
-//!   every value where its motion was bounded (t ranged, or asked once on
-//!   one moving instance: `Stepped::bound`), at so many where it was
-//!   measured at steps; a ranged param at every value where the answer is
-//!   guaranteed (`Check::ranged`: proven or disproven over all of them), at
-//!   so many where an estimate says how many it sampled, else at one;
-//! - what it left out: stretches of the motion undecided or unchecked, and
-//!   the shape beyond the window where it is not proven bounded.
-//!
-//! An unknown is not settled or not available as the code that could not
-//! answer says, never as its words read: a limit lacking an input, a shape
-//! not proven bounded, or a solve refusing for what the design lacks (a
-//! moving body with no mass: `InkError::open`), is something the design
-//! lacks; a number outside ink's range, a method asked over a range it
-//! answers at one value of, a rate with no bound, or a solve refusing what
-//! its model does not cover (a body it leaves out), is outside what the
-//! source covers. Every other unknown is a source that could not decide,
-//! its reason in the prover's own words: a search that ran out, a
-//! measurement that does not decide, a solve that says no kind.
-
 use ink_claims::{Covers, Fact, Strength, Unavailable, Unsettled, Verdict};
 use ink_lang::Open;
 use ink_lang::claims::{AssertResult, Evidence, Held, Status};
 
-/// The prover's answer to one claim as a fact of the core: its verdict and
-/// kind, how strong, over how much of what it reads, what it left out.
-/// `params` are the design's param names, by index.
 pub fn fact(params: &[String], a: &AssertResult) -> Fact {
     let check = &a.check;
     let mut fact = Fact { about: ink_claims::about(&a.name, ""), from: a.source.clone(), terms: a.terms.clone(), notes: vec![a.claim.clone()], ..Fact::default() };
     fact.notes.extend(a.declared_at.iter().map(|at| format!("its limit is declared at {at}")));
     fact.notes.extend(check.note.map(String::from));
-    // The numbers of its statement, and its reason in the old answer's words.
     let (mut sampled, mut why) = (None, None);
     match &check.evidence {
         Evidence::Value(x) => fact.terms.push(("value".into(), *x)),
@@ -55,14 +20,13 @@ pub fn fact(params: &[String], a: &AssertResult) -> Fact {
         Evidence::Integral { sampled: s, .. } | Evidence::Mean { sampled: s, .. } => sampled = s.as_ref().map(|s| s.values),
         Evidence::NotChecked(reason) => why = Some((Verdict::NotSettled(Unsettled::Lacks), reason.to_string())),
         Evidence::Unexamined => why = Some((Verdict::NotSettled(Unsettled::Lacks), "it needs all of a shape not proven bounded: nothing was examined".into())),
-        Evidence::Outside(reason) => why = Some((Verdict::NotAvailable(Unavailable::Outside), reason.clone())),
-        Evidence::NotCovered(reason) => why = Some((Verdict::NotAvailable(Unavailable::Outside), reason.clone())),
+        Evidence::Outside(reason) | Evidence::NotCovered(reason) => why = Some((Verdict::NotAvailable(Unavailable::Outside), reason.clone())),
         Evidence::Unproven(reason) => fact.notes.push(reason.clone()),
         Evidence::Unsolved(e) => {
             let kind = match e.open {
                 Some(Open::Lacks) => Verdict::NotSettled(Unsettled::Lacks),
                 Some(Open::Outside) => Verdict::NotAvailable(Unavailable::Outside),
-                None => Verdict::NotSettled(Unsettled::Undecided),
+                Some(Open::Stopped) | None => Verdict::NotSettled(Unsettled::Undecided),
             };
             why = Some((kind, e.message.clone()));
         }

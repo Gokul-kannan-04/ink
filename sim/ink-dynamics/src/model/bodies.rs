@@ -4,28 +4,28 @@ use ink_carried::{Carried, PathPiece};
 use ink_core::eval::Ctx;
 use ink_core::graph::{Graph, NodeId, Var};
 use ink_core::v3::{cross, norm};
+use ink_kernel::query::Measured;
+use ink_kernel::stop::{Limit, Stopped};
 use ink_lang::Doc;
 use ink_lang::view::ModelView;
 
-/// The numbers a carried body's material moves by: its path's pieces,
-/// stations and length, and its shift.
 pub(super) fn path_numbers(c: &Carried) -> Vec<NodeId> {
     let mut ns: Vec<NodeId> = c.pieces.iter().flat_map(PathPiece::numbers).collect();
     ns.extend(c.starts.iter().chain(&c.lengths).chain([&c.total, &c.shift]));
     ns
 }
 
-/// A carried body placed by xf, its material of density rho: its profile
-/// cut to its length measured (None: not proven bounded), spread evenly
-/// along it on its path line, and on each piece of its path the point a
-/// (x) mm along it. Material station m is a = m + shift - start along the
-/// piece, so its derivatives at fixed m are the chain rule's: d/dt =
-/// (d/da) a' + d/dt at fixed a, d/dq = (d/da) da/dq + d/dq at fixed a.
-/// Tracked: its circulation, the shift's speed and acceleration (the
-/// path's shape moves with the bodies it wraps).
+pub(super) fn weigh(v: &mut ModelView, shape: NodeId, rho: Option<NodeId>, inertia: bool) -> Result<Option<Measured>, Stopped> {
+    let limit = Limit::current();
+    let mass = v.moments_checked(shape, rho, None, inertia)?;
+    if limit.reached() { Err(Stopped) } else { Ok(mass) }
+}
+
+/// Material station m sits at a = m + shift - start along a piece, so at fixed m:
+/// d/dt = (d/da) a' + ∂/∂t, d/dq = (d/da) da/dq + ∂/∂q.
 pub(super) fn strip(
     v: &mut ModelView,
-    _label: &str,
+    label: &str,
     c: &Carried,
     xf: &ink_lang::Xf,
     rho: NodeId,
@@ -33,7 +33,7 @@ pub(super) fn strip(
     eps: &[u32],
     of: Vec<usize>,
     tracker: &mut Tracker,
-) -> Option<(Strip, Vec<[[NodeId; 3]; 2]>, ink_kernel::query::Measured)> {
+) -> Result<Option<(Strip, Vec<[[NodeId; 3]; 2]>, Measured)>, Stopped> {
     let length = v.doc.scalar(c.length, &v.ctx);
     let g = &mut v.doc.g;
     let x = g.var(Var::X);
@@ -41,7 +41,7 @@ pub(super) fn strip(
     let (before, after) = (g.neg(x), g.sub(x, l));
     let ends = g.max(before, after);
     let cut = g.max(c.profile, ends);
-    let m = v.inertia(cut, Some(rho), None)?;
+    let Some(m) = weigh(v, cut, Some(rho), true)? else { return Ok(None) };
     let d = &mut v.doc;
     let speed = d.derivative(c.shift, Var::T);
     let acc = d.derivative(speed, Var::T);
@@ -92,7 +92,7 @@ pub(super) fn strip(
     let g = &d.g;
     let num = |n: NodeId| Num::of(g, n);
     let strip = Strip {
-        label: _label.to_string(),
+        label: label.to_string(),
         mass: if length > 0.0 { m.sums[0] / length } else { 0.0 },
         err: 0.0,
         shift: num(c.shift),
@@ -108,14 +108,11 @@ pub(super) fn strip(
         of,
         apart: false,
     };
-    Some((strip, ends, m))
+    Ok(Some((strip, ends, m)))
 }
 
 impl Model {
-    /// What reaction r's path carries, for one who adds up its balance apart from the solve: each rigid
-    /// body's mass (g) and its centre of mass in the world at moment t (mm), by its instance path; and the
-    /// carried instances that are no weighed rigid body here (a belt counted along its path, a body whose
-    /// shape moves, one left out for having no mass), which such a sum cannot count.
+    /// Each carried rigid body's mass (g) and world centre at t (mm), and the carried labels no rigid sum can count.
     #[allow(clippy::type_complexity)]
     pub fn carried_masses(&self, r: usize, t: f64) -> Option<(Vec<(f64, V3)>, Vec<&str>)> {
         let ctx = self.ctx(t).ok()?;
@@ -130,10 +127,7 @@ impl Model {
         Some((bodies, other))
     }
 
-    /// The angular momentum about the world's origin of the rigid bodies reaction r's path carries, at moment
-    /// t (N mm s): each one's mass at its centre's velocity, and its own inertia at its turning rate, both by
-    /// differences of where it is and how it is turned at t - h and t + h. For one who adds up the joint's
-    /// balance of moments apart from the solve.
+    /// Angular momentum about the world origin (N mm s), by central differences at t ± h.
     pub fn carried_momentum(&self, r: usize, t: f64, h: f64) -> Option<V3> {
         let carries = &self.reactions[r].carries;
         let (before, after) = (self.ctx(t - h).ok()?, self.ctx(t + h).ok()?);
@@ -147,10 +141,9 @@ impl Model {
             };
             let ((r0, c0), (r1, c1)) = (placed(&before), placed(&after));
             let (c, v): (V3, V3) = (std::array::from_fn(|i| 0.5 * (c0[i] + c1[i])), std::array::from_fn(|i| (c1[i] - c0[i]) / (2.0 * h)));
-            // Its turning rate: R1 R0' is the turn made over 2 h, whose skew part is the rate's, to its order.
+            // The skew part of R1 R0ᵀ (the turn over 2h) gives ω to second order.
             let turn: M3 = std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| r1[i][k] * r0[j][k]).sum()));
             let w: V3 = [(turn[2][1] - turn[1][2]) / (4.0 * h), (turn[0][2] - turn[2][0]) / (4.0 * h), (turn[1][0] - turn[0][1]) / (4.0 * h)];
-            // Its inertia in the world at t: the mean of the two turnings', to the same order.
             let spin = |rot: &M3| mv(rot, &mv(&b.inertia, &mv(&tr(rot), &w)));
             let (s0, s1) = (spin(&r0), spin(&r1));
             let orbit = cross(c, v);
@@ -161,9 +154,7 @@ impl Model {
         Some(sum)
     }
 
-    /// The moment about the world's origin of what acts on what reaction r's path carries at moment m besides
-    /// its joint (N mm): each body's weight at its centre under `gravity` (m/s2), each load on it (its torque,
-    /// and its force at its point), and the couplings' lines from outside (as `coupling_pull`).
+    /// Moment about the world origin (N mm) of all but the joint; `gravity` in m/s².
     pub fn carried_moment(&self, r: usize, m: &Moment, gravity: V3) -> Option<V3> {
         let ctx = self.ctx(m.t).ok()?;
         let (bodies, _) = self.carried_masses(r, m.t)?;
@@ -197,10 +188,7 @@ impl Model {
         Some(sum)
     }
 
-    /// Body `label`'s mass properties set to these (mass g, centre mm and
-    /// inertia about it g mm^2, in its frame): references stated with
-    /// exact masses are checked at them. Another crate's tests turn it on
-    /// with the feature `exact-masses` (Cargo.toml).
+    /// Mass g, centre mm, inertia about it g mm², in the body's frame.
     #[cfg(any(test, feature = "exact-masses"))]
     pub fn set_mass(&mut self, label: &str, mass: f64, center: V3, inertia: M3) {
         let b = self.bodies.iter_mut().find(|b| b.label == label).unwrap_or_else(|| panic!("no moving body {label}"));
@@ -210,16 +198,11 @@ impl Model {
         self.swept.lock().unwrap().clear();
     }
 
-    /// How many measured moments its bodies have (Model::mass_sources'
-    /// sources).
     #[cfg(test)]
     pub(crate) fn mass_source_count(&self) -> usize {
         self.bodies.iter().map(|b| b.measure.len()).sum()
     }
 
-    /// Source j (Model::mass_sources' order) moved `by` times the far side
-    /// of its bounds: the body's mass, centre and inertia changed by that
-    /// much of its change, the motion a rerun reads against the band.
     #[cfg(test)]
     pub(crate) fn move_source(&mut self, j: usize, by: f64) {
         let (b, k) = self.bodies.iter().flat_map(|b| (0..b.measure.len()).map(move |k| (b.label.clone(), k))).nth(j).expect("a source");
@@ -232,15 +215,13 @@ impl Model {
         self.swept.lock().unwrap().clear();
     }
 
-    /// Carried body `label`'s mass per mm (g), what that is known to (g),
-    /// and its length at the model's moment (mm).
+    /// (mass per mm g, its error g, length mm).
     #[cfg(test)]
     pub(crate) fn strip(&self, label: &str) -> (f64, f64, f64) {
         let s = self.strips.iter().find(|s| s.label == label).unwrap_or_else(|| panic!("no carried body {label}"));
         (s.mass, s.err, s.length.at(&Ctx::new(0.0, self.params.clone())))
     }
 
-    /// Carried body `label`'s mass per mm set to this (g).
     #[cfg(test)]
     pub(crate) fn set_strip_mass(&mut self, label: &str, mass: f64) {
         self.strips.iter_mut().find(|s| s.label == label).unwrap_or_else(|| panic!("no carried body {label}")).mass = mass;

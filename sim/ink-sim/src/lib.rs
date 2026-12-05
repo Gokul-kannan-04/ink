@@ -1,13 +1,10 @@
-//! The simulation package: the `(study ...)` form, its metrics and results
-//! (forms.rs), and its solves: a study read from the document into a setup
-//! of the field-based finite element solver (ink-fem), solved and
-//! cached by the question as the solver reads it (`Setup::key`).
-//! It depends on core, kernel, language and its solver, never on another
-//! package (../kernel/docs/CORE.md).
+//! The simulation package: the `(study ...)` form and its solves, a study
+//! read into an ink-fem setup and cached by `Setup::key`. It depends on
+//! core, kernel, language and its solver, never on another package
+//! (../kernel/docs/CORE.md).
 
-// The crates it builds on, at the paths the package's code uses.
 use ink_core::{V3, eval, graph, tape};
-use ink_kernel::{cache, query};
+use ink_kernel::{cache, query, stop::Limit};
 use ink_lang as lang;
 use ink_lang::InkError;
 use ink_lang::sexp;
@@ -16,7 +13,6 @@ mod command;
 mod forms;
 mod receipt;
 pub use self::forms::*;
-// The solver, at the package's paths.
 pub use ink_fem::*;
 
 use crate::eval::Ctx;
@@ -29,46 +25,74 @@ pub fn run_study(doc: &mut lang::Doc, ctx: &Ctx, name: &str, res: Option<f64>, t
     Ok((solve_setup(doc, ctx, name, &setup)?, physics, ys))
 }
 
-/// Solve study `name`'s setup, cached by the solver's question
-/// (`Setup::key`: the study's inputs as it reads them, not names), in
-/// memory and on disk; a tighter cached tolerance serves looser requests.
-pub fn solve_setup(doc: &mut lang::Doc, ctx: &Ctx, name: &str, setup: &Setup) -> Result<Solution, InkError> {
-    let tol = setup.tol;
+/// A solve kept in `Doc::solved` by `Setup::key`. Its reads live with it, so a tighter solve put in
+/// its place starts with none.
+struct Kept {
+    tol: f64,
+    sol: Solution,
+    reads: Arc<Readings>,
+}
+
+/// Solve study `name`'s setup, cached by `Setup::key` in memory and on
+/// disk; a tighter cached tolerance serves looser requests.
+pub fn solve_setup<'a>(doc: &mut lang::Doc, ctx: &Ctx, name: &str, setup: impl Into<SetupRef<'a>>) -> Result<Solution, InkError> {
+    Ok(solve_kept(doc, ctx, name, setup.into())?.0)
+}
+
+/// `solve_setup` with the solve's `Readings`: the document's where it keeps the solve, else this run's own.
+pub(crate) fn solve_kept(doc: &mut lang::Doc, ctx: &Ctx, name: &str, setup: SetupRef<'_>) -> Result<(Solution, Arc<Readings>), InkError> {
     let key = setup.key(ctx);
     let named = |mut sol: Solution, doc: &lang::Doc| {
         name_report(&mut sol.report, doc.form::<Study>(name).unwrap());
-        Ok(sol)
+        sol
     };
-    if let Some(sol) = solved(doc, setup, ctx) {
-        // Read from disk earlier in this run, or solved in it.
-        if sol.report.cached {
+    if let Some(kept) = solved(doc, setup, ctx) {
+        if kept.sol.report.cached {
             cache::served()
         } else {
             cache::computed()
         }
-        return named(sol.clone(), doc);
+        return Ok((named(kept.sol.clone(), doc), kept.reads.clone()));
     }
-    let sol = solve_cached(setup, ctx).map_err(|m| InkError::msg(format!("study '{name}': {m}")))?;
+    // Kept at the tolerance it was solved to, which a tighter stored solve that served it sets.
+    let (sol, tol) = solve_cached_at(setup, ctx).map_err(|m| InkError::msg(format!("study '{name}': {m}")))?;
+    let reads = Arc::new(Readings::new());
     if let Some((k, _)) = key
         && sol.report.failure.is_none()
     {
-        doc.solved.insert(k, Arc::new((tol, sol.clone())));
+        doc.solved.insert(k, Arc::new(Kept { tol, sol: sol.clone(), reads: reads.clone() }));
     }
-    named(sol, doc)
+    Ok((named(sol, doc), reads))
 }
 
-/// Solves study `name` at each of `at` (moments of one motion: one setup, its loads apart) ahead of
-/// `solve_setup`, which then finds each solved: at once, as many as memory leaves room for
-/// (`solves_at_once`, by what a solve on these cells this run already holds says one takes; with none,
-/// the first alone says), each solve running on a pool sized to its grid. One that fails is left for
-/// `solve_setup` to say.
+/// Study `name` set up and not solved, with its shape's tape, and the report of its solve where one
+/// is held (in this document or on disk) as a whole `ink solve` would find it. Cached apart from the
+/// solves: a later solve finds nothing of it.
+pub fn set_up_study(doc: &mut lang::Doc, ctx: &Ctx, name: &str, res: Option<f64>) -> Result<(Landing, StudyPhysics, Arc<Tape>, Option<Report>), InkError> {
+    let (setup, physics, _) = study_setup(doc, ctx, name, res, lang::RunOpts::default().tol)?;
+    let mut landing = set_up_cached(&setup, ctx).map_err(|m| InkError::msg(format!("study '{name}': {m}")))?;
+    let st = doc.form::<Study>(name).expect("a study set up");
+    name_report(&mut landing.report, st);
+    // Only a settled solve at exactly this tolerance: it sets how pressure is integrated, so its
+    // reactions balance the very loads this landing reports.
+    let held = solved(doc, (&setup).into(), ctx).filter(|k| k.tol == setup.tol && k.sol.report.settled()).map(|k| k.sol.report.clone());
+    let solved = held.or_else(|| solved_report(&setup, ctx)).map(|mut r| {
+        name_report(&mut r, st);
+        r
+    });
+    Ok((landing, physics, setup.shape.clone(), solved))
+}
+
+/// Pre-solves study `name` at each moment of `at`, as many at once as memory allows (sized by a held
+/// solve on the same cells, else the first solved alone), so `solve_setup` then finds each. A failed
+/// one is left for `solve_setup` to report.
 pub fn solve_each(doc: &mut lang::Doc, at: &[(Ctx, lang::RunOpts)], name: &str) -> Result<(), InkError> {
-    let mut todo: Vec<(u128, Setup, &Ctx)> = Vec::new();
+    let mut todo: Vec<(u128, RefinedSetup, &Ctx)> = Vec::new();
     for (ctx, opts) in at {
         let (mut setup, _, _) = study_setup(doc, ctx, name, opts.res, opts.tol)?;
         (setup.split_as, setup.both_ways) = (opts.split_as, opts.both_ways);
         let Some((k, _)) = setup.key(ctx) else { continue };
-        let held = solved(doc, &setup, ctx).is_some();
+        let held = solved(doc, (&setup).into(), ctx).is_some();
         if !held && todo.iter().all(|t| t.0 != k) {
             todo.push((k, setup, ctx));
         }
@@ -76,83 +100,49 @@ pub fn solve_each(doc: &mut lang::Doc, at: &[(Ctx, lang::RunOpts)], name: &str) 
     if todo.len() < 2 {
         return Ok(());
     }
-    let keep = |doc: &mut lang::Doc, k: u128, tol: f64, sol: Result<Solution, SolveError>| -> Option<f64> {
-        let sol = sol.ok().filter(|s| s.report.failure.is_none())?;
+    let keep = |doc: &mut lang::Doc, k: u128, sol: Result<(Solution, f64), SolveError>| -> Option<f64> {
+        let (sol, tol) = sol.ok().filter(|(s, _)| s.report.failure.is_none())?;
         let need = sol.report.memory_estimate;
-        doc.solved.insert(k, Arc::new((tol, sol)));
+        doc.solved.insert(k, Arc::new(Kept { tol, sol, reads: Arc::new(Readings::new()) }));
         Some(need)
     };
     let (k, setup, ctx) = &todo[0];
-    let like = doc
-        .solved
-        .values()
-        .filter_map(|v| v.downcast_ref::<(f64, Solution)>())
-        .find(|(_, s)| s.h == setup.h && s.bounds == (setup.lo, setup.hi))
-        .map(|(_, s)| s.report.memory_estimate);
+    let like =
+        doc.solved.values().filter_map(|v| v.downcast_ref::<Kept>()).find(|k| k.sol.h == setup.h && k.sol.bounds == (setup.lo, setup.hi)).map(|k| k.sol.report.memory_estimate);
     let (need, from) = match like {
         Some(need) => (need, 0),
-        None => match keep(doc, *k, setup.tol, solve_cached_checked(setup, ctx)) {
+        None => match keep(doc, *k, solve_cached_at(setup, ctx)) {
             Some(need) => (need, 1),
             None => return Ok(()),
         },
     };
-    let rest: Vec<(u128, &Setup, &Ctx)> = todo[from..].iter().map(|(k, s, c)| (*k, s, *c)).collect();
-    for (k, tol, sol) in at_once(solves_at_once(need), &rest, |(k, setup, ctx)| (*k, setup.tol, solve_cached_checked(setup, ctx))) {
-        keep(doc, k, tol, sol);
+    let rest: Vec<_> = todo[from..].iter().map(|(k, s, c)| (*k, s, *c)).collect();
+    for (k, sol) in at_once(solves_at_once(need), &rest, |(k, setup, ctx)| (*k, solve_cached_at(*setup, ctx))) {
+        keep(doc, k, sol);
     }
     Ok(())
 }
 
-/// A setup's solution where this run holds one, solved to its tolerance or tighter: its own, or the
-/// one with its buckling analysis both ways (`Setup::both_ways`), which holds all its own does.
-fn solved<'a>(doc: &'a lang::Doc, setup: &Setup, ctx: &Ctx) -> Option<&'a Solution> {
-    let held = |key: Option<(u128, Ctx)>| doc.solved.get(&key?.0).and_then(|v| v.downcast_ref::<(f64, Solution)>()).filter(|(tol, _)| *tol <= setup.tol).map(|(_, sol)| sol);
+/// A held solve at this setup's tolerance or tighter: its own, or its `both_ways` twin, which holds all its own does.
+fn solved<'a>(doc: &'a lang::Doc, setup: SetupRef<'_>, ctx: &Ctx) -> Option<&'a Kept> {
+    let held = |key: Option<(u128, Ctx)>| doc.solved.get(&key?.0).and_then(|v| v.downcast_ref::<Kept>()).filter(|k| k.tol <= setup.tol());
     held(setup.key(ctx)).or_else(|| held(setup.key_both_ways(ctx)))
 }
 
-/// Solve a setup, cached on disk by its key (`Setup::key`) where it has
-/// one. A failed solve is not a result to serve again (a looser tolerance
-/// might reach it).
-pub fn solve_cached(setup: &Setup, ctx: &Ctx) -> Result<Solution, String> {
+/// Solve a setup, cached on disk by `Setup::key` where it has one.
+pub fn solve_cached<'a>(setup: impl Into<SetupRef<'a>>, ctx: &Ctx) -> Result<Solution, String> {
     solve_cached_checked(setup, ctx).map_err(|e| e.to_string())
 }
 
-fn solve_cached_checked(setup: &Setup, ctx: &Ctx) -> Result<Solution, SolveError> {
-    let tol = setup.tol;
-    let key = setup.key(ctx);
-    if let Some((k, _)) = key
-        && let Some(Cached { tol: ctol, solution: mut sol }) = cache::load::<Cached>("studies", k)
-        && ctol <= tol
-    {
-        sol.report.cached = true;
-        cache::served();
-        return Ok(sol);
-    }
-    // In the context the key projects: what it leaves out is not read.
-    let at = key.as_ref().map_or(ctx, |(_, at)| at);
-    let sol = solve_checked(setup, at)?;
-    cache::computed();
-    if let Some((k, _)) = key
-        && sol.report.failure.is_none()
-    {
-        cache::store("studies", k, &Cached { tol, solution: sol.clone() });
-    }
-    Ok(sol)
-}
-
-/// Puts the study's support and load names on a solve's report, by
-/// ordinal: a solve is keyed by content, not names, so a cached one
-/// carries those of the study that first solved it.
+/// A solve is keyed by content, not names, so a cached report carries the
+/// first solver's names: rename by ordinal.
 fn name_report(r: &mut Report, st: &Study) {
-    let body = r.applied.len().saturating_sub(st.loads.len()); // gravity's total comes first
-    r.applied[body..].iter_mut().zip(&st.loads).for_each(|(e, l)| e.0.clone_from(&l.name));
-    r.reactions.iter_mut().zip(&st.fixes).for_each(|(e, f)| e.0.clone_from(&f.name));
-    let freed = st.fixes.iter().filter(|f| !f.free.is_empty());
-    r.free_motions.iter_mut().zip(freed).for_each(|(e, f)| e.0.clone_from(&f.name));
+    let loads: Vec<&str> = st.loads.iter().map(|l| l.name.as_str()).collect();
+    let fixes: Vec<&str> = st.fixes.iter().map(|f| f.name.as_str()).collect();
+    r.name(&loads, &fixes);
 }
 
-/// The fields a study depends on: shape, material, regions, time-varying
-/// loads.
+/// The fields a study depends on.
 pub fn study_inputs(doc: &lang::Doc, name: &str) -> Vec<u32> {
     use forms::Region;
     let Some(st) = doc.form::<Study>(name) else { return Vec::new() };
@@ -166,6 +156,7 @@ pub fn study_inputs(doc: &lang::Doc, name: &str) -> Vec<u32> {
             nodes.push(*f);
         }
     }
+    nodes.extend(st.refinements.iter().map(|&(f, _)| f));
     nodes.extend(st.fixes.iter().flat_map(|f| f.value).filter(|&v| doc.g.as_const(v).is_none()));
     nodes.extend(st.loads.iter().flat_map(|l| l.vector_t.iter().flatten()));
     nodes.extend(st.loads.iter().flat_map(|l| l.from_model.iter().flatten()));
@@ -173,59 +164,48 @@ pub fn study_inputs(doc: &lang::Doc, name: &str) -> Vec<u32> {
     nodes
 }
 
-/// A cached study result: the tolerance it was solved to, and the solution.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Cached {
-    tol: f64,
-    solution: Solution,
-}
-
-/// Build a solver setup from a `(study ...)` in a document.
-/// Units in the IR: mm, N, MPa; density kg/m^3 with gravity m/s^2;
-/// conductivity W/(m K), power W. Returns the setup, the study's physics,
-/// and its yield strength (if any).
-pub fn study_setup(doc: &mut lang::Doc, ctx: &Ctx, name: &str, res: Option<f64>, tol: f64) -> Result<(Setup, StudyPhysics, Option<u32>), InkError> {
+/// Build a solver setup from a `(study ...)`, with its physics and yield strength.
+/// IR units: mm, N, MPa; density kg/m^3, gravity m/s^2; conductivity W/(m K), power W.
+pub fn study_setup(doc: &mut lang::Doc, ctx: &Ctx, name: &str, res: Option<f64>, tol: f64) -> Result<(RefinedSetup, StudyPhysics, Option<u32>), InkError> {
     let st = doc.pick::<Study>("study", Some(name))?;
     let (shape, physics, res0, gravity, margin, modes, transient) = (st.shape, st.physics, st.res, st.gravity, st.support_margin, st.modes, st.transient);
-    let fixes: Vec<(String, forms::Region, [bool; 3], [u32; 3], Option<f64>, bool, Vec<Motion>, bool, Boundary)> =
-        st.fixes.iter().map(|f| (f.name.clone(), f.region.clone(), f.dofs, f.value, f.film, f.normal, f.free.clone(), f.rigid, f.boundary)).collect();
-    let loads: Vec<(String, forms::Region, [f64; 3], Option<[u32; 3]>, Option<u32>, Option<[f64; 3]>)> =
-        st.loads.iter().map(|l| (l.name.clone(), l.region.clone(), l.vector, l.vector_t, l.pressure, l.torque)).collect();
-    // What a load reads of the model, at the moment it is run in (`ModelView::at_worst`): its force, or its torque.
-    let modelled: Vec<Option<[f64; 3]>> = st.loads.iter().map(|l| l.from_model.map(|nodes| nodes.map(|n| doc.scalar(n, ctx)))).collect();
-    if let Some(l) = st.loads.iter().zip(&modelled).find(|(_, m)| m.is_some_and(|m| m.iter().any(|x| !x.is_finite()))).map(|(l, _)| &l.name) {
+    let fixes = st.fixes.clone();
+    let mut loads = st.loads.clone();
+    let refinements = st.refinements.clone();
+    let modelled: Vec<Option<[f64; 3]>> = loads.iter().map(|l| l.from_model.map(|nodes| nodes.map(|n| doc.scalar(n, ctx)))).collect();
+    if let Some(l) = loads.iter().zip(&modelled).find(|(_, m)| m.is_some_and(|m| m.iter().any(|x| !x.is_finite()))).map(|(l, _)| &l.name) {
         return Err(InkError::msg(format!(
             "study '{name}': load '{l}' reads what the model works out, and has no value here: a study that reads it is asked through `ink require` or `ink solve`, which run it at the motion's worst moment"
         )));
     }
-    let loads: Vec<_> = loads
-        .into_iter()
-        .zip(modelled)
-        .map(|((n, r, v, vt, pr, tq), m)| match (m, tq) {
-            (Some(m), Some(_)) => (n, r, v, vt, pr, Some(m)),
-            (Some(m), None) => (n, r, m, vt, pr, tq),
-            (None, _) => (n, r, v, vt, pr, tq),
-        })
-        .collect();
+    for (l, m) in loads.iter_mut().zip(modelled) {
+        if let Some(m) = m {
+            if l.torque.is_some() {
+                l.torque = Some(m);
+            } else {
+                l.vector = m;
+            }
+        }
+    }
     st.check_load_clock(doc, ctx)?;
-    // All of the shape is solved, so all of it must be in reach: one not proven bounded has material the
-    // window may leave out (a solid no fix holds, off beyond it), and its study would answer for the rest.
+    let target = format!("study '{name}'");
     let (bounded, reach) = doc.clip_reach(shape, ctx);
+    reach.check_stopped(&target)?;
     if !reach.whole {
         return Err(InkError::msg(format!(
             "study '{name}': its shape is unbounded or not proven bounded (a half-space, an unclipped lattice, or a field whose bounds do not close far away), so the part it would solve is \
              only what lies in the window: intersect it with a containing shape first, e.g. (max (box 40 40 40) f)"
         )));
     }
-    let (lo, hi, _) = query::bounds(&Arc::new(Tape::new(&doc.g, bounded)), ctx, reach.lo, reach.hi).ok_or_else(|| InkError::msg(format!("study '{name}': shape is empty")))?;
+    let (lo, hi, _) = query::bounds_with_limit(&Arc::new(Tape::new(&doc.g, bounded)), ctx, reach.lo, reach.hi, Limit::current())
+        .map_err(|_| InkError::bounds_stopped(&target))?
+        .ok_or_else(|| InkError::msg(format!("study '{name}': shape is empty")))?;
     let pressure_grid = res0.unwrap_or(query::max_extent(lo, hi) / 100.0);
     let h = res.unwrap_or(pressure_grid);
-    let pad = 2.0 * if loads.iter().any(|l| l.4.is_some()) { pressure_grid } else { h };
+    let pad = 2.0 * if loads.iter().any(|l| l.pressure.is_some()) { pressure_grid } else { h };
     let clipped = doc.clip(bounded, [lo[0] - pad, lo[1] - pad, lo[2] - pad], [hi[0] + pad, hi[1] + pad, hi[2] + pad]);
-    // The solver reads names only through a face region's provenance on the
-    // shape: every other field it is given without them, so a field a def
-    // names is the one written in place (`Setup::key` keys them alike).
-    let faces = fixes.iter().map(|f| &f.1).chain(loads.iter().map(|l| &l.1)).any(|r| matches!(r, forms::Region::Face { .. }));
+    // Untagged so a def-named field keys as its inlined twin; only face regions need the tags.
+    let faces = fixes.iter().map(|f| &f.region).chain(loads.iter().map(|l| &l.region)).any(|r| matches!(r, forms::Region::Face { .. }));
     let tape = |d: &mut lang::Doc, f: u32| {
         let f = d.g.untagged(f);
         Arc::new(Tape::new(&d.g, f))
@@ -245,7 +225,6 @@ pub fn study_setup(doc: &mut lang::Doc, ctx: &Ctx, name: &str, res: Option<f64>,
         },
     };
     let (sim_physics, coef, ys) = match physics {
-        // A constant nu is the physics' own; a field is sampled per cell.
         StudyPhysics::Elastic { e, nu, yield_strength, .. } => (Physics::Elastic { nu: doc.g.as_const(nu).unwrap_or(0.3) }, e, yield_strength),
         StudyPhysics::Heat { k, .. } => {
             let scale = doc.g.constant(1e-3); // W/(m K) -> W/(mm K)
@@ -270,30 +249,30 @@ pub fn study_setup(doc: &mut lang::Doc, ctx: &Ctx, name: &str, res: Option<f64>,
         body,
         fixes: fixes
             .iter()
-            .map(|(n, r, d, v, film, normal, free, rigid, boundary)| Fix {
-                name: n.clone(),
-                region: region_sel(doc, r),
-                dofs: *d,
-                value: v.map(|f| match doc.g.as_const(f) {
+            .map(|f| Fix {
+                name: f.name.clone(),
+                region: region_sel(doc, &f.region),
+                dofs: f.dofs,
+                value: f.value.map(|v| match doc.g.as_const(v) {
                     Some(x) => Held::Number(x),
-                    None => Held::Field(tape(doc, f)),
+                    None => Held::Field(tape(doc, v)),
                 }),
-                film: film.map(|h| h * 1e-6),
-                boundary: *boundary,
-                normal: *normal,
-                free: free.clone(),
-                rigid: *rigid,
+                film: f.film.map(|h| h * 1e-6),
+                boundary: f.boundary,
+                normal: f.normal,
+                free: f.free.clone(),
+                rigid: f.rigid,
             })
             .collect(),
         loads: loads
             .iter()
-            .map(|(n, r, v, vt, pr, tq)| Load {
-                name: n.clone(),
-                region: region_sel(doc, r),
-                total: *v,
-                total_t: vt.map(|c| c.map(|f| tape(doc, f))),
-                pressure: pr.map(|f| tape(doc, f)),
-                torque: *tq,
+            .map(|l| Load {
+                name: l.name.clone(),
+                region: region_sel(doc, &l.region),
+                total: l.vector,
+                total_t: l.vector_t.map(|c| c.map(|f| tape(doc, f))),
+                pressure: l.pressure.map(|f| tape(doc, f)),
+                torque: l.torque,
             })
             .collect(),
         lo,
@@ -311,21 +290,14 @@ pub fn study_setup(doc: &mut lang::Doc, ctx: &Ctx, name: &str, res: Option<f64>,
         split_as: None,
         both_ways: false,
     };
-    Ok((setup, physics, ys))
+    let refinements = refinements.into_iter().map(|(f, res)| Refinement { region: tape(doc, f), res }).collect();
+    Ok((setup.with_refinements(refinements), physics, ys))
 }
 
-/// A region's field with each piece of its maxes and mins (a corner's
-/// faces, a box's sides, a bore) at the scale of a distance, so its faces
-/// are traced by which is nearest, not by which field is largest (a face
-/// written a thousand times itself went untraced where it was the nearer,
-/// and a hold's corner moved 0.137 for 0.103; a bore's field a thousandth
-/// of itself, 0.0419 for 0.0311). Each piece is divided by a positive
-/// constant, so the region and what its bounds prove are the same: a flat
-/// piece by its gradient's size, a curved one by its gradient's size where
-/// it reads nearest its zero among points across the study's box `span`
-/// (a distance times any constant, that constant; an ellipsoid times its
-/// least axis, near one). Its gradient's size as a field would loosen its
-/// bounds; a piece whose gradient is nowhere read is left as it is.
+/// Each max/min piece of a region rescaled to a distance by a positive constant (flat: its
+/// gradient's size; curved: `curved_scale`), so faces are traced by nearness, not by which field
+/// is largest. Unscaled, a face written 1000x itself went untraced and a hold's corner moved 0.137
+/// for 0.103. A constant, not the gradient as a field, keeps the region's bounds as tight.
 fn pieces_as_distances(d: &mut lang::Doc, ctx: &Ctx, f: u32, span: (V3, V3)) -> u32 {
     use graph::{BinOp, Node, Var};
     let piece = |d: &mut lang::Doc, f: u32| -> u32 {
@@ -343,8 +315,6 @@ fn pieces_as_distances(d: &mut lang::Doc, ctx: &Ctx, f: u32, span: (V3, V3)) -> 
             Some(g) => size([g[0], g[1], g[2]]),
             None => curved_scale(&Tape::new(&d.g, f), ctx, span),
         };
-        // (Not the model's number, so not noted as one out of range; and
-        // over the least normal, so its quotient's gradient stays finite.)
         if n >= f64::MIN_POSITIVE && n.is_finite() && n != 1.0 {
             let n = d.g.own(n);
             d.g.bin(BinOp::Div, f, n)
@@ -361,11 +331,8 @@ fn pieces_as_distances(d: &mut lang::Doc, ctx: &Ctx, f: u32, span: (V3, V3)) -> 
     }
 }
 
-/// A curved field's gradient's size where it reads nearest its zero, by
-/// its value over that size, among 9^3 points across `span` (0 where no
-/// point has a gradient: a constant, or one read only where it has none).
-/// Within a millionth of one it is one: a distance written plainly is left
-/// as it is to the last digit.
+/// A curved field's gradient size where |value / gradient| is least among 9^3 points across
+/// `span`; 0 where none has a gradient, 1 within 1e-6 of it so a plain distance stays exact.
 fn curved_scale(tape: &Tape, ctx: &Ctx, (lo, hi): (V3, V3)) -> f64 {
     const N: usize = 9;
     let pts: Vec<V3> = (0..N * N * N).map(|i| std::array::from_fn(|a| lo[a] + (hi[a] - lo[a]) * (([i % N, i / N % N, i / (N * N)][a]) as f64 + 0.5) / N as f64)).collect();
@@ -381,8 +348,7 @@ fn curved_scale(tape: &Tape, ctx: &Ctx, (lo, hi): (V3, V3)) -> f64 {
     }
 }
 
-/// A gradient's size, read over its largest part so that neither its
-/// squares' overflow (past 1e154) nor their underflow (under 1e-154) loses it.
+/// A gradient's norm, scaled by its largest part so squares neither overflow nor underflow.
 fn size(g: V3) -> f64 {
     let m = g.iter().fold(0.0f64, |m, x| m.max(x.abs()));
     if m == 0.0 || !m.is_finite() { m } else { m * g.iter().map(|x| (x / m).powi(2)).sum::<f64>().sqrt() }
@@ -392,10 +358,6 @@ fn size(g: V3) -> f64 {
 mod tests {
     use super::*;
 
-    /// A curved piece's scale is its gradient's size near its zero: a
-    /// distance times a constant reads that constant, a distance written
-    /// plainly one exactly, and a piece with a gradient nowhere it is read
-    /// none (left as it is).
     #[test]
     fn a_curved_pieces_scale_is_its_gradients_size_near_its_zero() {
         static REGISTRY: ink_lang::Registry = ink_lang::Registry::new(&[&crate::Sim]);
@@ -420,4 +382,77 @@ mod tests {
         }
         assert_eq!(size([0.0; 3]), 0.0);
     }
+
+    #[test]
+    fn sim_checks_solve_options_directly_through_registry() {
+        static REGISTRY: ink_lang::Registry = ink_lang::Registry::new(&[&crate::Sim]);
+        let args = |xs: &[&str]| ink_lang::command::Args::parse(&xs.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        for (k, v) in [("points", "[[0,0,0]]"), ("render", "stress.png"), ("size", "512"), ("keys", "von_mises_mpa")] {
+            let err = REGISTRY.check_command(&args(&["solve", "missing.ink", "--setup", &format!("--{k}"), v])).unwrap_err();
+            assert!(err.message.contains(&format!("--setup does not combine with --{k}")), "{}", err.message);
+        }
+        for (k, v) in [("points", "[[0,0,0]]"), ("render", "stress.png")] {
+            let err = REGISTRY.check_command(&args(&["solve", "missing.ink", "--plain", &format!("--{k}"), v])).unwrap_err();
+            assert!(err.message.contains("--plain does not combine with --points or --render"), "{}", err.message);
+        }
+        REGISTRY.check_command(&args(&["solve", "missing.ink", "--setup", "--plain"])).unwrap();
+        REGISTRY.check_command(&args(&["check", "missing.ink", "--setup", "--points", "[[0,0,0]]"])).unwrap();
+    }
+
+    #[test]
+    fn a_tighter_stored_solve_is_kept_at_its_own_tolerance() {
+        let dir = std::env::temp_dir().join(format!("ink-sim-kept-tol-{}", std::process::id()));
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::kept_at_the_stored_solves_tolerance", "--ignored"])
+            .env("XDG_CACHE_HOME", &dir)
+            .env_remove("INK_NO_CACHE")
+            .output()
+            .unwrap();
+        _ = std::fs::remove_dir_all(&dir);
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    #[ignore = "run by a_tighter_stored_solve_is_kept_at_its_own_tolerance, in a cache of its own"]
+    fn kept_at_the_stored_solves_tolerance() {
+        static REGISTRY: ink_lang::Registry = ink_lang::Registry::new(&[&crate::Sim]);
+        let src = "(import \"std\")
+(study press
+  (shape (move (box 40 10 10) 20 0 0))
+  (elastic (material aluminum-6061))
+  (fix wall (- x 1))
+  (load push (force 0 0 -100N) (region (- 39 x)))
+  (res 2))";
+        let load = || ink_lang::Doc::load_str_in(&REGISTRY, src, "kept-tol", std::path::Path::new("."), &[]).unwrap();
+        let tol = ink_lang::RunOpts::default().tol;
+        let tight = tol / 10.0;
+        // A solve at a tighter tolerance stored on disk, as an earlier run would leave it.
+        let mut doc = load();
+        let ctx = doc.ctx(&[], 0.0).unwrap();
+        let (setup, _, _) = study_setup(&mut doc, &ctx, "press", None, tight).unwrap();
+        assert!(solve_cached_checked(&setup, &ctx).unwrap().report.settled());
+        // A fresh document asks at the default tolerance: the tighter stored solve serves it.
+        let mut doc = load();
+        let (sol, _, _) = run_study(&mut doc, &ctx, "press", None, tol).unwrap();
+        assert!(sol.report.cached);
+        let (setup, _, _) = study_setup(&mut doc, &ctx, "press", None, tol).unwrap();
+        assert_eq!(solved(&doc, (&setup).into(), &ctx).map(|k| k.tol), Some(tight), "kept at the tolerance it was solved to");
+        // So a setup at the default tolerance is not answered with its reactions: they balance the
+        // loads as the tighter tolerance integrates them.
+        let (_, _, _, reacted) = set_up_study(&mut doc, &ctx, "press", None).unwrap();
+        assert!(reacted.is_none(), "a tighter solve's reactions answered a setup at another tolerance");
+        // Solved at the default tolerance itself (nothing tighter stored), its reactions answer it.
+        let cache = std::path::PathBuf::from(std::env::var_os("XDG_CACHE_HOME").unwrap()).join("ink");
+        for kind in ["studies", "solved-reports"] {
+            std::fs::remove_dir_all(cache.join(kind)).unwrap();
+        }
+        let mut doc = load();
+        assert!(!run_study(&mut doc, &ctx, "press", None, tol).unwrap().0.report.cached);
+        let (_, _, _, reacted) = set_up_study(&mut doc, &ctx, "press", None).unwrap();
+        assert!(reacted.is_some_and(|r| r.reactions.len() == 1));
+    }
 }
+
+// `code()` (build.rs), last so it hashes the rest of the crate.
+include!(concat!(env!("OUT_DIR"), "/code.rs"));

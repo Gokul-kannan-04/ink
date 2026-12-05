@@ -1,6 +1,3 @@
-//! Top-level forms: each form of a file (`param`, `def`, `fn`, `body`,
-//! `assembly`, `assert`, a package's), run as it is reached.
-
 use super::*;
 
 impl Doc {
@@ -8,7 +5,6 @@ impl Doc {
         let items = form.list().ok_or_else(|| self.err(form, format!("top-level forms must be lists: one of {}", self.registry.top_forms())))?;
         let head = items.first().and_then(|h| h.sym()).ok_or_else(|| self.err(form, "expected a form name"))?;
         let args = &items[1..];
-        // Any form but a claim may define what shape-of reads.
         if head != "require" {
             self.shape_of.clear();
         }
@@ -16,10 +12,6 @@ impl Doc {
             "import" => {
                 let usage = "usage: (import \"std\"), (import \"path.ink\") or (import \"path.ink\" as ns): with a namespace \
                              its names read ns.name; then (name value [(tol lo hi)]) ... sets the file's params";
-                // A plain import inside a namespaced file joins its namespace,
-                // so a part's family stays out of the importer's names.
-                // `as`: the namespace its names read under here (`as`), and
-                // under in the document (`ns`: this file's, then it).
                 let (target, ns, as_, values) = match args {
                     [t, a, n, values @ ..] if a.sym() == Some("as") => {
                         let at = n;
@@ -42,13 +34,7 @@ impl Doc {
                 } else {
                     let given = self.import_values(values, usage)?;
                     let (path, absent) = import_path(base, p);
-                    // Each path looked for and not there rests on its
-                    // directory's index too: a member of its name there
-                    // would be read instead (family::member_of).
                     self.files_read.extend(absent.into_iter().flat_map(|f| [index_read(&f.with_file_name(family::INDEX)), (f, None)]));
-                    // A family's member (family::member_of): its family's
-                    // file, run as it, named by its own path (canonical: its
-                    // directory's real path, then its name).
                     let member = family::member_of(&path).map_err(|e| {
                         self.files_read.extend([(path.clone(), None), index_read(&path.with_file_name(family::INDEX))]);
                         self.err(target, e)
@@ -67,7 +53,6 @@ impl Doc {
                     let dir = path.parent().unwrap_or(base);
                     let (i, first) = if let Some((i, first)) = self.imported.get(&key).cloned() {
                         let previous = &self.files[i].dir;
-                        // A relative filename in the current directory has an empty parent.
                         let real_dir = |d: &Path| if d.as_os_str().is_empty() { Path::new(".") } else { d }.canonicalize();
                         if dir != previous && real_dir(dir).ok().zip(real_dir(previous).ok()).is_none_or(|(a, b)| a != b) {
                             return Err(self.err_hint(
@@ -99,13 +84,9 @@ impl Doc {
                         self.imported.insert(key, (i, format!("{}:{}", self.file, form.line)));
                         (i, None)
                     };
-                    // Stopped at a case its text param refuses (Doc::refused):
-                    // the file is read only so far, so no more is asked of it.
                     if !self.refused.is_empty() {
                         return Ok(());
                     }
-                    // The file sees the names of what it imports (Scope),
-                    // under its namespace here (`as`).
                     for (v, at) in &given {
                         self.import_sets(i, v, at, p, first.as_deref())?;
                     }
@@ -186,22 +167,11 @@ impl Doc {
                         exacts.extend(self.g.real_value(f).and_then(|r| r.ratio).map(|r| (x.to_bits(), r)));
                         vs.push(Given { unit, ..Given::from(x) });
                     }
-                    self.take_case(&n, &vs, form)?;
-                    self.cases.push((n.clone(), vs));
+                    self.param_cases(&n, vs, form)?;
                 }
-                // Its import's value (ImportValue), in the quantity written
-                // here, else in its own.
                 if let Some(g) = self.files[self.scope.file as usize].given.iter().find(|g| g.name == w).cloned() {
                     if g.text.is_some() {
-                        return Err(InkError {
-                            message: format!("{}'s {w} is a number param, but this import gives it text", self.file),
-                            file: g.file.to_string(),
-                            line: g.line,
-                            col: 0,
-                            hint: None,
-                            called_from: Vec::new(),
-                            open: None,
-                        });
+                        return Err(g.error(format!("{}'s {w} is a number param, but this import gives it text", self.file), g.line, 0));
                     }
                     if let Some(s) = said.as_ref().or(g.said.as_ref()) {
                         g.fits(s.unit.quantity, &format!("{}'s {w}", self.file))?;
@@ -232,9 +202,7 @@ impl Doc {
                 let p = Param { name: n, default: v, tol };
                 if let Some(w) = p.outside_band() {
                     let w = format!("{}:{}: {w}", self.file, form.line);
-                    if !self.load_warnings.contains(&w) {
-                        self.load_warnings.push(w);
-                    }
+                    self.warn_once(w);
                 }
                 self.add_param(p);
             }
@@ -254,10 +222,7 @@ impl Doc {
                 let n = self.name_of(name)?;
                 self.check_new_value_name(name, &n)?;
                 let (w, n) = (n.clone(), self.public(&n));
-                // Its member: the one it is run as (its path's); else, run as
-                // itself, its table's first.
                 let (record, member) = match self.files[me].member.clone() {
-                    // the load noted what it rests on (Doc::member_read)
                     Some(m) => (m.record, m.name),
                     None => {
                         let index = self.dir().join(family::INDEX);
@@ -289,7 +254,6 @@ impl Doc {
                 let v = self.json_value(&Data::new(record)).map_err(|m| self.err(name, m))?;
                 self.defined(&w, name.line, BoundName::Def(self.defs.len()));
                 self.defs.push((n, v));
-                // The member's own name, where the file asks for it: what it would be called as a file of its own.
                 if let Some(its_name) = its_name {
                     let n = self.name_of(its_name)?;
                     self.check_new_value_name(its_name, &n)?;
@@ -308,8 +272,6 @@ impl Doc {
                 let (w, n) = (n.clone(), self.public(&n));
                 let made = self.ranged.len();
                 let mut v = self.eval(e, &mut Vec::new())?;
-                // A (ranged lo hi) the def makes and is takes its name, the
-                // one --param reaches it by (Doc::ranged_named).
                 if let Some((k, _)) = self.ranged_of(&v).filter(|r| self.ranged[made..].contains(r)) {
                     self.params[k].name = n.clone();
                     self.g.name_param(k as u32, &n);
@@ -320,10 +282,6 @@ impl Doc {
                         v = Value::Field(f, said);
                     }
                 }
-                // Every def of a spatial field names a construction: its surface
-                // points report this name (see eval::provenance), which under
-                // a namespace differs by it. Constants stay
-                // untagged so they keep folding.
                 if let Value::Field(f, said) = &v
                     && self.g.depends_on(*f, |x| matches!(x, Var::X | Var::Y | Var::Z))
                 {
@@ -346,7 +304,6 @@ impl Doc {
             }
             "body" => self.top_def(form, args, true)?,
             "assembly" => self.top_def(form, args, false)?,
-            // The word before 0.2: the same form under `require`.
             "assert" => {
                 let rest: Vec<String> = args.iter().map(|a| a.to_string()).collect();
                 return Err(self.err_hint(form, "`assert` is now `require`", Some(format!("write (require {}): the form is the same, only the word changed", rest.join(" ")))));
@@ -372,14 +329,13 @@ impl Doc {
                         let within = self.path_of(path)?;
                         self.items(&within).map_err(|m| self.err(path, m))?;
                         for clause in left {
-                            let Some([head, parts @ ..]) = clause.list().filter(|l| l.first().and_then(|h| h.sym()) == Some("excluding") && l.len() > 1) else {
+                            let Some(("excluding", parts @ [_, ..])) = clause.head_args() else {
                                 return Err(self.err_hint(
                                     clause,
                                     "a requirement of ratings takes (excluding P ...), the parts under PATH left out on purpose",
                                     Some(usage.into()),
                                 ));
                             };
-                            let _ = head;
                             for part in parts {
                                 let left = self.path_of(part)?;
                                 self.items(&left).map_err(|m| self.err(part, m))?;
@@ -391,7 +347,6 @@ impl Doc {
                         }
                         Some(within)
                     }
-                    // A claim: stated as an assert of this name states it, and answered by what answers that.
                     _ => {
                         self.state_claim(form, name, asked, options)?;
                         None
@@ -410,9 +365,6 @@ impl Doc {
                 if !(a < b && a.is_finite() && b.is_finite()) {
                     return Err(self.err_hint(form, "a time span needs finite A < B", Some(usage.into())));
                 }
-                // The file's motion, which its own claims and assemblies are
-                // checked over, in an importer too (span_of); the run file's
-                // is the default of what it states.
                 if self.import_depth == 0 {
                     self.t_span = Some((a, b));
                 }
@@ -420,10 +372,12 @@ impl Doc {
             }
             other => {
                 if let Some((package, head)) = self.registry.package(other) {
-                    return self.top_ext(package, head, form, args);
+                    let mut r = Reader::new(self);
+                    let f = package.read(&mut r, form, head, args)?;
+                    let reads = r.into_reads();
+                    return self.keep_form(package.name(), head, form, f, reads);
                 }
                 let all = self.registry.top_forms();
-                // A form of 0.1 that left with the constraint solver.
                 if matches!(other, "solve" | "optimize") {
                     let hint = format!(
                         "({other} ...) left in 0.2: the constraint solver and optimiser return as a package. Until then give the value as a param and state what it must meet as a (require ...)"
@@ -436,27 +390,24 @@ impl Doc {
         Ok(())
     }
 
-    /// A load at a combination of declared cases: param `n`'s override,
-    /// where it names one of its cases by place (Given::case), takes that
-    /// case's value here, `vs` (its expressions' values, read with every
-    /// param before it set).
-    fn take_case(&mut self, n: &str, vs: &[Given], form: &Sexp) -> R<()> {
+    fn param_cases(&mut self, n: &str, vs: Vec<Given>, form: &Sexp) -> R<()> {
         if let Some((_, g)) = self.overrides.iter_mut().find(|(k, _)| k == n)
             && let Some(k) = g.case
         {
-            let v = vs.get(k).ok_or_else(|| InkError::msg(format!("{n} has {} cases, not a case {}", vs.len(), k + 1)));
-            let v = v.map_err(|e| InkError { file: self.file.to_string(), line: form.line, col: form.col, ..e })?;
+            let v = vs.get(k).ok_or_else(|| InkError {
+                file: self.file.to_string(),
+                line: form.line,
+                col: form.col,
+                ..InkError::msg(format!("{n} has {} cases, not a case {}", vs.len(), k + 1))
+            })?;
             *g = Given { case: Some(k), ..v.clone() };
         }
+        self.cases.push((n.to_owned(), vs));
         Ok(())
     }
 
-    /// `(param name "Ada" [(chars S)] [(len lo hi)])`: a text param named
-    /// `n` (written `name`), its default `text`. Its value (the default,
-    /// an import's, `--param`'s), checked against what it allows, is bound
-    /// as a def is.
     fn text_param(&mut self, form: &Sexp, name: &Sexp, n: String, text: String, opts: &[Sexp], usage: &str) -> R<()> {
-        let (mut chars, mut len, mut cases) = (None, None, None::<Vec<(String, Sexp)>>);
+        let (mut chars, mut len, mut cases) = (None, None, None);
         for o in opts {
             match o.list() {
                 Some([h, v]) if h.sym() == Some("chars") => match self.eval(v, &mut Vec::new())? {
@@ -476,7 +427,7 @@ impl Doc {
                     let mut c = Vec::new();
                     for v in vs {
                         match self.eval(v, &mut Vec::new())? {
-                            Value::Str(t) => c.push((t, v.clone())),
+                            Value::Str(t) => c.push(Given::text(&t)),
                             other => return Err(self.err_hint(v, format!("a text param's case is a text, not a {}", other.kind()), Some(usage.into()))),
                         }
                     }
@@ -488,25 +439,16 @@ impl Doc {
         }
         let (w, n) = (n.clone(), self.public(&n));
         let mut p = TextParam { name: n.clone(), default: text.clone(), value: text, chars, len, set_at: None };
-        // A load at a combination of declared cases (ink require's, every
-        // override a case) records the param's refusal of the text it
-        // takes, whoever gave it (its default too: another param's case
-        // may set its len), and goes on: that combination is not asked.
         let at_case = self.overrides.iter().any(|(_, g)| g.case.is_some());
         if !at_case && let Some(m) = p.refused(&p.default, &format!("{}'s default", n)) {
             return Err(self.err(form, m));
         }
-        // Whether a case is a text the param allows is decided at each
-        // combination ink require asks it in, every param set (another's
-        // case may set its len): `refused`.
         if let Some(c) = cases {
-            let vs: Vec<Given> = c.iter().map(|(t, _)| Given::text(t)).collect();
-            self.take_case(&n, &vs, form)?;
-            self.cases.push((n.clone(), vs));
+            self.param_cases(&n, c, form)?;
         }
         if let Some(g) = self.files[self.scope.file as usize].given.iter().find(|g| g.name == w).cloned() {
             let at = format!("{}:{}", g.file, g.line);
-            let bad = |m: String| InkError { message: m, file: g.file.to_string(), line: g.line, col: 0, hint: None, called_from: Vec::new(), open: None };
+            let bad = |m| g.error(m, g.line, 0);
             let Some(t) = g.text.as_deref() else { return Err(bad(format!("{}'s {w} is a text param: give it text, ({w} \"...\")", self.file))) };
             if !at_case && let Some(m) = p.refused(t, &format!("the import at {at}")) {
                 return Err(bad(m));
@@ -520,8 +462,6 @@ impl Doc {
                 _ => p.value = t,
             }
         }
-        // Refused at a combination: recorded, and the load stops here,
-        // before anything reads the text (run_forms).
         if at_case && let Some(r) = p.refuses(&p.value) {
             self.refused.push((p.clone(), p.value.clone(), r));
             return Ok(());
@@ -532,10 +472,6 @@ impl Doc {
         Ok(())
     }
 
-    /// `(body HEAD clauses...)` or `(assembly HEAD clauses...)`: HEAD is
-    /// NAME, or `(NAME (P DEFAULT) ...)` for one taking arguments. Built
-    /// here with its defaults; an instance passing other values builds it
-    /// again (`instantiate`).
     fn top_def(&mut self, form: &Sexp, args: &[Sexp], body: bool) -> R<()> {
         let usage = if body {
             "usage: (body name (shape expr) (attr key value) (frame name F) ...), or with arguments (body (name (p default) ...) ...)"
@@ -572,9 +508,6 @@ impl Doc {
         Ok(())
     }
 
-    /// The values a definition's arguments take: those passed (as values,
-    /// and as written), then the defaults, each read in the definition's
-    /// file with the arguments before it.
     pub(super) fn def_args(&mut self, def: &ArgDef, name: &str, args: Vec<(Value, String)>, at: &Sexp) -> R<(Env, Vec<(String, String)>)> {
         if args.len() > def.params.len() {
             let ps: Vec<&str> = def.params.iter().map(|p| p.0.as_str()).collect();

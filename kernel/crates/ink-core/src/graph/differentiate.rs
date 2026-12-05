@@ -2,12 +2,9 @@ use super::{BinOp, Graph, Node, NodeId, UnOp, Var};
 use rustc_hash::FxHashMap as HashMap;
 
 impl Graph {
-    /// Derivative of min/max: the branch taken; at a tie, the mean of both,
-    /// da/2 + db/2 (as the evaluators do): halving each first, since the sum
-    /// of constant sides can overflow where their mean does not (the mean of
-    /// 1e308 and 1.5e308). One constant slope on both sides is that slope
-    /// where its halves are exact; below 2^-1021 they round (the mean of
-    /// 5e-324 and 5e-324 is 0), so it is the mean there too.
+    /// Halving each first: the sum of constant sides can overflow where their mean
+    /// does not (1e308 and 1.5e308). Below 2^-1021 the halves round (the mean of
+    /// 5e-324 and 5e-324 is 0).
     fn d_branch(&mut self, op: BinOp, a: NodeId, b: NodeId, da: NodeId, db: NodeId) -> NodeId {
         if da == db && self.as_const(da).is_some_and(|v| 0.5 * v + 0.5 * v == v) {
             return da;
@@ -22,9 +19,8 @@ impl Graph {
         self.select(c, lo, tie_or_hi)
     }
 
-    /// A derivative's term `l * r`, one of them a derivative: where that is the constant 0 (what does
-    /// not vary along the axis), the term is that 0, not a dropped value (`zero_of`): a slope of 0 is
-    /// exact, and reads nothing more than the derivative it came from.
+    /// Where the derivative is the constant 0 the term is that 0, not a dropped value
+    /// (`zero_of`): a slope of 0 is exact.
     fn d_mul(&mut self, l: NodeId, r: NodeId) -> NodeId {
         let zero = |g: &Self, n: NodeId, o: NodeId| g.as_const(n) == Some(0.0) && !g.hides(o);
         if zero(self, l, r) {
@@ -36,15 +32,8 @@ impl Graph {
         self.bin_real(BinOp::Mul, l, r)
     }
 
-    /// Symbolic derivative of `root` with respect to a variable, as a new
-    /// expression. min/max/abs/select differentiate the branch taken; a
-    /// sampled field's read, by the chain rule through its coordinates,
-    /// with the reads one axis further along its path (Node::Read: about
-    /// its source, unknown). Each op's derivative is written as the
-    /// evaluators compute it (eval::eval_grads, eval_dual): its partials,
-    /// from its operands' values (dbin, dun; a read's: the reads one axis
-    /// further), times its operands' derivatives, summed in order. So the
-    /// derivative's value is theirs, bit for bit, at every scale.
+    /// Each op's derivative is written as the evaluators compute it, summed in order,
+    /// so its value is theirs bit for bit.
     pub fn diff(&mut self, root: NodeId, var: Var) -> NodeId {
         let ids = self.reach(&[root], false, false);
         let mut d: HashMap<NodeId, NodeId> = HashMap::with_capacity_and_hasher(ids.len(), Default::default());
@@ -69,14 +58,12 @@ impl Graph {
                         match op {
                             UnOp::Neg => self.neg(da),
                             UnOp::Abs => {
-                                // At 0 the average of both sides: 0.
                                 let n = self.neg(da);
                                 let na = self.neg(a);
                                 let pos = self.select(na, da, zero);
                                 self.select(a, n, pos)
                             }
                             UnOp::Sqrt => {
-                                // (0.5 / sqrt a) da where a > 0, else 0.
                                 let half = self.constant(0.5);
                                 let s = self.un_real(UnOp::Sqrt, a);
                                 let f = self.bin_real(BinOp::Div, half, s);
@@ -112,10 +99,8 @@ impl Graph {
                                 self.d_mul(f, da)
                             }
                             UnOp::Floor => zero,
-                            // Linear: the same exact scaling of the
-                            // derivative, read as a real number where it is
-                            // constants and params (never folded into a
-                            // rounded coefficient).
+                            // Linear: an exact scaling, read as a real number, never folded into a rounded
+                            // coefficient.
                             UnOp::Rad | UnOp::Deg => {
                                 let r = self.real(da);
                                 self.un_real(op, r)
@@ -134,8 +119,7 @@ impl Graph {
                             self.bin_real(BinOp::Add, x, y)
                         }
                         BinOp::Div => {
-                            // (1 / b) da - ((a / b) / b) db (b^2 underflows to
-                            // 0 for tiny b; x / 0 = 0 at b = 0).
+                            // (1 / b) da - ((a / b) / b) db: b^2 underflows to 0 for tiny b.
                             let fa = self.bin_real(BinOp::Div, one, b);
                             let x = self.d_mul(fa, da);
                             let q = self.bin_real(BinOp::Div, a, b);
@@ -148,10 +132,8 @@ impl Graph {
                         }
                         BinOp::Min | BinOp::Max => self.d_branch(op, a, b, da, db),
                         BinOp::Emax => {
-                            // Both positive: (a / emax) da + (b / emax) db (dividing
-                            // first, as the evaluators do: a da can overflow), each
-                            // weight at most 1, as it is in real numbers (so bounds
-                            // of a slope through it see that); else as max.
+                            // Dividing first, as the evaluators do (a da can overflow): each weight at most
+                            // 1, as in real numbers.
                             let e = self.bin_real(BinOp::Emax, a, b);
                             let (ae, be) = (self.bin_real(BinOp::Div, a, e), self.bin_real(BinOp::Div, b, e));
                             let (ae, be) = (self.min(ae, one), self.min(be, one));
@@ -164,8 +146,6 @@ impl Graph {
                             self.select(nb, round, sharp)
                         }
                         BinOp::Atan2 => {
-                            // atan2(a, b): (b / r2) da + (-a / r2) db, with
-                            // r2 = a^2 + b^2 > 0.
                             let a2 = self.un_real(UnOp::Square, a);
                             let b2 = self.un_real(UnOp::Square, b);
                             let den = self.bin_real(BinOp::Add, a2, b2);
@@ -179,24 +159,21 @@ impl Graph {
                             self.select(nd, q, zero)
                         }
                         BinOp::Pow => {
-                            // Where a < 0 and b is not a whole number the value is
-                            // the constant 0: so is its derivative.
+                            // Where a < 0 and b is not a whole number the value is the constant 0: so is its
+                            // derivative.
                             let fl = self.un_real(UnOp::Floor, b);
                             let fr = self.bin_real(BinOp::Sub, b, fl);
                             let fr = self.un_real(UnOp::Abs, fr);
                             let nfr = self.neg(fr);
                             let zero_here = self.max(a, nfr);
                             if db == zero {
-                                // b a^(b-1) da
                                 let bm1 = self.bin_real(BinOp::Sub, b, one);
                                 let p = self.bin_real(BinOp::Pow, a, bm1);
                                 let t = self.bin_real(BinOp::Mul, b, p);
                                 let r = self.d_mul(t, da);
                                 self.select(zero_here, zero, r)
                             } else {
-                                // b a^(b-1) da + a^b ln(a) db, the second term
-                                // only where a > 0 (elsewhere a^b does not vary
-                                // smoothly with b), as the evaluators.
+                                // The ln term only where a > 0: elsewhere a^b does not vary smoothly with b.
                                 let bm1 = self.bin_real(BinOp::Sub, b, one);
                                 let p = self.bin_real(BinOp::Pow, a, bm1);
                                 let fa = self.bin_real(BinOp::Mul, b, p);
@@ -217,11 +194,8 @@ impl Graph {
                     self.select(c, da, db)
                 }
                 Node::Tag(_, a) | Node::Lipschitz(a, _, _) | Node::Deriv(a, _, _) | Node::Real(a) => d[&a],
-                // Frame, Within, and CornerReach carry no symbolic derivative:
-                // CornerReach is a condition-only corner predicate whose sign
-                // drives select in fillet-union / chamfer-union.
+                // CornerReach is a condition-only predicate whose sign drives a select.
                 Node::Frame(_) | Node::Within(..) | Node::CornerReach(..) => zero,
-                // The interpolant: chain rule through the coordinates.
                 Node::Grid(g, m, c) => {
                     let mut acc = zero;
                     for k in 0..3 {
@@ -236,10 +210,6 @@ impl Graph {
                     }
                     acc
                 }
-                // A read: chain rule through its coordinates, with the read
-                // one axis further along its path. The samples' derivative
-                // can simplify where the source's does not. Where the
-                // coordinates do not move with `var`, neither does the source.
                 Node::Read(g, path, _, at) => {
                     let Node::Frame(c) = self.nodes[at as usize] else { unreachable!("a read's coordinates are a frame") };
                     let mut acc = zero;
@@ -263,19 +233,16 @@ impl Graph {
         self.derivative_domain(d[&root], root, var)
     }
 
-    /// `diff`, and where `var` is x, y or z, marked as the derivative of
-    /// `root` (Node::Deriv), so ranges also hold it within root's gradient
-    /// bounds; where it is t and root reads t, marked so even where it is
-    /// constant, so a claim on a speed checks the motion for jumps. What
-    /// the language's `diff` and `grad` make.
+    /// Along t, marked even where constant, so a claim on a speed checks the motion
+    /// for jumps.
     pub fn derivative(&mut self, root: NodeId, var: Var) -> NodeId {
         let a = self.diff(root, var);
         let axis = match var {
             Var::X => 0,
             Var::Y => 1,
             Var::Z => 2,
-            // Through marks: a speed whose formula is constant still marks
-            // its own drive, so an acceleration checks both.
+            // A speed whose formula is constant still marks its own drive, so an
+            // acceleration checks both.
             Var::T if self.depends_on(root, |v| v == Var::T) => 3,
             _ => return a,
         };
@@ -285,22 +252,16 @@ impl Graph {
         self.intern(Node::Deriv(a, root, axis))
     }
 
-    /// `derivative` of `root` along t, marked as the speed of each of
-    /// `read` instead of root's: what reads root (a turn's sine and cosine
-    /// of its angle), each continuous where root jumps by what none of them
-    /// sees (a whole turn), so its speed is the formula's there.
     pub fn speed_read(&mut self, root: NodeId, read: &[NodeId]) -> NodeId {
         let a = self.diff(root, Var::T);
         if !self.depends_on(root, |v| v == Var::T) {
-            // The rate folds to zero, but evaluating the supplied reads
-            // can still require another drive to be defined.
+            // The rate folds to zero, but evaluating the reads can still require another
+            // drive to be defined.
             return read.iter().fold(a, |n, &f| self.with_reads_of(n, f));
         }
         self.mark_speed(a, read)
     }
 
-    /// Keep the drives whose continuity a time derivative requires, even
-    /// when its formula simplifies to a constant.
     pub fn mark_speed(&mut self, rate: NodeId, drives: &[NodeId]) -> NodeId {
         drives.iter().fold(rate, |m, &f| self.intern(Node::Deriv(m, f, 3)))
     }

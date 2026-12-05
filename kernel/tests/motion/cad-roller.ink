@@ -2,11 +2,10 @@
 ; (-50.4, 16.1), placed by a float turn), placed on its line by six digits
 ; that leave its axis 3e-4 mm off the line's and tilted about 5e-7 rad,
 ; spinning ten turns on an arm that swings 60 degrees past a post 0.5 mm
-; from it (at 30 degrees, 113 from the arm's axis). Its axis is a float
-; turn off its spin's, so no exact turn about its own axis places it, and
-; t ranged leaves the clear pairs undecided: held at the moments measured,
-; estimates. A post in its sweep fails. The same
-; roller 0.02 mm off, the same.
+; from it (at 30 degrees, 113 from the arm's axis). Its placement error
+; against an exact coaxial spin is certified and charged against accuracy,
+; so both clear pairs hold over t ranged. A post in its sweep fails. The
+; same roller 0.02 mm off, the same.
 (import "std")
 (t-span 0 1s)
 (body roller (shape (place (subtract (move (cylinder-z 12 30) -50.4 16.1 0) (move (cylinder-z 10 31) -50.4 16.1 0)) (at (rot 0.57735 0.57735 0.57735 120)))))
@@ -25,6 +24,6 @@
 (require clear (disjoint (shape-of root/s/l/tube) (shape-of root/clear)) (accuracy 0.1))
 (require hits (disjoint (shape-of root/s/l/tube) (shape-of root/hit)) (accuracy 0.1))
 (require far (disjoint (shape-of root/f/l/tube) (shape-of root/far-clear)) (accuracy 0.1))
-; expect-status: clear holds estimate
+; expect-status: clear holds
 ; expect-status: hits fails
-; expect-status: far holds estimate
+; expect-status: far holds

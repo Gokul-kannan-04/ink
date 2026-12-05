@@ -10,7 +10,6 @@ pub struct Mesh {
 }
 
 impl Mesh {
-    /// The sum of its triangles' areas.
     pub fn area(&self) -> f64 {
         self.tris.iter().map(|t| 0.5 * norm(normal(t.map(|i| self.verts[i as usize])))).sum()
     }
@@ -41,8 +40,6 @@ fn tri_terms(m: &Mesh, t: &[u32; 3]) -> (f64, f64) {
     (area, vol)
 }
 
-/// The root of `x` in a union-find forest of parent links, halving the
-/// path to it on the way.
 pub fn find(p: &mut [u32], mut x: u32) -> u32 {
     while p[x as usize] != x {
         p[x as usize] = p[p[x as usize] as usize];
@@ -72,7 +69,6 @@ pub fn analyze(m: &Mesh) -> Analysis {
         }
     }
 
-    // Union-find over vertices to split into connected shells.
     let mut parent: Vec<u32> = (0..m.verts.len() as u32).collect();
     for t in &m.tris {
         let r0 = find(&mut parent, t[0]);

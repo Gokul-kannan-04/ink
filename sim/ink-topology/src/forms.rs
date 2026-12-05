@@ -1,5 +1,4 @@
-//! `(topology ...)`: a study's shape as a design domain, its results (the
-//! density, and the optimized part as a shape) as fields.
+//! `(topology ...)`: results `density` and `solid` (the part, as a shape).
 
 use crate::eval::Ctx;
 use crate::graph::NodeId;
@@ -10,21 +9,18 @@ use ink_core::grid::{self, GridData};
 
 type R<T> = Result<T, InkError>;
 
-/// `(topology name (study s) ...)`: the stiffest layout of study `s`'s
-/// shape within a volume budget.
 pub struct TopologyDef {
     pub name: String,
-    /// The study it lays out: a static elastic one whose fixes hold still.
+    /// Static elastic, fixes held still.
     pub study: String,
     pub volume_fraction: f64,
     pub iterations: usize,
     /// Filter radius, mm (default 1.5 cells).
     pub filter: Option<f64>,
-    /// Material here stays solid.
+    /// Stays solid.
     pub keep: Option<NodeId>,
 }
 
-/// The topology package: `(topology ...)`.
 pub struct Topology;
 
 impl Package for Topology {
@@ -36,6 +32,10 @@ impl Package for Topology {
         &["topology"]
     }
 
+    fn code(&self) -> Option<u128> {
+        Some(crate::code())
+    }
+
     fn commands(&self) -> &'static [ink_lang::command::Command] {
         &crate::command::COMMANDS
     }
@@ -45,7 +45,6 @@ impl Package for Topology {
     }
 }
 
-/// (topology name (study s) [(volume-fraction v)] [(iterations n)] [(filter mm)] [(keep field)])
 fn read_topology(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<TopologyDef> {
     let usage = "usage: (topology name (study s) [(volume-fraction 0.3)] [(iterations 60)] [(filter mm)] [(keep field)]): \
                  a stiff layout, by local search, of static elastic study s's shape using that fraction of it";
@@ -61,7 +60,6 @@ fn read_topology(r: &mut Reader, form: &Sexp, args: &[Sexp]) -> R<TopologyDef> {
         match head.as_str() {
             "study" => {
                 let s = r.name(v)?;
-                // Kept by its public name: the study it read, found again.
                 let Some((public, st)) = r.form::<sim::Study>(&s) else { return Err(r.err(v, format!("no study named '{s}' before this topology"))) };
                 if !matches!(st.physics, sim::StudyPhysics::Elastic { .. }) || st.modes.is_some() || st.transient.is_some() {
                     return Err(r.err(v, format!("study '{s}': a topology lays out a static elastic study")));
@@ -104,8 +102,7 @@ impl Form for TopologyDef {
         &self.name
     }
 
-    /// The density per cell (0..1), and the optimized part as a shape's
-    /// field: 1/2 - density, negative where material was kept.
+    /// `solid` is 1/2 - density: negative inside the part.
     fn results(&self) -> Vec<ResultSpec> {
         vec![ResultSpec::scalar("density", ""), ResultSpec { shape: true, ..ResultSpec::scalar("solid", "") }]
     }
@@ -128,25 +125,20 @@ impl Outcome for crate::Layout {
         let gf = self.sol.grid_fields();
         let dens = self.sol.cells_on_grid(&self.record.density);
         let values: Vec<f32> = if q == "solid" { dens.iter().map(|d| 0.5 - d).collect() } else { dens };
-        // A cell's result covers its material.
         let cover = values.iter().zip(&gf.cell_frac).map(|(v, f)| if v.is_nan() { 0.0 } else { *f }).collect();
         Some(Samples { origin: gf.origin.map(|o| o + 0.5 * gf.h), h: gf.h, dims: gf.dims, values, cover })
     }
 
     fn field(&self, q: &str) -> Option<GridData> {
         let s = self.samples(q)?;
-        // Past the material: 0 (void density for "solid" is +1/2).
-        let data = sampled_result(s.values, s.dims, s.origin, s.h, if q == "solid" { 0.5 } else { 0.0 });
-        if q != "solid" {
-            return Some(data);
-        }
-        Some(solid_spline(&data))
+        let solid = q == "solid";
+        let data = sampled_result(s.values, s.dims, s.origin, s.h, if solid { 0.5 } else { 0.0 });
+        Some(if solid { solid_spline(&data) } else { data })
     }
 }
 
-/// Pad the controls with one layer of void. On each outer face at least
-/// 5/6 of the spline's weight is on void, so the zero surface closes
-/// smoothly inside the grid box.
+/// Padded with one layer of void: at least 5/6 of the spline's weight on
+/// each outer face is void, so the zero surface closes inside the grid box.
 fn solid_spline(g: &GridData) -> GridData {
     let inner = g.dims();
     let dims = inner.map(|n| n + 2);

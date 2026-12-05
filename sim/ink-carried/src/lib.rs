@@ -1,21 +1,18 @@
-//! std's `(carried PROFILE P LENGTH SHIFT)` (std.ink's `carried` and
-//! `path-of`), as the packages that bend or move a carried body read it:
-//! sharing's GLB strips and dynamics' moving material. To the language it
-//! is an ordinary attribute; its layout is read here and nowhere else.
+//! std's `(carried PROFILE P LENGTH SHIFT)` attribute (std.ink's `carried`
+//! and `path-of`); its layout is read here and nowhere else.
 
 use ink_core::graph::{BinOp, Graph, NodeId, UnOp};
 use ink_lang::Value;
 
-/// A piece of std's path (std.ink, paths of lines and arcs), its numbers as
-/// fields (they may read t).
+/// A piece of std's path; its numbers are fields (they may read t).
 #[derive(Clone, Debug, PartialEq)]
 pub enum PathPiece {
     Line {
         a: [NodeId; 3],
         b: [NodeId; 3],
     },
-    /// About centre c and unit axis u, radius r, from c + r f, sweep radians,
-    /// rho mm of station per radian (r unless given).
+    /// About centre c and unit axis u, radius r, from c + r f; sweep in
+    /// radians, rho mm of station per radian (r unless given).
     Arc {
         c: [NodeId; 3],
         u: [NodeId; 3],
@@ -27,7 +24,6 @@ pub enum PathPiece {
 }
 
 impl PathPiece {
-    /// Its numbers, in order.
     pub fn numbers(&self) -> Vec<NodeId> {
         match self {
             PathPiece::Line { a, b } => [&a[..], &b[..]].concat(),
@@ -44,12 +40,12 @@ impl PathPiece {
 pub struct Carried {
     pub profile: NodeId,
     pub pieces: Vec<PathPiece>,
-    /// The path's `up`, unit.
+    /// Unit.
     pub up: [NodeId; 3],
     pub closed: bool,
     pub length: NodeId,
     pub shift: NodeId,
-    /// Each piece's station at its start, and its length; the path's.
+    /// Per piece: station at its start, and length.
     pub starts: Vec<NodeId>,
     pub lengths: Vec<NodeId>,
     pub total: NodeId,
@@ -60,12 +56,11 @@ impl Carried {
     /// error if it is not std's.
     pub fn in_attrs(g: &Graph, attrs: &[(String, Value)]) -> Result<Option<Carried>, String> {
         let Some((_, v)) = attrs.iter().find(|(k, _)| k == "carried") else { return Ok(None) };
-        let c = Carried::of(g, v);
-        c.map(Some).ok_or_else(|| "attr carried is not std's (carried PROFILE P LENGTH SHIFT): PROFILE a field, P a (path ...) or (path-loop ...), LENGTH and SHIFT numbers".into())
+        Carried::of(g, v)
+            .map(Some)
+            .ok_or_else(|| "attr carried is not std's (carried PROFILE P LENGTH SHIFT): PROFILE a field, P a (path ...) or (path-loop ...), LENGTH and SHIFT numbers".into())
     }
 
-    /// The description in a `carried` attribute's value; None if it is not
-    /// std's.
     fn of(g: &Graph, v: &Value) -> Option<Carried> {
         let point = |v: &Value| match v {
             Value::Vec(c) => match c.as_slice() {
@@ -103,14 +98,6 @@ impl Carried {
         Some(Carried { profile: *profile, pieces, up: point(up)?, closed: g.as_const(*closed)? == 1.0, length: *length, shift: *shift, starts, lengths, total: *total })
     }
 
-    /// The angle arc i has turned `along` mm from its start (signed as its
-    /// sweep: std's path-arc-angle).
-    fn angle(&self, g: &mut Graph, i: usize, along: NodeId) -> NodeId {
-        let PathPiece::Arc { sweep, .. } = self.pieces[i] else { return g.constant(0.0) };
-        let a = g.mul(along, sweep);
-        g.bin(BinOp::Div, a, self.lengths[i])
-    }
-
     /// The point `along` mm from piece i's start, its line or circle run
     /// on past its ends (std's path-piece-move).
     pub fn point(&self, g: &mut Graph, i: usize, along: NodeId) -> [NodeId; 3] {
@@ -120,8 +107,9 @@ impl Carried {
                 let run = scale(g, d, along);
                 add(g, a, run)
             }
-            PathPiece::Arc { c, u, r, f, .. } => {
-                let th = self.angle(g, i, along);
+            PathPiece::Arc { c, u, r, f, sweep, .. } => {
+                let turned = g.mul(along, sweep);
+                let th = g.bin(BinOp::Div, turned, self.lengths[i]);
                 let (co, si) = (g.un(UnOp::Cos, th), g.un(UnOp::Sin, th));
                 let w = cross(g, u, f);
                 let (rc, rs) = (g.mul(r, co), g.mul(r, si));
@@ -153,8 +141,6 @@ fn scale(g: &mut Graph, a: [NodeId; 3], k: NodeId) -> [NodeId; 3] {
     a.map(|c| g.mul(c, k))
 }
 
-/// std's carried path is read by its pieces' names, and a value that is
-/// not std's is refused, not taken as no path without a word.
 #[test]
 fn reads_stds_carried_path() {
     use ink_lang::{Doc, Registry};
@@ -181,3 +167,6 @@ fn reads_stds_carried_path() {
     assert!(load("(body b (shape (sphere 1)) (attr carried (vec (box 1 1 1) 3)))").1.unwrap_err().contains("is not std's (carried PROFILE P LENGTH SHIFT)"));
     assert_eq!(load("(body b (shape (sphere 1)))").1, Ok(None));
 }
+
+// `code()` (build.rs), last so it hashes the rest of the crate.
+include!(concat!(env!("OUT_DIR"), "/code.rs"));

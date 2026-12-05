@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Every test here (none needs a GPU): area.toml's test, and the public CI's
+# Every test here (none needs a GPU): the area's test, and the public CI's
 # simulation job. Built once, then the test programs run side by side, each
 # printed whole as it ends.
 #
 # usage: cpu-test.sh [--slow]
 #   --slow   the tests too slow for every change too (each marked
-#            `cfg_attr(not(feature = "slow"), ignore = ...)`): area.toml's slow
+#            `cfg_attr(not(feature = "slow"), ignore = ...)`): the area's slow
 #            set. `--quick`, the default, is taken for the public CI.
 set -euo pipefail
 cd "$(dirname "$0")"

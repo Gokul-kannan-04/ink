@@ -1,11 +1,3 @@
-//! `ink mcp` driven as an agent's client drives it: JSON-RPC lines on its
-//! standard input and output, its calls answered as the command line
-//! answers them, the reference's sections, and its calls' processes found
-//! and signalled through /proc and `kill`: cancelled, stopped at their
-//! limits, crashed and ended with it. (A parts search answered in the
-//! server is the catalog package's: ext's tests.) The tests that find a
-//! call's process read /proc, so they run on Linux only.
-
 use crate::common::*;
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
@@ -14,10 +6,6 @@ use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-/// f(0..n) in order, the calls of a test that do not depend on each other
-/// run side by side, as many at once as the machine has cores: on a small
-/// one (a 2-core CI runner) each call keeps its own time, so a reply's
-/// minute still means a hang.
 pub fn par<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let workers = std::thread::available_parallelism().map_or(4, |c| c.get()).min(n);
@@ -42,20 +30,15 @@ pub fn par<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     done.into_iter().map(|d| d.1).collect()
 }
 
-/// A number in an answer (NaN where it is none).
 pub fn num(v: &Value) -> f64 {
     v.as_f64().unwrap_or(f64::NAN)
 }
 
-/// cond(), polled until it is something, for up to a minute (past that the
-/// server hangs): what a server does at once is waited for by its state,
-/// never for a fixed time.
 #[cfg(target_os = "linux")]
 pub fn until<T>(cond: impl FnMut() -> Option<T>) -> Option<T> {
     until_by(Instant::now() + Duration::from_secs(60), cond)
 }
 
-/// cond(), polled until it is something or `by` passes.
 #[cfg(target_os = "linux")]
 pub fn until_by<T>(by: Instant, mut cond: impl FnMut() -> Option<T>) -> Option<T> {
     loop {
@@ -69,19 +52,12 @@ pub fn until_by<T>(by: Instant, mut cond: impl FnMut() -> Option<T>) -> Option<T
     }
 }
 
-/// `kill -SIG pid`.
 #[cfg(target_os = "linux")]
 pub fn signal(sig: &str, pid: u32) {
     let ok = Command::new("kill").arg(format!("-{sig}")).arg(pid.to_string()).status().is_ok_and(|s| s.success());
     assert!(ok, "kill -{sig} {pid} failed");
 }
 
-/// A call's process stopped (SIGSTOP) before `by`, and whether it was:
-/// false where it had already ended, or the stop was sent at or after `by`.
-/// The process is stopped once it next runs (it does nothing meanwhile): its
-/// state is waited for, not read at once, which on a loaded machine is not
-/// yet T (every stop then read as missed, and the calls made again to the
-/// last limit, 500 s, at 50 busy loops a core).
 #[cfg(target_os = "linux")]
 fn stop_call(pid: u32, by: Instant) -> bool {
     let sent = Instant::now();
@@ -91,7 +67,6 @@ fn stop_call(pid: u32, by: Instant) -> bool {
     if !out.status.success() || sent >= by {
         return false;
     }
-    // Stopped, or ended first (its last item finished as the stop came).
     until(|| match state() {
         Some('R' | 'S' | 'D') => None,
         other => Some(other),
@@ -100,22 +75,16 @@ fn stop_call(pid: u32, by: Instant) -> bool {
         == Some('T')
 }
 
-/// A process's command line, its arguments.
 #[cfg(target_os = "linux")]
 pub fn cmdline(pid: u32) -> Vec<String> {
     std::fs::read(format!("/proc/{pid}/cmdline")).map_or(vec![], |b| b.split(|&c| c == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect())
 }
 
-/// Every process whose command line has an argument `arg` (a path of a
-/// test's own scratch directory, so no other's).
 #[cfg(target_os = "linux")]
 pub fn running_with(arg: &str) -> Vec<u32> {
     std::fs::read_dir("/proc").unwrap().filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok()).filter(|&p| cmdline(p).iter().any(|a| a == arg)).collect()
 }
 
-/// `ink mcp` run as a client runs it: JSON-RPC lines in and out. Dropped,
-/// it is ended by SIGTERM (as a host ends it), so its calls' processes go
-/// with it.
 pub struct Server {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -123,11 +92,9 @@ pub struct Server {
 }
 
 impl Server {
-    /// A server in `cwd`, its files under `tmp`, with `env` more.
     pub fn start(cwd: &str, tmp: &Path, env: &[(&str, &str)]) -> Server {
         Server::spawn(cwd, tmp, env, true)
     }
-    /// One whose output nobody reads.
     #[cfg(target_os = "linux")]
     pub fn unread(cwd: &str, tmp: &Path) -> Server {
         Server::spawn(cwd, tmp, &[], false)
@@ -157,54 +124,40 @@ impl Server {
     pub fn pid(&self) -> u32 {
         self.child.id()
     }
-    /// Its directory, where everything it writes is.
     pub fn dir(&self, tmp: &Path) -> std::path::PathBuf {
         tmp.join(format!("ink-mcp-{}", self.pid()))
     }
-    /// Lines to its input, as they are.
     pub fn write(&mut self, text: &str) {
         let i = self.stdin.as_mut().expect("its input is closed");
         i.write_all(text.as_bytes()).unwrap();
         i.flush().unwrap();
     }
-    /// A message (jsonrpc 2.0) to it.
     pub fn send(&mut self, mut m: Value) {
         m["jsonrpc"] = json!("2.0");
         self.write(&format!("{m}\n"));
     }
-    /// The next line it writes, as JSON. Five minutes at most: a guard
-    /// against a server that never answers, not a limit on how long an
-    /// answer may take (a 10 s claim took over a minute on a loaded 4-core
-    /// CI runner).
     pub fn next(&self) -> Value {
         let l = self.lines.recv_timeout(Duration::from_secs(300)).unwrap_or_else(|e| panic!("ink mcp wrote nothing in 5 min ({e})"));
         serde_json::from_str(&l).unwrap_or_else(|e| panic!("ink mcp wrote non-JSON ({e}): {l}"))
     }
-    /// A request and its reply (the next line).
     pub fn rpc(&mut self, id: u64, method: &str, params: Value) -> Value {
         self.send(json!({"id": id, "method": method, "params": params}));
         self.next()
     }
-    /// A tool call: whether it is an error, and its content.
     pub fn call(&mut self, id: u64, args: Value) -> (bool, Vec<Value>) {
         self.call_on(id, "ink", args)
     }
-    /// A call to the tool named.
     pub fn call_on(&mut self, id: u64, tool: &str, args: Value) -> (bool, Vec<Value>) {
         let r = self.rpc(id, "tools/call", json!({"name": tool, "arguments": args}));
         let res = &r["result"];
         assert!(res.is_object(), "call {id}: no result: {}", pretty(&r));
         (res["isError"] == true, res["content"].as_array().unwrap().clone())
     }
-    /// A call's text, as JSON.
     pub fn answer(&mut self, id: u64, args: Value) -> (bool, Value) {
         let (err, c) = self.call(id, args);
         let t = c[0]["text"].as_str().unwrap();
         (err, serde_json::from_str(t).unwrap_or_else(|e| panic!("call {id}: non-JSON ({e}): {t}")))
     }
-    /// Its input closed; how it exits (two minutes at most: a guard against
-    /// one that never exits, not a limit on how long exiting may take on a
-    /// loaded machine).
     pub fn close(&mut self) -> ExitStatus {
         self.stdin = None;
         self.wait()
@@ -219,7 +172,6 @@ impl Server {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    /// Its calls' processes (its threads' children) with an argument `arg`.
     #[cfg(target_os = "linux")]
     pub fn calls_with(&self, arg: &str) -> Vec<u32> {
         let tasks = format!("/proc/{}/task", self.pid());
@@ -229,7 +181,6 @@ impl Server {
             .filter(|&p| cmdline(p).iter().any(|a| a == arg))
             .collect()
     }
-    /// Whether any of its threads has a child process.
     #[cfg(target_os = "linux")]
     pub fn has_children(&self) -> bool {
         let tasks = format!("/proc/{}/task", self.pid());
@@ -254,7 +205,6 @@ impl Drop for Server {
     }
 }
 
-/// A FIFO nobody writes: a model whose load never ends.
 #[cfg(target_os = "linux")]
 pub fn fifo(s: &Scratch) -> String {
     let p = s.path("never.ink");
@@ -290,8 +240,6 @@ fn mcp_initializes_lists_its_tool_and_ends_with_its_input() {
         "initializes, with instructions, and lists the ink tool: {}",
         pretty(init)
     );
-    // The description gives each command's options, and help what each
-    // does: said once, not in every session's description.
     let (err, c) = srv.call(20, json!({"command": "help"}));
     let desc = tools[0]["description"].as_str().unwrap_or("");
     assert!(
@@ -307,8 +255,6 @@ fn mcp_initializes_lists_its_tool_and_ends_with_its_input() {
     );
     let init = srv.rpc(7, "initialize", json!({"protocolVersion": "2099-01-01"}));
     assert!(init["result"]["protocolVersion"] == "2025-06-18", "a protocol version it does not serve gets one it does: {}", pretty(&init));
-    // An answer over what a client takes comes back shortened, whole JSON:
-    // its longest lists summarized, the full answer in a file.
     let src = format!("(import \"std\")\n{}(body b (shape (sphere 1)))\n", (0..3000).map(|k| format!("(fn helper-number-{k} (x) (+ x {k}))\n")).collect::<String>());
     let big = s.model("many-fns.ink", &src);
     let (err, c) = srv.call(16, json!({"command": "check", "file": big}));
@@ -328,13 +274,10 @@ fn mcp_initializes_lists_its_tool_and_ends_with_its_input() {
     );
     let st = srv.close();
     assert!(st.code() == Some(0), "exits when its input ends: {st:?}");
-    // Everything a server writes is in its own directory, removed when it
-    // ends (/tmp is often memory).
     let mine = srv.dir(&s);
     assert!(Path::new(&full).parent() == Some(&*mine) && !mine.exists(), "its files ({full}) are in {mine:?}, removed when its input ends");
 }
 
-/// Every file under `dir` but a server's own directory, with its bytes.
 pub fn files_in(dir: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
     let mut found = std::collections::BTreeMap::new();
     for e in std::fs::read_dir(dir).unwrap().flatten() {
@@ -348,12 +291,8 @@ pub fn files_in(dir: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Ve
     found
 }
 
-/// The destinations a command may be given, one of each kind of file ink
-/// writes; each is seeded with other bytes first, so an overwrite shows.
 pub const DESTS: [&str; 6] = ["probe.stl", "probe.3mf", "probe.glb", "probe.dxf", "probe.png", "probe.json"];
 
-/// What a call did: the tool that took it (the other refused it), whether
-/// it failed, its text, and the files it made or changed.
 pub struct Took {
     pub tool: &'static str,
     pub err: bool,
@@ -361,8 +300,6 @@ pub struct Took {
     pub changed: Vec<std::path::PathBuf>,
 }
 
-/// `args` to both tools, in `dir`, its destinations seeded first. Panics
-/// unless exactly one takes it.
 pub fn to_one_tool(dir: &Path, call_on: &mut dyn FnMut(&str, Value) -> (bool, Vec<Value>), args: Value) -> Took {
     for d in DESTS {
         std::fs::write(dir.join(d), "old").unwrap();
@@ -382,12 +319,6 @@ pub fn to_one_tool(dir: &Path, call_on: &mut dyn FnMut(&str, Value) -> (bool, Ve
     took.pop().unwrap()
 }
 
-/// Each tool gives a title and all four hints, which a client decides by
-/// whether to ask before a call. Every option the command table lists is
-/// tried, at each kind of destination: every call is one tool's (the other
-/// refuses it before it runs); `ink` (read-only) changes no file; and each
-/// option that writes, called on `ink_write`, makes or overwrites the file
-/// it names.
 #[test]
 #[ignore = "slow: owed for a change to ink mcp's tools, their hints, or the command table's options"]
 fn mcp_every_call_is_one_tools_and_its_hints_say_what_it_does() {
@@ -412,7 +343,6 @@ fn mcp_every_call_is_one_tools_and_its_hints_say_what_it_does() {
         "ink_write says which calls write: {meta}"
     );
     let commands: Vec<_> = ink_cli::commands(ink::registry()).into_iter().filter(|c| c.0 != "mcp").collect();
-    // Each command on a server of its own, side by side.
     let wrote = par(commands.len(), |i| {
         let (cmd, opts) = commands[i];
         let s = Scratch::new(&format!("mcp-hints-{cmd}"));
@@ -445,10 +375,6 @@ fn mcp_every_call_is_one_tools_and_its_hints_say_what_it_does() {
     assert!(wrote == ["slice out", "mesh out", "render out"], "the options that write wrote: {wrote:?}");
 }
 
-/// A call names a write only by an option the command reads: an option
-/// named otherwise (`out=probe.dxf`, which the command line would read as
-/// out) is refused on either tool, and a file or query is never read as an
-/// option. Nothing is written.
 #[test]
 fn mcp_no_encoding_of_an_option_or_word_writes_a_file() {
     let s = Scratch::new("mcp-encodings");
@@ -466,7 +392,6 @@ fn mcp_no_encoding_of_an_option_or_word_writes_a_file() {
             assert!(err && text(&c).contains("is no option name") && files_in(&s) == before, "{tool} slice {opts}: {}", cut(text(&c)));
         }
     }
-    // A value is the option's own, whatever it holds; a file is a file.
     for args in [
         json!({"command": "slice", "file": model, "options": {"keys": "kind --out=probe.dxf"}}),
         json!({"command": "check", "file": "--out=probe.dxf"}),
@@ -479,14 +404,11 @@ fn mcp_no_encoding_of_an_option_or_word_writes_a_file() {
 
 #[test]
 fn every_option_example_in_the_description_runs() {
-    // An agent copies them: each is checked to run, so slice's and ray's
-    // keys are their own, not eval's, and slice's out is not a mesh's (.stl).
     let s = Scratch::new("mcp-examples");
     let model = s.model(
         "examples.ink",
         "(import \"std\")\n(param w 40 (tol -1 1))\n(param h 5)\n(def reach (* 2 w))\n(t-span 0 2s)\n(body arm (shape (box w 10 h)) (attr density 1.24g/cm3))\n(body base (shape (move (box 60 60 5) 0 0 -10)))\n(assembly root (instance arm arm) (instance base base))\n(require fit (clearance (shape-of arm) (shape-of base) 1))\n",
     );
-    // Run in the scratch directory, where the examples' files are written.
     let mut srv = Server::start(&s.to_string_lossy(), &s, &[]);
     let tools = srv.rpc(1, "tools/list", json!({}));
     let mut ran = 0;
@@ -495,7 +417,6 @@ fn every_option_example_in_the_description_runs() {
         for line in desc.lines().skip(1) {
             let Some((cmd, rest)) = line.split_once(": ") else { continue };
             let Some(mut call) = rest.rfind(" {").and_then(|i| serde_json::from_str::<Value>(&rest[i + 1..]).ok()) else { continue };
-            // Each option alone, with the others the command needs.
             let alone = call.as_object().unwrap().clone();
             for (k, v) in alone.iter().filter(|_| cmd == "spec" || cmd == "std") {
                 ran += 1;
@@ -531,19 +452,13 @@ fn mcp_a_call_is_the_command_lines_answer() {
         "render comes back as an image: {:?}",
         c.iter().map(|x| &x["type"]).collect::<Vec<_>>()
     );
-    // An empty list repeats an option no times: no params set.
     let (err, c) = srv.answer(21, json!({"command": "check", "file": shelf, "options": {"param": []}}));
     assert!(!err && c["ok"] == true, "an empty list sets nothing: {}", pretty(&c));
-    // help asked of one command gives it and what its options do.
     let (err, c) = srv.call(22, json!({"command": "help", "query": "require"}));
     assert!(!err && text(&c).starts_with("usage: ink require <file.ink> [options]") && text(&c).contains("  --imports "), "{}", cut(text(&c)));
     let (err, c) = srv.call(5, json!({"command": "check", "file": shelf, "options": {"bogus": 1}}));
     assert!(err && text(&c).contains("unknown option --bogus"), "an error is the command line's, flagged as one: {}", cut(text(&c)));
-    // An option beside options is rejected with an error showing where it
-    // belongs; dropped, it would answer a mass at the default param.
     let (err, c) = srv.call(6, json!({"command": "check", "file": shelf, "param": ["w=8"]}));
-    // check warns of what interfere asks at one moment, over MCP as on the
-    // command line: the default target of bodies, not a zone no pair asks.
     let moving = s.model("mcp-bodies.ink", "(import \"std\")\n(body a (shape (move (sphere 1) (* 10 (/ t 1s)) 0 0)))\n(body b (shape (move (sphere 1) 1 0 0)))\n");
     let apart = s.model(
         "mcp-unused-zone.ink",
@@ -551,8 +466,6 @@ fn mcp_a_call_is_the_command_lines_answer() {
     );
     let warns = |srv: &mut Server, id, f: &str| srv.answer(id, json!({"command": "check", "file": f})).1["warnings"].to_string().contains("states no t-span");
     assert!(warns(&mut srv, 8, &moving) && !warns(&mut srv, 9, &apart), "check's one-moment warning is interfere's question");
-    // No command of the kernel's reads words: no query is offered, and one
-    // given to spec says where its question goes.
     let (qerr, q) = srv.call(7, json!({"command": "spec", "query": "Motion"}));
     assert!(qerr && text(&q).contains("'spec' takes no query: what it is asked goes in options"), "{}", cut(text(&q)));
     assert!(
@@ -562,9 +475,6 @@ fn mcp_a_call_is_the_command_lines_answer() {
     );
 }
 
-/// A target path over MCP is asked as on the command line, and every pair
-/// reading t over the model's spans (motion::REPROS), with the contacts
-/// parents declare between a target's parts.
 #[test]
 fn mcp_a_target_path_is_asked_as_its_definition() {
     let s = Scratch::new("mcp-target-path");
@@ -584,9 +494,6 @@ fn mcp_a_target_path_is_asked_as_its_definition() {
     }
 }
 
-/// The reference and std by section over MCP. (Which names find which
-/// sections is docs.rs's names_agents_asked_for; here, what only the
-/// server's path shows.)
 #[test]
 fn mcp_spec_and_std_answer_by_section() {
     let s = Scratch::new("mcp-docs");
@@ -612,8 +519,6 @@ fn mcp_spec_and_std_answer_by_section() {
         t.len(),
         std_src.len()
     );
-    // A built-in form's name finds its entries, not a name holding it
-    // (std's htd-groove-polygon); std's contents list it by signature.
     let t = ask(13, "spec", json!({"section": "polygon"}));
     assert!(t.contains("(vec u v b r)") && !t.contains("htd"), "a built-in form by name: {}", cut(&t));
     assert!(ask(15, "std", json!({"contents": true})).contains("\n(polygon pts [drafts z0 z1])\n"), "std's contents list the built-in forms");
@@ -623,18 +528,10 @@ fn mcp_spec_and_std_answer_by_section() {
     assert!(t.contains("(fn path-loop") && t.contains("below (belts and chains)"), "belts finds path tools and where the belts are: {}", cut(&t));
     let t = ask(32, "std", json!({"section": "Manufacturing checks"}));
     assert!(t.starts_with("From the reference"), "std's section named by a spec title: {}", cut(&t));
-    // A name in a heading and its subsections picks the heading. (One too
-    // long with its subsections gives its own text and their paths:
-    // docs.rs's a_section_too_long_gives_its_subsections_paths, on a
-    // reference made so; this one's sections may all fit.)
     let top = ask(11, "spec", json!({"section": "top-level"}));
     assert!(top.starts_with("## Top-level forms"), "{}", cut(&top));
 }
 
-/// Every section of the reference is one whole answer, never shortened
-/// (agents don't read the rest from its file): within 24,000 characters
-/// (mcp.rs MAX_TEXT). One longer with its subsections gives its own text
-/// and their paths, so a section without them must fit by itself.
 #[test]
 fn every_spec_section_fits_an_mcp_answer() {
     let heads: Vec<String> = Ink::new(["spec", "--contents"]).text().lines().map(|l| l.trim_start_matches('#').trim().to_string()).filter(|h| !h.is_empty()).collect();
@@ -643,9 +540,6 @@ fn every_spec_section_fits_an_mcp_answer() {
     assert!(heads.len() > 30 && over.is_empty(), "split a section that doesn't fit into subsections: {over:?} ({} sections)", heads.len());
 }
 
-/// A call that never ends (check reading a FIFO nobody writes) leaves the
-/// server answering, and the client's cancellation kills it; one that
-/// crashes is the server's error, not an answer.
 #[test]
 #[cfg(target_os = "linux")]
 fn mcp_a_call_never_ending_is_cancelled_and_one_crashing_is_an_error() {
@@ -655,20 +549,14 @@ fn mcp_a_call_never_ending_is_cancelled_and_one_crashing_is_an_error() {
     let check = json!({"name": "ink", "arguments": {"command": "check", "file": never}});
     srv.send(json!({"id": 8, "method": "tools/call", "params": check}));
     assert!(srv.rpc(9, "ping", json!({}))["id"] == 9, "answers while a call runs");
-    // The server blocks SIGTERM and SIGINT (one thread takes them); a call's
-    // process blocks none, so a signal sent to it ends it.
-    // Read until clear: glibc blocks every signal for a moment while a
-    // thread starts, so one read can land in that; the server's mask, if
-    // inherited, would never clear.
     let kid = until(|| srv.calls_with(&never).first().copied()).expect("no process for the call");
+    // Read until clear: glibc blocks every signal for a moment while a thread starts.
     let blocked = || std::fs::read_to_string(format!("/proc/{kid}/status")).ok()?.lines().find_map(|l| l.strip_prefix("SigBlk:").map(|v| v.trim().to_string()));
     let clear = until(|| (blocked().as_deref() == Some("0000000000000000")).then_some(()));
     assert!(clear.is_some(), "a call's process runs with no signal blocked: {:?}", blocked());
     srv.send(json!({"method": "notifications/cancelled", "params": {"requestId": 8}}));
     let gone = until(|| srv.calls_with(&never).is_empty().then_some(()));
     assert!(gone.is_some() && srv.rpc(10, "ping", json!({}))["id"] == 10, "a cancelled call's process is killed, and the call not answered");
-    // A command that crashes (here an abort): a host running ink for others
-    // knows it was ink's failure, not the caller's.
     srv.send(json!({"id": 16, "method": "tools/call", "params": check}));
     let kid = until(|| srv.calls_with(&never).first().copied()).expect("no process for the call");
     signal("ABRT", kid);
@@ -680,9 +568,6 @@ fn mcp_a_call_never_ending_is_cancelled_and_one_crashing_is_an_error() {
     );
 }
 
-/// The process running `file`'s call and its progress log (INK_PROGRESS),
-/// once the log has a finished item, whole, and the next one started: a stop then never lands before what the call is to report is
-/// written.
 #[cfg(target_os = "linux")]
 fn first_done(srv: &Server, file: &str) -> Option<(u32, String)> {
     let pid = *srv.calls_with(file).first()?;
@@ -693,7 +578,6 @@ fn first_done(srv: &Server, file: &str) -> Option<(u32, String)> {
     lines[done..].iter().any(|l| l.get("running").is_some()).then_some((pid, log))
 }
 
-/// The whole lines of a progress log.
 #[cfg(target_os = "linux")]
 fn progress(log: &str) -> Vec<Value> {
     let text = std::fs::read_to_string(log).unwrap_or_default();
@@ -701,45 +585,18 @@ fn progress(log: &str) -> Vec<Value> {
     whole.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
 }
 
-/// `file`'s call stopped (SIGSTOP) once it has finished a first item and
-/// begun the next, before `by`: whether it was, the next not yet
-/// finished. The premise of the tests below; on a loaded machine it may
-/// not hold (on a machine at a load of 100: the call had ended when the stop
-/// came), which says nothing of the server.
 #[cfg(target_os = "linux")]
 fn stop_after_first(srv: &Server, file: &str, by: Instant) -> bool {
     until_by(by, || first_done(srv, file)).is_some_and(|(pid, log)| stop_call(pid, by) && progress(&log).iter().filter(|l| l.get("done").is_some()).count() == 1)
 }
 
-/// A claim that takes about a minute on 4 threads (2026-11-17), however
-/// fast the first: a proof over the surface of 1500 spheres a hair apart,
-/// each read at every point. A call is stopped while it runs.
 #[cfg(target_os = "linux")]
 const SLOW_CLAIM: &str = "(def cloud (fold min inf (map (lambda (k) (sphere (+ 4 (* 0.00001 k)))) (range 1500))))\n\
      (require NAME (subset cloud (- (place cloud (at (rot-z 30))) 0.01)) (accuracy 0.00001))\n";
 
-/// The time limit the calls below are first given, seconds: past the
-/// progress note due at PROGRESS_EVERY (2 s), and leaving a second before
-/// the searches stop (ANSWER_S, 3 s before the limit) for a first item to
-/// finish and the call to be stopped, which takes 25 ms here (2026-11-19).
-/// Where that does not hold, they are asked again with a longer one.
 #[cfg(target_os = "linux")]
 const FIRST_LIMIT: u64 = 4;
 
-/// A call stopped at its time limit answers as the finished command would
-/// (ok, marked stopped), with what finished as that answer gives it. Two
-/// calls at once, each given the same limit: the FIFO's check, which reports its
-/// elapsed time to the progress token it gave; and two claims, the quick one
-/// finished (its row, with its source and res) and the other (uncached)
-/// running, which took most of the time, so the hint names it. A command's
-/// process is stopped (SIGSTOP) once its progress log shows a first item
-/// finished, in whole lines (the claims' next one started), so what
-/// finished does not depend on how fast the machine is, only that a first
-/// item takes under the limit, and the running one long enough to be
-/// stopped while it runs (SLOW_CLAIM). That is the premise
-/// (`stop_after_first`): where it did not hold, the calls are made again on
-/// a new server with twice the limit, every assertion the same, until a
-/// limit of 256 s. SIGTERM then ends the server, its files removed.
 #[test]
 #[cfg(target_os = "linux")]
 fn mcp_a_call_stopped_at_its_limit_gives_what_finished() {
@@ -758,8 +615,6 @@ fn mcp_a_call_stopped_at_its_limit_gives_what_finished() {
         let mut p3 = call(json!({"command": "check", "file": never, "timeout_s": limit}));
         p3["_meta"] = json!({"progressToken": "long"});
         srv.send(json!({"id": 3, "method": "tools/call", "params": p3}));
-        // Stopped before the call's searches stop (3 s before its limit):
-        // past that it answers as a call that ran its time, not one cut off.
         let by = sent + Duration::from_secs(limit - 3);
         let stopped = stop_after_first(&srv, &claims, by);
         let (mut replies, mut notes) = (std::collections::BTreeMap::new(), vec![]);
@@ -822,10 +677,6 @@ fn mcp_a_call_stopped_at_its_limit_gives_what_finished() {
     assert!(there && st.code() == Some(143) && !mine.exists(), "SIGTERM ends it, its files removed: {st:?}, its directory there before: {there}");
 }
 
-/// A claim asked at one moment though it reads t, finished before the call
-/// is stopped: the answer the stop gives says so, its row and the note,
-/// as the whole answer would. Stopped as the test above stops one, its
-/// premise the same.
 #[test]
 #[cfg(target_os = "linux")]
 fn mcp_a_call_stopped_keeps_what_was_asked_at_one_moment() {
@@ -852,7 +703,6 @@ fn mcp_a_call_stopped_keeps_what_was_asked_at_one_moment() {
             && instant["status"] == "holds"
             && instant["one_moment"] == 0.0
             && a["note"].as_str().is_some_and(|n| n.contains("claim instant at t = 0"))
-            // The claim left says what it was estimated to cost.
             && a["finished"]["left_estimated"][0]["name"] == "heavy"
             && a["finished"]["left_estimated"][0]["cost_estimate"]["basis"].as_str().is_some_and(|b| b.contains("a proof")),
         "{}",
@@ -860,8 +710,6 @@ fn mcp_a_call_stopped_keeps_what_was_asked_at_one_moment() {
     );
 }
 
-/// SIGTERM while calls are starting their processes (as the first one
-/// appears, 30 asked for) leaves none of them running.
 #[test]
 #[cfg(target_os = "linux")]
 fn mcp_ended_while_calls_start_leaves_none_of_their_processes() {
@@ -887,9 +735,6 @@ fn mcp_ended_while_calls_start_leaves_none_of_their_processes() {
 
 #[test]
 fn mcp_answers_every_request_it_read_before_its_input_closed() {
-    // A script piping initialize, tools/list and a call closes its input
-    // after the last: the call is answered, not dropped, before the server
-    // exits 0.
     let s = Scratch::new("mcp-eof");
     let mut srv = Server::start(ROOT, &s, &[]);
     let call = json!({"name": "ink", "arguments": {"command": "require", "file": fixture("sphere.ink")}});
@@ -920,13 +765,6 @@ fn mcp_an_error_comes_back_compact() {
     }
 }
 
-/// A field the kernel rewrites (a moving probe's coordinates put into it, a
-/// motion frame's fixed params) keeps its spatial arithmetic's meaning in
-/// real numbers where its operands become constants: along x = y, 1e16 +
-/// (x - y) + 0.5 is 1e16 + 0.5, not its float 1e16. Each case is unknown or right,
-/// never a decided wrong answer; its ordinary twin keeps its exact answer,
-/// and arithmetic written on constants and fixed params alone its float's,
-/// as a def's. The command line and MCP answer alike.
 #[test]
 #[ignore = "slow: owed for a change to how the kernel rewrites a field (probes, frames, fixed params, constant folding)"]
 fn a_rewrite_keeps_spatial_arithmetic_real() {
@@ -949,11 +787,7 @@ fn a_rewrite_keeps_spatial_arithmetic_real() {
         format!("(import \"std\")\n{head}\n(t-span 0 1s)\n{parts}\n(require apart (disjoint a b))\n(require gap (clearance a b 0.01))\n")
     };
     let real_radius = "(+ 1 (- (+ 1e16 (+ (- x (+ x p)) 0.5)) 1e16))";
-    // Its real value outside the box's corner region: the probe is outside
-    // (inside fails, outside holds) or inside; the frame's ball overlaps the
-    // disc (apart and gap fail).
     let (out, inn, overlap) = (&[("inside", "fails"), ("outside", "holds")][..], &[("inside", "holds"), ("outside", "fails")][..], &[("apart", "fails"), ("gap", "fails")][..]);
-    // (name, model, extra options, the right answers, whether it must be exactly those)
     let cases: Vec<(&str, String, Vec<&str>, &[(&str, &str)], bool)> = vec![
         ("equal-moving", probe(cancel, "(probe t t 0)", span), vec![], out, false),
         ("one-moving", probe("(- (- (+ 1e16 (+ (- x (/ t 1s)) 0.5)) 1e16) 0.25)", "(probe t 0 0)", span), vec![], out, false),
@@ -970,7 +804,6 @@ fn a_rewrite_keeps_spatial_arithmetic_real() {
         ("huge", probe("(- (/ (sqrt (square (* s (+ (- x y) 0.5)))) s) 1)", "(probe t t 0)", "(t-span 0 1s)\n(def s (* 1e100 1e100))"), vec![], inn, false),
         ("frame-fields", frame(real_radius, "(param p 0)", false), vec![], overlap, false),
         ("frame-bodies", frame(real_radius, "(param p 0)", true), vec![], overlap, false),
-        // Twins: the same answers decided exactly.
         ("equal-twin", probe("(- (+ (- x y) 0.5) 0.25)", "(probe t t 0)", span), vec![], out, true),
         ("one-twin", probe("(- (+ (- x (/ t 1s)) 0.5) 0.25)", "(probe t 0 0)", span), vec![], out, true),
         ("ranged-twin", probe("(- (+ (- x y) 0.5) 0.25)", "(probe p p 0)", "(def p (ranged 0 1))"), vec![], out, true),
@@ -979,13 +812,10 @@ fn a_rewrite_keeps_spatial_arithmetic_real() {
         ("huge-twin", probe("(- (sqrt (square (+ (- x y) 0.5))) 1)", "(probe t t 0)", span), vec![], inn, true),
         ("frame-twin", frame("1.5", "(param p 0)", false), vec![], overlap, true),
         ("frame-bodies-twin", frame("1.5", "(param p 0)", true), vec![], overlap, true),
-        // Written on constants and fixed params alone: a def's float, -0.25.
         ("fixed-written", probe("fixed", "(probe t t 0)", "(t-span 0 1s)\n(def fixed (- (- (+ 1e16 0.5) 1e16) 0.25))"), vec![], inn, true),
         ("param-written", probe("fixed", "(probe t t 0)", "(t-span 0 1s)\n(param big 1e16)\n(def fixed (- (- (+ big 0.5) big) 0.25))"), vec![], inn, true),
     ];
     let s = Scratch::new("mcp-subst-real");
-    // The cases side by side, each with its own server: one after another,
-    // they are this binary's longest test.
     let wrong: Vec<String> = par(cases.len(), |i| {
         let (name, text, opts, right, exact) = &cases[i];
         let s = &s;
@@ -995,8 +825,6 @@ fn a_rewrite_keeps_spatial_arithmetic_real() {
         let (mut id, mut wrong) = (100, Vec::new());
         let file = s.model(&format!("{name}.ink"), text);
         let check = s.ink(["check", file.as_str()]).env("INK_NO_CACHE", "1").ok();
-        // The bodies' disc warns that its bounds are loose (a performance
-        // note); nothing else warns.
         let loose = |w: &Value| name.contains("bodies") && w.as_str().is_some_and(|w| w.contains("interval bounds of its field are"));
         assert!(check["warnings"].as_array().is_none_or(|ws| ws.iter().all(loose)), "{name}: {}", pretty(&check));
         for (claim, answer) in right.iter() {

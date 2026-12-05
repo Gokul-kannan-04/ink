@@ -1,51 +1,11 @@
-//! A tape's screw symmetry about z: the values a turn about z through the
-//! origin by any angle a, with a move along z by L a / (2 pi) (a screw
-//! motion of lead L), leaves unchanged, shown from how the tape is built:
-//! never sampled. Two threads of one lead on one axis, in any phase, are
-//! such values, so where a field is one it is the same at every point as
-//! at a point of the half-plane y = 0, x > 0, at a height within one lead:
-//! a question of the cross-section (`Screw`).
-//!
-//! `screw(tape)` classifies each instruction, as a function of real
-//! numbers (each its operation on reals, under the core's value rules;
-//! each constant the float it is). An instruction is `invariant` where,
-//! for every point p off the axis (x^2 + y^2 > 0), every angle a, and the
-//! screw motion M_a of the tape's one lead L, its value at M_a p is its
-//! value at p (at every t and param value). The rules, each an identity in
-//! real numbers:
-//! - constants, params, t, a promise's frame (value 0): every motion;
-//! - x, y and c x, c y (c a constant): linear forms A x + B y + C, each
-//!   coefficient one constant or none, C the sum of the constants added,
-//!   bounded outward (a frame moved off and back, x - -10 - 10, is exactly
-//!   x); two forms u = A x + B y and v = -B x + A y (or B x - A y), each C
-//!   exactly 0, turn together: u^2 + v^2 is (A^2 + B^2)(x^2 + y^2), kept by
-//!   every motion;
-//! - atan2 v u of such a pair: an angle, which M_a moves by a or -a, and by
-//!   2 pi more or less where it crosses atan2's cut (u < 0, v = 0);
-//! - z, k z + c, scaled and negated: an axial value, which M_a moves by k
-//!   L a / (2 pi);
-//! - a phase: an angle times k_a plus an axial value k_z z, plus values the
-//!   motions keep: M_a moves it by (k_a + k_z L / (2 pi)) a, 0 where L is
-//!   -2 pi k_a / k_z, and across the cut by J = 2 pi k_a; the coefficients
-//!   are kept as written, products of constants and of pi or its reciprocal
-//!   (UnOp::Deg's 180 / pi), so two phases have one lead only where their
-//!   leads, so written, are the same product;
-//! - q - floor(q) of a phase q whose J is a whole number (shown exactly):
-//!   kept by every motion (q moves by whole numbers only);
-//! - any operation of values every motion keeps.
-//!
-//! Anything else (a form plus a constant, a move off the axis; a phase read
-//! other than through its fractional part; a second lead; a sampled
-//! field, a derivative) is kept by none. The field then has period L along
-//! z (M_{2 pi} is that move), so its value at (r cos b, r sin b, z) is its
-//! value at (r, 0, z - L b / (2 pi) + n L) for every whole n.
+//! An instruction is `invariant` where, for every point off the axis, angle a and
+//! the screw motion M_a of lead L (a turn a about z with a move L a / (2 pi)),
+//! its value at M_a p is its value at p. The field then has period L along z.
 
 use crate::graph::{BinOp, UnOp, Var};
 use crate::interval::{self, I};
 use crate::tape::{Op, Tape};
 
-/// A factor of a coefficient as written: a constant's magnitude (its
-/// bits) or its reciprocal (`true`), or pi or its reciprocal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Factor {
     Num(u64, bool),
@@ -61,9 +21,8 @@ impl Factor {
     }
 }
 
-/// A real coefficient: its sign times the product of its factors, sorted,
-/// a factor and its reciprocal cancelled (so equal reals written alike
-/// compare equal).
+/// A factor and its reciprocal cancelled, so equal reals written alike compare
+/// equal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Coef {
     neg: bool,
@@ -106,8 +65,7 @@ impl Coef {
         self.factors.sort_unstable();
         self
     }
-    /// Its value, rounded outward (exact where each step is); None where
-    /// a factor of pi is left (no float is it).
+    /// None where a factor of pi is left: no float is it.
     fn value(&self) -> Option<I> {
         let mut v = I::point(if self.neg { -1.0 } else { 1.0 });
         for f in &self.factors {
@@ -119,7 +77,6 @@ impl Coef {
         }
         Some(v)
     }
-    /// Its value rounded outward, a factor of pi taken as pi's bounds.
     fn bound(&self) -> I {
         let pi = I::new(std::f64::consts::PI, std::f64::consts::PI.next_up());
         let mut v = I::point(if self.neg { -1.0 } else { 1.0 });
@@ -135,8 +92,6 @@ impl Coef {
     }
 }
 
-/// A x + B y + C, each coefficient one constant (its bits) or none (0), C
-/// bounded.
 #[derive(Clone, Copy, Debug)]
 struct Lin {
     a: Option<u64>,
@@ -153,14 +108,11 @@ impl Lin {
         Lin { a: a.map(f64::to_bits), b: b.map(f64::to_bits), c: I::point(0.0) }
     }
     fn negated(self) -> Lin {
-        Lin { a: neg_bits(self.a), b: neg_bits(self.b), c: I::new(-self.c.hi, -self.c.lo) }
+        Lin { a: neg_bits(self.a), b: neg_bits(self.b), c: -self.c }
     }
-    /// Through the axis: C exactly 0.
     fn about_axis(&self) -> bool {
         self.c.lo == 0.0 && self.c.hi == 0.0
     }
-    /// Whether (self, v), both through the axis, turn together (v = -B x +
-    /// A y) or against (v = B x - A y): Some(1) or Some(-1).
     fn pairs(&self, v: &Lin) -> Option<f64> {
         if self.a.is_none() && self.b.is_none() || !self.about_axis() || !v.about_axis() {
             return None;
@@ -177,39 +129,27 @@ impl Lin {
 
 #[derive(Clone, Debug)]
 enum Class {
-    /// Kept by every motion of the lead.
     Inv,
     Lin(Lin),
-    /// A kept value plus sign * lin^2 for each term.
     Squares(Vec<(bool, Lin)>),
-    /// k z plus a kept value.
     Axial(Coef),
-    /// k_a angle (+ k_z z) plus a kept value.
     Phase(Coef, Option<Coef>),
-    /// floor of the phase at this instruction.
     Floor(usize),
-    /// Kept by no motion shown.
     No,
 }
 
-/// What `screw` shows of a tape (the module's contract).
 #[derive(Clone, Debug)]
 pub struct Screw {
-    /// The lead, bounded outward.
     pub lead: I,
     invariant: Vec<bool>,
 }
 
 impl Screw {
-    /// Whether instruction `i` (an ssa index) is kept by every screw motion
-    /// of the lead (the module's contract).
     pub fn invariant(&self, i: usize) -> bool {
         self.invariant[i]
     }
 }
 
-/// The tape's screw symmetry about z (the module's contract): None where
-/// it reads no phase of one lead (nothing helical is shown).
 pub fn screw(tape: &Tape) -> Option<Screw> {
     let ssa = &tape.ssa;
     let mut class: Vec<Class> = Vec::with_capacity(ssa.len());
@@ -237,7 +177,6 @@ pub fn screw(tape: &Tape) -> Option<Screw> {
                 (UnOp::Square, Class::Lin(l)) => Class::Squares(vec![(false, l)]),
                 (UnOp::Floor, Class::Phase(..)) => Class::Floor(ins.a as usize),
                 (UnOp::Deg | UnOp::Rad, cl @ (Class::Axial(_) | Class::Phase(..))) => {
-                    // 180 / pi, or pi / 180, exactly.
                     let s = |c: Coef| {
                         if op == UnOp::Deg {
                             c.times(Factor::Num(180f64.to_bits(), false)).times(Factor::Pi(true))
@@ -257,8 +196,7 @@ pub fn screw(tape: &Tape) -> Option<Screw> {
                 let (ca, cb) = (of(0).clone(), of(1).clone());
                 let sub = op == BinOp::Sub;
                 match op {
-                    // The fractional part of a phase whose jump at the cut
-                    // is whole: kept, the lead now required.
+                    // The fractional part of a phase whose jump at the cut is whole: kept.
                     BinOp::Sub if matches!(cb, Class::Floor(q) if q == ins.a as usize) => match ca {
                         Class::Phase(ka, Some(kz)) if whole(&ka) => {
                             // L = -2 pi k_a / k_z.
@@ -275,7 +213,6 @@ pub fn screw(tape: &Tape) -> Option<Screw> {
                     },
                     BinOp::Add | BinOp::Sub => {
                         let flip = |c: Class| if sub { negate(c) } else { c };
-                        // A form plus a constant: its C moved.
                         let moved = |l: Lin, k: u32, s: f64| match constant(k) {
                             Some(c) => Class::Lin(Lin { c: interval::add_o(l.c, I::point(s * c)), ..l }),
                             None => Class::No,
@@ -353,7 +290,6 @@ pub fn screw(tape: &Tape) -> Option<Screw> {
         .then(|| Screw { lead: I::new(lead.lo.abs().min(lead.hi.abs()), lead.lo.abs().max(lead.hi.abs())), invariant: class.iter().map(|c| matches!(c, Class::Inv)).collect() })
 }
 
-/// A class decided, or None to try the other rules.
 fn return_class(c: Class) -> Option<Class> {
     match c {
         Class::No => None,
@@ -372,8 +308,6 @@ fn negate(c: Class) -> Class {
     }
 }
 
-/// A sum of signed squares: kept where it is two of one sign whose forms
-/// turn together (u^2 + v^2), else still a sum.
 fn squares(t: Vec<(bool, Lin)>) -> Class {
     match t[..] {
         [(s, u), (r, v)] if s == r && u.pairs(&v).is_some() => Class::Inv,
@@ -381,8 +315,6 @@ fn squares(t: Vec<(bool, Lin)>) -> Class {
     }
 }
 
-/// Whether a phase's jump at atan2's cut, 2 pi k_a, is a whole number
-/// other than 0, shown exactly.
 fn whole(ka: &Coef) -> bool {
     let j = ka.clone().times(Factor::Num(2f64.to_bits(), false)).times(Factor::Pi(false));
     j.value().is_some_and(|v| v.lo == v.hi && v.lo != 0.0 && v.lo.fract() == 0.0)
@@ -393,9 +325,6 @@ mod tests {
     use super::*;
     use crate::graph::{Graph, NodeId};
 
-    /// thread-iso's phase and fractional part, written as std writes it:
-    /// deg(atan2(y', x')) / 360 - z' / p, then its distance from a crest's
-    /// centre, about the frame (x', y', z').
     fn crest(g: &mut Graph, at: [NodeId; 3], p: f64) -> NodeId {
         let a = g.bin(BinOp::Atan2, at[1], at[0]);
         let d = g.un(UnOp::Deg, a);
@@ -423,8 +352,6 @@ mod tests {
         let mut g = Graph::new();
         let v = vars(&mut g);
         let a = crest(&mut g, v, 0.5);
-        // The mate moved along z and turned half over about x: y and z
-        // negated.
         let h = g.constant(5.5);
         let z = g.sub(v[2], h);
         let (ny, nz) = (g.neg(v[1]), g.neg(z));
@@ -443,14 +370,11 @@ mod tests {
             let v = vars(&mut g);
             let a = crest(&mut g, v, 0.5);
             let b = match case {
-                // Another pitch.
                 0 => crest(&mut g, v, 0.7),
-                // A left-hand thread: the angle against the turn.
                 1 => {
                     let ny = g.neg(v[1]);
                     crest(&mut g, [v[0], ny, v[2]], 0.5)
                 }
-                // Off the axis.
                 _ => {
                     let c = g.constant(0.01);
                     let x = g.sub(v[0], c);
@@ -464,9 +388,6 @@ mod tests {
         }
     }
 
-    /// A mate whose frame is moved off the axis and back (x - -10 - 10,
-    /// as a tapped part placed at its frame writes it) is on the axis, its
-    /// height moved too: kept.
     #[test]
     fn a_frame_moved_off_and_back_is_kept() {
         let mut g = Graph::new();
@@ -487,8 +408,6 @@ mod tests {
 
     #[test]
     fn a_phase_read_whole_is_not() {
-        // The phase itself jumps by 1 at atan2's cut: only its fractional
-        // part is kept.
         let mut g = Graph::new();
         let v = vars(&mut g);
         let a = g.bin(BinOp::Atan2, v[1], v[0]);

@@ -1,7 +1,6 @@
-//! `ink solve`: run a (study ...) and answer its results, probes,
-//! and render.
+//! `ink solve`.
 
-use crate::{SolvedStudy, Study, StudyPhysics};
+use crate::{Report, SolvedStudy, Study, StudyPhysics};
 use ink_core::tape::Tape;
 use ink_core::v3 as vec3;
 use ink_io::{export, render};
@@ -14,10 +13,18 @@ use ink_lang::view::ModelView;
 use serde_json::{Value as J, json};
 use std::sync::Arc;
 
-/// The package's commands.
 pub(crate) static COMMANDS: [Command; 1] = [Command {
     name: "solve",
-    options: &[Opt::reads("study"), Opt::reads("res"), Opt::reads("points"), Opt::writes("render"), Opt::reads("size"), Opt::reads("keys"), Opt::reads("plain")],
+    options: &[
+        Opt::reads("study"),
+        Opt::reads("res"),
+        Opt::reads("points"),
+        Opt::writes("render"),
+        Opt::reads("size"),
+        Opt::reads("keys"),
+        Opt::reads("plain"),
+        Opt::reads("setup"),
+    ],
     help: "Run a (study ...): finite elements on the implicit shape, no mesh. Elastic: displacement, stress, safety
                 factor and buckling factor under fixes and loads, or the lowest natural frequencies ((modes n)); heat:
                 temperatures and flux, steady or over time ((transient ...)). Every number is an estimate; ink require
@@ -26,34 +33,32 @@ pub(crate) static COMMANDS: [Command; 1] = [Command {
                 [--points '[[x,y,z]]'] (probe displacement and stress, or temperature, at points)
                 [--render FILE.png] (the part coloured by stress or temperature, deformed) [--size PX] [--keys K]
                 [--plain] (the setup and results in words: where each fix and load landed, the material, the bodies)
+                [--setup] (set up only, nothing solved: the loads' totals and where each load and fix landed, in the
+                solve's keys, in the time the solve's setup takes; no results or probes, and reactions only where ink
+                already holds the study's solve)
                 example: ink solve examples/beam.ink",
-    tool: r#"Runs a (study ...): FEA, elastic (with buckling, or modes) or heat (steady or transient). {"study": "load", "res": 1, "points": [[0, 0, 10]], "render": "stress.png", "size": 1024, "keys": "von_mises_mpa"}"#,
+    tool: r#"Runs a (study ...): FEA, elastic (with buckling, or modes) or heat (steady or transient). {"study": "load", "res": 1, "points": [[0, 0, 10]], "render": "stress.png", "size": 1024, "keys": "von_mises_mpa"}; set up only, nothing solved: {"setup": true}"#,
     run: ink_lang::command::Run::Model(cmd_solve),
 }];
 
-fn run_study(s: &mut ModelView, name: &str, res: Option<f64>) -> Result<SolvedStudy, InkError> {
-    // What it reads of the model, at the motion's worst moment.
-    let ctx = match s.at_worst(Some("sim"), name)? {
-        Some((ctx, _)) => ctx,
-        None => s.ctx.clone(),
-    };
-    SolvedStudy::run(&mut s.doc, &ctx, name, &RunOpts { res, ..RunOpts::default() })
+fn add_inexact_reads(s: &ModelView, out: &mut J, name: &str) {
+    if let Some(e) = s.doc.ext.iter().find(|e| e.name == name) {
+        let roots = s.doc.form_inputs(e);
+        inexact_reads(s, out, &roots);
+    }
 }
 
-/// A solve's answer; `margin`, the support margin it was solved with
-/// (cells this close to a fix are reported apart).
-fn study_summary(sv: &SolvedStudy, margin: f64) -> J {
-    let r = &sv.sol.report;
-    // A force's total is a vector (N); a heat load's a power (W), one
-    // number, which the solver keeps in the first component.
-    let heat = matches!(sv.physics, StudyPhysics::Heat { .. });
-    let total = |v: [f64; 3]| if heat { n(v[0]) } else { v3(v) };
-    let applied: Vec<J> = r
-        .applied
+/// A heat load's power (W) is kept in a force's (N) first component.
+fn total(heat: bool, v: [f64; 3]) -> J {
+    if heat { n(v[0]) } else { v3(v) }
+}
+
+fn loads_of(r: &Report, heat: bool) -> Vec<J> {
+    r.applied
         .iter()
         .enumerate()
         .map(|(i, (k, v))| {
-            let mut load = json!({"name": k, "total": total(*v)});
+            let mut load = json!({"name": k, "total": total(heat, *v)});
             if !heat && let Some(m) = r.applied_moments.get(i) {
                 load["moment_nmm"] = v3(*m);
             }
@@ -62,19 +67,62 @@ fn study_summary(sv: &SolvedStudy, margin: f64) -> J {
             }
             load
         })
-        .collect();
-    let reactions: Vec<J> = r
-        .reactions
+        .collect()
+}
+
+fn grid_of(r: &Report, h: f64) -> J {
+    json!({"cells_full": r.cells_full, "cells_cut": r.cells_cut, "cells_refined": r.cells_refined, "memory_estimate_mb": n(r.memory_estimate / 1048576.0), "refined_res": n(h / f64::from(1u32 << r.refine_depth)), "nodes": r.nodes, "dofs": r.dofs, "clamped_volume_mm3": n(r.clamped_volume),
+           "material_volume_mm3": n(r.volume), "dropped_floating_cells": r.dropped_cells, "dropped_floating_volume_mm3": n(r.dropped_volume),
+           "dropped_sliver_volume_mm3": n(r.sliver_volume),
+           "unresolved_material_fraction": n(r.unresolved_volume / r.volume.max(1e-300))})
+}
+
+/// About 10% of a 5-cell wall sits in under-half-full cells; a quarter means walls of about 2 cells.
+fn unresolved_warning(r: &Report, h: f64, physics: StudyPhysics) -> Option<String> {
+    let unresolved = r.unresolved_volume / r.volume.max(1e-300);
+    (unresolved > 0.25).then(|| {
+        let (what, peak) = match physics {
+            StudyPhysics::Heat { .. } => ("conductance", "local temperature gradients and fluxes"),
+            StudyPhysics::Elastic { .. } => ("stiffness", "peak stresses"),
+        };
+        format!(
+            "{:.0}% of the material is in cells under half full at {} mm cells: walls about 2 cells thick or thinner, or faces just past the grid's planes. \
+             Their {what} is averaged in, and {peak} there are read from the fuller cell under them, out to the surface; \
+             the percentiles leave them out. If a wall is under 2 cells thick, refine --res",
+            unresolved * 100.0,
+            measured(h)
+        )
+    })
+}
+
+/// `lines_mm2` is sum |n_a| dA by lines through the cells.
+fn surface_measures(r: &Report, out: &mut J) {
+    if !r.surface_measures.is_empty() {
+        out["surface_measures"] = json!(
+            r.surface_measures.iter().map(|m| json!({"name": m.name, "kind": m.kind, "covered_mm2": n(m.covered), "lines_mm2": n(m.lines), "uncertainty_mm2": n(m.uncertainty), "shortfall_mm2": n(m.shortfall), "excess_mm2": n(m.excess)})).collect::<Vec<_>>()
+        );
+    }
+}
+
+fn reactions_of(r: &Report, heat: bool) -> Vec<J> {
+    r.reactions
         .iter()
         .enumerate()
         .map(|(i, (k, v))| {
-            let mut rx = json!({"name": k, "total": total(*v)});
+            let mut rx = json!({"name": k, "total": total(heat, *v)});
             if !heat && let Some(m) = r.reaction_moments.get(i) {
                 rx["moment_nmm"] = v3(*m);
             }
             rx
         })
-        .collect();
+        .collect()
+}
+
+fn study_summary(sv: &SolvedStudy, margin: f64) -> J {
+    let r = &sv.sol.report;
+    let heat = matches!(sv.physics, StudyPhysics::Heat { .. });
+    let applied = loads_of(r, heat);
+    let reactions = reactions_of(r, heat);
     let mut sum = [0.0; 3];
     let mut scale = 0.0f64;
     for (_, v) in r.applied.iter().chain(&r.reactions) {
@@ -86,8 +134,7 @@ fn study_summary(sv: &SolvedStudy, margin: f64) -> J {
     let (lo, hi) = sv.sol.bounds;
     let span = vec3::norm(vec3::sub(hi, lo));
     let (moment_imbalance, moment_scale) = if !heat && (!r.applied_moments.is_empty() || !r.reaction_moments.is_empty()) {
-        // The report keeps moments about the model's origin. Measure balance
-        // about the part's center so the residual and its scale move with it.
+        // Report moments are about the origin; balance about the part's centre so the scale moves with it.
         let center = vec3::scale(vec3::add(lo, hi), 0.5);
         let mut msum = [0.0; 3];
         let mut mscale = 0.0f64;
@@ -105,8 +152,6 @@ fn study_summary(sv: &SolvedStudy, margin: f64) -> J {
     let fscale = if !heat && span > 0.0 { scale.max(moment_scale / span) } else { scale };
     let force_imbalance = vec3::norm(sum) / fscale.max(1e-300);
     let imbalance = force_imbalance.max(moment_imbalance.unwrap_or(0.0));
-    let unresolved = r.unresolved_volume / r.volume.max(1e-300);
-    // A peak, or why there is none (a failed solve; no cell to measure).
     let peak = |e: Result<crate::Extreme, String>, extra: J| match e {
         Ok(e) => {
             let mut o = json!({"value": n(e.value), "at": v3(e.at)});
@@ -117,11 +162,12 @@ fn study_summary(sv: &SolvedStudy, margin: f64) -> J {
         }
         Err(why) => json!({"value": null, "unavailable": why}),
     };
-    let pct = match sv.sol.cell_scalar_percentiles(&[0.5, 0.9, 0.99]) {
+    // Called after the peaks: the corners they find are left out of the percentiles too.
+    let pct = || match sv.sol.cell_scalar_percentiles(&[0.5, 0.9, 0.99]) {
         Ok(p) => json!({"p50": n(p[0]), "p90": n(p[1]), "p99": n(p[2])}),
         Err(why) => json!({"unavailable": why}),
     };
-    let results = match sv.physics {
+    let mut results = match sv.physics {
         _ if r.failure.is_some() => json!({"unavailable": r.failure}),
         StudyPhysics::Elastic { .. } if !r.modes.is_empty() => {
             let modes: Vec<J> = r
@@ -137,17 +183,18 @@ fn study_summary(sv: &SolvedStudy, margin: f64) -> J {
         }
         StudyPhysics::Elastic { .. } => {
             let m = sv.sol.max_cell_scalar();
-            // The peak's nearest support margin: how far, and whose; at its
-            // edge, a note saying what that means.
-            // What it leaves out: the margin of each fix that holds
-            // rigidly; a plane of symmetry has none.
+            // A symmetry plane holds no support margin.
             let (planes, held): (Vec<_>, Vec<_>) = sv.fix_names.iter().zip(sv.sol.plane_holds.iter().chain(std::iter::repeat(&false))).partition(|(_, p)| **p);
             let names = |v: &[(&String, &bool)]| v.iter().map(|(n, _)| format!("'{n}'")).collect::<Vec<_>>().join(", ");
-            let mut excludes = if held.is_empty() {
-                "nothing: no fix has a stress margin".to_string()
-            } else {
-                format!("cells within {} mm of fix {} (the support margin, max_von_mises_near_supports_mpa)", (margin * 1e4).round() / 1e4, names(&held))
-            };
+            let corners = sv.sol.max_near_corners();
+            let mut excludes: Vec<String> = Vec::new();
+            if !held.is_empty() {
+                excludes.push(format!("cells within {} mm of fix {} (the support margin, max_von_mises_near_supports_mpa)", (margin * 1e4).round() / 1e4, names(&held)));
+            }
+            if let Some((_, within)) = &corners {
+                excludes.push(format!("points within {} mm of a sharp inside corner load passes (max_von_mises_near_corners_mpa)", (within * 1e4).round() / 1e4));
+            }
+            let mut excludes = if excludes.is_empty() { "nothing: no fix has a stress margin, and load passes no sharp inside corner".to_string() } else { excludes.join("; ") };
             if !planes.is_empty() {
                 let (one, many) = (planes.len() == 1, names(&planes));
                 excludes += &format!(
@@ -157,8 +204,6 @@ fn study_summary(sv: &SolvedStudy, margin: f64) -> J {
                 );
             }
             let mut stress_peak = json!({"excludes": excludes});
-            // The surface a peak lies on, where it does: its tightest concave radius
-            // in its cells, which a peak's read needs (RESOLVED_RADIUS_CELLS).
             let surface = |at: [f64; 3]| {
                 sv.peak_surface(at).map(|(r, h)| json!({"radius_mm": n(r), "cell_mm": n(h), "cells_per_radius": n(r / h), "resolved": r / h >= crate::RESOLVED_RADIUS_CELLS}))
             };
@@ -180,21 +225,21 @@ fn study_summary(sv: &SolvedStudy, margin: f64) -> J {
                 "max_von_mises_mpa": peak(m.clone(), stress_peak),
                 "max_von_mises_near_supports_mpa": sv.sol.max_near_supports().map(|e| json!({"value": n(e.value), "at": v3(e.at), "within_mm": n(margin),
                     "note": "the peak within the support margin: a fix holds its region rigidly, so stress at its edge is singular (it grows as res shrinks): it bounds nothing; model the support's contact to read it"})),
-                "von_mises_percentiles_mpa": pct,
+                "max_von_mises_near_corners_mpa": corners.map(|(e, within)| json!({"value": n(e.value), "at": v3(e.at), "within_mm": n(within),
+                    "note": "the peak within the margin of a sharp inside corner: where load passes the corner its stress is unbounded (it grows as res shrinks): it bounds nothing; round the corner to read it"})),
+                "von_mises_percentiles_mpa": pct(),
                 "compliance_nmm": if sv.moved { json!({"value": null, "unavailable": crate::MOVED_COMPLIANCE}) } else { n(r.energy) },
             });
             if let Some(w) = sv.max_rotation() {
                 res["max_rotation_deg"] = json!({"value": n(w.value.to_degrees()), "at": v3(w.at)});
             }
-            // Its linear buckling (every static elastic solve that
-            // converged): the loads times the factor buckle it.
             if let Some(b) = &r.buckle {
                 res["buckling"] = match b.answer() {
                     Some((low, f)) if f.is_infinite() && low.is_finite() => json!({"factor": null, "low": n(low),
                         "note": if b.iterations == 0 { "no buckling mode: no cell's stress is compressive beyond rounding, which excludes factors below `low`, not above" } else { "no buckling mode found: its search found no direction the loads compress, and excluded factors below `low`, not above" },
                         "iterations": b.iterations, "solve_ms": n(b.ms)}),
-                    Some((_, f)) if f.is_infinite() => json!({"factor": "none",
-                        "note": if b.iterations == 0 { "no buckling mode: no cell's stress is compressive, so nothing can buckle" } else { "no buckling mode: its search excluded every factor" },
+                    // Only the no-search case has an infinite low end.
+                    Some((_, f)) if f.is_infinite() => json!({"factor": "none", "note": "no buckling mode: no cell's stress is compressive, so nothing can buckle",
                         "iterations": b.iterations, "solve_ms": n(b.ms)}),
                     Some((low, f)) => json!({"factor": n(f), "low": n(low), "at": v3(b.at), "mode": "(study-field study displacement (mode 1))",
                         "iterations": b.iterations, "solve_ms": n(b.ms)}),
@@ -212,18 +257,19 @@ fn study_summary(sv: &SolvedStudy, margin: f64) -> J {
             }
             if let StudyPhysics::Elastic { yield_strength: Some(_), .. } = sv.physics {
                 let y = sv.yield_strength.map_or(json!("a field"), n);
+                let between = |b: crate::Extreme| {
+                    json!({"value": n(b.value), "at": v3(b.at),
+                        "note": "the least the factor can be in the cells not of one material: each one's least yield over the stress's bound over it; refine res to close it"})
+                };
                 res["min_safety_factor"] = match sv.min_safety_factor() {
                     Ok(e) => {
                         let mut o = json!({"value": n(e.value), "at": v3(e.at), "yield_mpa": y});
                         if let Some(s) = surface(e.at) {
                             o["surface"] = s;
                         }
-                        // Where the yield falls inside a cell below its reads:
-                        // the least the factor can be there, as a claim counts it.
                         for (key, near) in [("yield_between_reads", false), ("yield_between_reads_near_supports", true)] {
                             if let Some(b) = sv.safety_factor_between_reads(near).filter(|b| b.value < e.value) {
-                                o[key] = json!({"value": n(b.value), "at": v3(b.at),
-                                    "note": "the least the factor can be in the cells not of one material: each one's least yield over the stress's bound over it; refine res to close it"});
+                                o[key] = between(b);
                             }
                         }
                         o
@@ -231,8 +277,7 @@ fn study_summary(sv: &SolvedStudy, margin: f64) -> J {
                     Err(why) => {
                         let mut o = json!({"value": null, "yield_mpa": y, "unavailable": why});
                         if let Some(b) = sv.safety_factor_between_reads(false) {
-                            o["yield_between_reads"] = json!({"value": n(b.value), "at": v3(b.at),
-                                "note": "the least the factor can be in the cells not of one material: each one's least yield over the stress's bound over it; refine res to close it"});
+                            o["yield_between_reads"] = between(b);
                         }
                         o
                     }
@@ -242,15 +287,13 @@ fn study_summary(sv: &SolvedStudy, margin: f64) -> J {
         }
         StudyPhysics::Heat { .. } => {
             let tmin = (0..sv.sol.node_idx.len()).map(|i| sv.sol.nodal(i)[0]).fold(f64::INFINITY, f64::min);
+            let flux = peak(sv.sol.max_cell_scalar(), json!({}));
             json!({"max_temperature": peak(sv.sol.max_nodal(), json!({})), "min_temperature": n(tmin),
-                   "max_heat_flux_w_mm2": peak(sv.sol.max_cell_scalar(), json!({})),
-                   "heat_flux_percentiles": pct})
+                   "max_heat_flux_w_mm2": flux,
+                   "heat_flux_percentiles": pct()})
         }
     };
-    let mut results = results;
     if let (Some(tp), Some((pt, pv, at)), None) = (r.peak_time, r.peak, &r.failure) {
-        // Transient heat: the peak temperature over time, where and when it
-        // is; the fields are the final state.
         let stride = r.history.len().div_ceil(60).max(1);
         let hist: Vec<J> = r.history.iter().step_by(stride).map(|&(t, v)| json!([n(t), n(v)])).collect();
         let mut transient = json!({
@@ -267,22 +310,7 @@ fn study_summary(sv: &SolvedStudy, margin: f64) -> J {
         results["transient"] = transient;
         results["max_temperature"] = json!({"value": n(pv), "at": v3(at), "time_s": n(pt)});
     }
-    let mut warnings = Vec::new();
-    // Some material sits in cells under half full at every surface (about
-    // 10% of a wall 5 cells thick); a quarter means walls of about 2 cells.
-    if unresolved > 0.25 {
-        let (what, peak) = match sv.physics {
-            StudyPhysics::Heat { .. } => ("conductance", "local temperature gradients and fluxes"),
-            StudyPhysics::Elastic { .. } => ("stiffness", "peak stresses"),
-        };
-        warnings.push(format!(
-            "{:.0}% of the material is in cells under half full at {} mm cells: walls about 2 cells thick or thinner, or faces just past the grid's planes. \
-             Their {what} is averaged in, and {peak} there are read from the fuller cell under them, out to the surface; \
-             the percentiles leave them out. If a wall is under 2 cells thick, refine --res",
-            unresolved * 100.0,
-            measured(sv.sol.h)
-        ));
-    }
+    let mut warnings: Vec<String> = unresolved_warning(r, sv.sol.h, sv.physics).into_iter().collect();
     warnings.extend(sv.kinematics_warning());
     warnings.extend(r.warnings.iter().cloned());
     warnings.extend(r.incomplete.iter().map(|e| e.reason(r)));
@@ -303,18 +331,12 @@ fn study_summary(sv: &SolvedStudy, margin: f64) -> J {
     let mut out = json!({
         "res": n(sv.sol.h),
         "warnings": warnings,
-        "grid": {"cells_full": r.cells_full, "cells_cut": r.cells_cut, "cells_refined": r.cells_refined, "memory_estimate_mb": n(r.memory_estimate / 1048576.0), "refined_res": n(sv.sol.h / f64::from(1u32 << r.refine_depth)), "nodes": r.nodes, "dofs": r.dofs, "clamped_volume_mm3": n(r.clamped_volume),
-                 "material_volume_mm3": n(r.volume), "dropped_floating_cells": r.dropped_cells, "dropped_floating_volume_mm3": n(r.dropped_volume),
-                 "dropped_sliver_volume_mm3": n(r.sliver_volume),
-                 "unresolved_material_fraction": n(r.unresolved_volume / r.volume.max(1e-300))},
+        "grid": grid_of(r, sv.sol.h),
         "solver": {"multigrid_levels": r.levels, "iterations": r.iterations, "relative_residual": n(r.residual), "cached": r.cached,
                    "converged": r.converged, "failure": r.failure, "setup_ms": n(r.setup_ms), "solve_ms": n(r.solve_ms)},
         "results": results,
         "loads": applied,
         "reactions": reactions,
-        // A load's total is a force (N, a vector), or a heat study's power
-        // (W, a number); for elastic studies, `equilibrium_imbalance` covers
-        // both force and moment balance (`moment_imbalance` reports moments).
         "equilibrium_imbalance": n(imbalance),
     });
     if let Some(m) = moment_imbalance {
@@ -323,19 +345,75 @@ fn study_summary(sv: &SolvedStudy, margin: f64) -> J {
     if !free.is_empty() {
         out["free_motions"] = json!(free);
     }
-    // Each integral over a region's surface: the surface its facets
-    // covered and the same measure by lines through the cells (mm2, sum
-    // |n_a| dA), how far the lines' may be off, and what the integral missed.
-    if !r.surface_measures.is_empty() {
-        out["surface_measures"] = json!(
-            r.surface_measures.iter().map(|m| json!({"name": m.name, "kind": m.kind, "covered_mm2": n(m.covered), "lines_mm2": n(m.lines), "uncertainty_mm2": n(m.uncertainty), "shortfall_mm2": n(m.shortfall), "excess_mm2": n(m.excess)})).collect::<Vec<_>>()
-        );
-    }
+    surface_measures(r, &mut out);
     out
 }
 
-/// Turbo at t in 0..1, as std's `color-map` draws it (its published
-/// degree-5 fit, sRGB).
+/// `ink solve --setup`: the setup's part of a solve's answer, in the same keys.
+fn set_up_only(s: &mut ModelView, name: &str, res: Option<f64>, plain: bool) -> Result<J, InkError> {
+    let (ctx, run_with) = match s.at_worst(Some("sim"), name)? {
+        Some((ctx, notes)) => (ctx, Some(notes.join("; "))),
+        None => (s.ctx.clone(), None),
+    };
+    let (mut landing, physics, shape, solved) = crate::set_up_study(&mut s.doc, &ctx, name, res)?;
+    let heat = matches!(physics, StudyPhysics::Heat { .. });
+    // A study ink holds solved answers with its reactions: they are that solve's, as `ink solve` gives them.
+    // Not a modes study's: its reactions are of a mode shape, which only its solve's results say.
+    let reactions = solved.filter(|r| r.modes.is_empty()).map(|solved| {
+        let rx = reactions_of(&solved, heat);
+        (landing.report.reactions, landing.report.reaction_moments, landing.report.fix_footprints) = (solved.reactions, solved.reaction_moments, solved.fix_footprints);
+        rx
+    });
+    let reacted = reactions.is_some();
+    let l = &landing;
+    let r = &l.report;
+    let st = s.doc.form::<Study>(name).expect("a study set up");
+    let mut warnings: Vec<String> = unresolved_warning(r, l.h, physics).into_iter().collect();
+    warnings.extend(r.warnings.iter().cloned());
+    warnings.extend(r.incomplete.iter().map(|e| e.reason_with(r, &|i| st.fixes.get(i).map_or_else(String::new, |f| f.name.clone()))));
+    warnings.extend(crate::dropped_material(r, physics));
+    let mut out = json!({
+        "setup_only": true,
+        "study": name,
+        "res": n(l.h),
+        "sources": format!("{:032x}", s.doc.sources()),
+        "solved_at_t_s": n(ctx.t),
+        "warnings": warnings,
+        "grid": grid_of(r, l.h),
+        "solver": {"setup_ms": n(r.setup_ms), "cached": r.cached},
+        "loads": loads_of(r, heat),
+    });
+    if let Some(rx) = reactions {
+        out["reactions"] = J::Array(rx);
+        out["reactions_from"] = json!("the solve ink already holds for this setup; ink solve gives its results");
+    }
+    surface_measures(r, &mut out);
+    if let Some(notes) = run_with {
+        out["run_with"] = json!(notes);
+    }
+    if let Some(m) = material(s, physics) {
+        out["material"] = m;
+    }
+    crate::receipt::add(&mut out, s, &crate::receipt::Of::set_up(l, physics, (&shape, &ctx), reacted), name);
+    if plain {
+        return Ok(json!({"plain": crate::receipt::words::of(&out)}));
+    }
+    add_inexact_reads(s, &mut out, name);
+    Ok(out)
+}
+
+/// A heat study's material is the receipt's alone.
+fn material(s: &ModelView, physics: StudyPhysics) -> Option<J> {
+    let StudyPhysics::Elastic { e, nu, yield_strength, .. } = physics else { return None };
+    let num = |f| s.doc.g.as_const(f).map_or(json!("a field"), n);
+    let mut m = json!({"E_mpa": num(e), "nu": num(nu)});
+    if let Some(y) = yield_strength {
+        m["yield_mpa"] = num(y);
+    }
+    Some(m)
+}
+
+/// Turbo (its published degree-5 sRGB fit), as std's `color-map`.
 fn turbo(t: f64) -> [f32; 3] {
     const C: [[f64; 6]; 3] = [
         [59.28637943, -152.94239396, 132.13108234, -42.66032258, 4.61539260, 0.13572138],
@@ -346,7 +424,6 @@ fn turbo(t: f64) -> [f32; 3] {
     C.map(|c| c.iter().fold(0.0, |a, k| a * t + k).clamp(0.0, 1.0) as f32)
 }
 
-/// Why a probe's row is null: its point lies in no cell the study solved.
 const OUTSIDE: &str = "in no cell of the solve: not in the study's material (air, a bore, a gap) or in material dropped from it (floating, a sliver)";
 
 fn cmd_solve(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
@@ -355,37 +432,33 @@ fn cmd_solve(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
         return Err(InkError { hint: Some("add (study name (shape f) (elastic ...) (fix ...) (load ...)); see ink spec".into()), ..InkError::msg("document has no studies") });
     }
     let name = form_named::<Study>(s, "study", a, "study")?;
+    let setup = a.flag("setup")?;
     let inputs = s.doc.form_inputs(s.doc.ext_form(Some("sim"), &name).expect("selected study"));
     s.want(&inputs)?;
     let res = a.cell("res")?;
+    if setup {
+        return set_up_only(s, &name, res, a.get("plain").is_some());
+    }
     if let Some(p) = a.get("render").filter(|p| !p.to_ascii_lowercase().ends_with(".png")) {
         return Err(InkError::msg(format!("--render {p}: the render is a PNG; name the file .png")));
     }
-    let sv = run_study(s, &name, res)?;
+    let worst = s.at_worst(Some("sim"), &name)?;
+    let ctx = worst.as_ref().map_or_else(|| s.ctx.clone(), |(ctx, _)| ctx.clone());
+    let sv = SolvedStudy::run(&mut s.doc, &ctx, &name, &RunOpts { res, ..RunOpts::default() })?;
     let mut out = study_summary(&sv, sv.margin);
     out["study"] = json!(name);
-    // A load that reads the model: the moment it was taken at, and what that can miss.
-    if let Some((_, notes)) = s.at_worst(Some("sim"), &name)? {
+    out["sources"] = json!(format!("{:032x}", s.doc.sources()));
+    if let Some((_, notes)) = &worst {
         out["run_with"] = json!(notes.join("; "));
     }
-    // The material as solved.
-    if let StudyPhysics::Elastic { e, nu, .. } = sv.physics {
-        let num = |f| s.doc.g.as_const(f).map_or(json!("a field"), n);
-        let mut m = json!({"E_mpa": num(e), "nu": num(nu)});
-        if let StudyPhysics::Elastic { yield_strength: Some(y), .. } = sv.physics {
-            m["yield_mpa"] = num(y);
-        }
+    out["solved_at_t_s"] = n(ctx.t);
+    if let Some(m) = material(s, sv.physics) {
         out["material"] = m;
     }
-    // A solve is an estimate, as a claim on it is: no guaranteed bound.
     out["accuracy"] = J::Null;
     out["estimate"] = json!(format!("a finite-cell solve on cells of {} mm, not a bound", sv.sol.h));
-    // Where its supports and loads landed, its material's sources, the bodies it left out.
-    crate::receipt::add(&mut out, s, &sv, &name);
+    crate::receipt::add(&mut out, s, &crate::receipt::Of::solved(&sv), &name);
     if a.get("plain").is_some() {
-        if a.get("points").or(a.get("render")).is_some() {
-            return Err(InkError::msg("--plain does not combine with --points or --render"));
-        }
         return Ok(json!({"plain": crate::receipt::words::of(&out)}));
     }
 
@@ -403,7 +476,6 @@ fn cmd_solve(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
                         "von_mises_mpa": n(scalar), "cell_material_fraction": n(frac), "estimate": probe_estimate(sv.sol.h, frac)}),
                     StudyPhysics::Heat { .. } => json!({"point": v3(p), "temperature": n(u[0]), "heat_flux_w_mm2": v3([f[0], f[1], f[2]]), "cell_material_fraction": n(frac), "estimate": probe_estimate(sv.sol.h, frac)}),
                 },
-                // Its row null, and why beside it (Records keeps it whatever --keys picks).
                 _ => json!({"point": v3(p), "outside": OUTSIDE}),
             })
             .collect();
@@ -413,7 +485,7 @@ fn cmd_solve(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
     if let Some(path) = a.get("render") {
         let st = s.doc.form::<Study>(&name).unwrap();
         let shape = st.shape;
-        let (lo, hi, _) = s.bounds(shape).unwrap();
+        let (lo, hi, _) = s.bounds_checked(shape).map_err(|_| InkError::bounds_stopped(&name))?.ok_or_else(|| InkError::msg(format!("study '{name}': shape is empty")))?;
         let h = max_extent(lo, hi) / 200.0;
         let f = s.doc.clip(shape, [lo[0] - h, lo[1] - h, lo[2] - h], [hi[0] + h, hi[1] + h, hi[2] + h]);
         let m = mesh::mesh(&Arc::new(Tape::new(&s.doc.g, f)), &s.ctx, lo, hi, h);
@@ -426,12 +498,9 @@ fn cmd_solve(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
             (0.0, sv.sol.max_cell_scalar().map_or(0.0, |e| e.value))
         };
         let colors: Vec<[f32; 3]> = scalars.iter().map(|v| v.map(|v| turbo((v - vmin) / (vmax - vmin).max(1e-300))).unwrap_or([0.6, 0.6, 0.6])).collect();
-        // The displacement drawn as 5% of the part's size.
         let d = if heat { 0.0 } else { sv.sol.max_nodal().map_or(0.0, |e| e.value) };
         let deform = if d > 0.0 { 0.05 * max_extent(lo, hi) / d } else { 0.0 };
-        // Every vertex moved by the solution near it, continued past the
-        // cells (value_near): one left where it is while its neighbours move
-        // folds the triangles between them.
+        // value_near, not value_at: a vertex left unmoved beside moving ones folds the triangles.
         let mut shown = m.clone();
         if deform > 0.0 {
             for v in shown.verts.iter_mut() {
@@ -454,16 +523,11 @@ fn cmd_solve(s: &mut ModelView, a: &Args) -> Result<J, InkError> {
             "quantity": if heat { "temperature" } else { "von Mises stress" }, "range": json!([n(vmin), n(vmax)]),
             "deformation_scale": n(deform), "layout": "2x2: iso, top, front, right; under them the colour scale, with its range and units"});
     }
-    if let Some(e) = s.doc.ext.iter().find(|e| e.name == name) {
-        let roots = s.doc.form_inputs(e);
-        inexact_reads(s, &mut out, &roots);
-    }
+    add_inexact_reads(s, &mut out, &name);
     Ok(out)
 }
 
-/// What a probe's numbers are: one read on one grid, its grid's error not measured (a claim's ladder
-/// measures one), not a bound; in a cell part material, a stress (a flux) that scatters about the true one
-/// by a share finer cells do not shrink (a Lamé ring's bore read 26% low on 0.2 mm cells, 2% high on 0.25).
+/// A Lamé ring's bore read 26% low on 0.2 mm cells, 2% high on 0.25: cut-cell scatter finer cells do not shrink.
 fn probe_estimate(h: f64, frac: f64) -> String {
     let one = format!("one read on cells of {h} mm, its grid error not measured: not a bound (a claim on it measures one)");
     if frac < 1.0 {
@@ -477,9 +541,6 @@ fn probe_estimate(h: f64, frac: f64) -> String {
 mod tests {
     use super::*;
 
-    /// `ink solve --render`'s colour map is std's `color-map` (a viewer
-    /// can draw a result's legend from that): one map, the same at every
-    /// value, its coefficients written in both.
     #[test]
     fn the_render_s_colour_map_is_std_s() {
         static REGISTRY: ink_lang::Registry = ink_lang::Registry::new(&[&crate::Sim]);

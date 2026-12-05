@@ -1,69 +1,32 @@
-//! `(check TEST VALUE)`: a condition a builder states on its inputs.
-//! VALUE is returned unchanged; TEST is kept, with where it was stated, and
-//! `ink check` reports a failing one as a warning (Doc::check_failures), at
-//! the params' values and moment it is run at: every check loading ran,
-//! in the checked file and in what it imports. Two tests:
-//!
-//! - `(value E CMP V)`: a number of params and t, compared as a value claim;
-//! - `(path-thickness PTS >= R)`: the thickness of the polyline PTS (its
-//!   reach, `path_thickness`). A body made by moving a section along a path
-//!   is free of self-overlap when the thickness is at least the section's
-//!   reach from the path.
-//!
-//! `(offset F d)` states one of its own: that F's value is the distance it
-//! grows (or shrinks) the shape by (ink_core::distance).
-
 use super::*;
 use ink_core::v3::{cross, dot, norm, sub};
 use ink_kernel::ranged::Cmp;
 
-/// A path whose first and last points are closer than this (mm) is a loop:
-/// std.ink's path-closes, which its sweeps select their ends by.
 pub const LOOP_GAP: f64 = 1e-9;
 
-/// A condition stated by `check`.
 #[derive(Clone, Debug)]
 pub struct Check {
     pub test: Test,
-    /// The test as written.
     pub text: String,
-    /// The top-level form it was stated under (file:line (head name ...)),
-    /// and the calls it was stated in, outermost first: `name (file:line)`.
     pub site: String,
     pub calls: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
 pub enum Test {
-    Value {
-        e: NodeId,
-        cmp: Cmp,
-        v: NodeId,
-    },
-    /// The path's points (x, y, z; z is 0 for a path in the plane).
-    PathThickness {
-        pts: Vec<[NodeId; 3]>,
-        v: NodeId,
-    },
-    /// `(offset F d)`: F (as it grows, distance::exact) is the distance on
-    /// the side d grows or shrinks it by.
-    Offset {
-        f: NodeId,
-        d: NodeId,
-    },
+    Value { e: NodeId, cmp: Cmp, v: NodeId },
+    PathThickness { pts: Vec<[NodeId; 3]>, v: NodeId },
+    Offset { f: NodeId, d: NodeId },
 }
 
 impl Test {
     fn nodes(&self) -> Vec<NodeId> {
         match self {
-            Test::Value { e, v, .. } => vec![*e, *v],
+            Test::Value { e, v, .. } | Test::Offset { f: e, d: v } => vec![*e, *v],
             Test::PathThickness { pts, v, .. } => pts.iter().flatten().copied().chain([*v]).collect(),
-            Test::Offset { f, d } => vec![*f, *d],
         }
     }
 
-    /// The nodes whose params and moment a warning names: an offset's
-    /// distance, not its shape's sizes.
     fn shown(&self) -> Vec<NodeId> {
         match self {
             Test::Offset { d, .. } => vec![*d],
@@ -71,8 +34,6 @@ impl Test {
         }
     }
 
-    /// The kind of test and its comparison, which with its nodes say what
-    /// it tests.
     fn kind(&self) -> u8 {
         match self {
             Test::Value { cmp, .. } => 1 + *cmp as u8,
@@ -82,9 +43,6 @@ impl Test {
     }
 }
 
-/// Where a path is thinnest: `radius` is half the distance between two
-/// stretches (at stations `s` along it, at `at`), or the reach at which the
-/// mitred ends of a segment cross (one station, the segment's middle).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Thin {
     pub radius: f64,
@@ -92,37 +50,8 @@ pub struct Thin {
     pub at: Vec<V3>,
 }
 
-/// How thin a path is where it is thinner than `cap`, if anywhere: the
-/// tightest bend and the closest pair of distant stretches, and how many
-/// segment pairs come closer than 2 cap. A path whose first and last points
-/// coincide is a loop: it has no ends, and it bends where it closes.
-///
-/// The thickness of a curve (Gonzalez and Maddocks' global radius of
-/// curvature; for polygons, Rawdon's) is the least of its radius of
-/// curvature and half the distance between stretches that face each other:
-/// a pair of points whose chord is perpendicular to the path at both ends
-/// (doubly critical), which excludes pairs that are merely near along a
-/// bend. A tube of radius r about the curve overlaps itself iff the
-/// thickness is below r; a section of reach r (its farthest point from the
-/// path) is then clear when the thickness is at least r.
-///
-/// A polyline bends at its joints, which std's sweeps mitre (the plane
-/// halving the turn). Segment i, of length L along u, holds its two mitres
-/// apart within reach r iff L >= r |m|, where m = n1 - n0, the mitre at its
-/// end n1 = perp(u') / (1 + u . u') for the next direction u' (perp: the
-/// part square to u), and n0 the same of the previous direction: a point
-/// w of the section (square to u) meets the start mitre at w . n0 along u,
-/// the end one at L + w . n1. Turns the same way add (a U-turn needs L >=
-/// 2 r), a jog's opposite turns cancel, and a path's ends are cut square
-/// (no term); a circle of radius rho sampled by n segments gives rho
-/// cos(pi / n). Pairs are segments two or more apart; the closest points
-/// of two segments are doubly critical when each is inside its segment, or
-/// a vertex the path does not approach the other point from beyond (a
-/// path's ends always are).
 pub fn path_thickness(pts: &[V3], cap: f64) -> (Option<Thin>, Option<Thin>, usize) {
     let at = |a: V3, d: V3, s: f64| [a[0] + d[0] * s, a[1] + d[1] * s, a[2] + d[2] * s];
-    // Repeated points (an arc sampled from the tangent point a run ends at)
-    // make no segment.
     let scale = pts.iter().flatten().fold(1.0f64, |m, c| m.max(c.abs()));
     let eps = 1e-12 * scale;
     let mut p: Vec<V3> = Vec::with_capacity(pts.len());
@@ -131,9 +60,6 @@ pub fn path_thickness(pts: &[V3], cap: f64) -> (Option<Thin>, Option<Thin>, usiz
             p.push(q);
         }
     }
-    // A loop (three segments at least): segment i runs from p[i] to p[i + 1],
-    // the last back to p[0]. Its ends coincide by std's rule (path-closes),
-    // which the sweeps checked here build by.
     let closed = p.len() >= 4 && norm(sub(p[0], p[p.len() - 1])) < LOOP_GAP;
     if closed {
         p.pop();
@@ -167,8 +93,6 @@ pub fn path_thickness(pts: &[V3], cap: f64) -> (Option<Thin>, Option<Thin>, usiz
             None
         }
     };
-    // The mitre between segment i and its neighbour j, as the shift along
-    // u_i per unit of the section's offset: perp(u_j) / (1 + u_i . u_j).
     let mitre = |i: usize, j: Option<usize>| -> V3 {
         let Some(j) = j else { return [0.0; 3] };
         let c = dot(u[i], u[j]);
@@ -185,10 +109,6 @@ pub fn path_thickness(pts: &[V3], cap: f64) -> (Option<Thin>, Option<Thin>, usiz
             bend = Some(Thin { radius: r, s: vec![station[i] + 0.5 * len[i]], at: vec![at(p[i], d[i], 0.5)] });
         }
     }
-    // Whether point q, at parameter s of segment i, is critical for the
-    // distance from the point o: inside the segment it is (the closest
-    // points of two segments are a minimum over both); at a joint, moving
-    // into the neighbouring segment must not bring it closer.
     let critical = |i: usize, s: f64, q: V3, o: V3| -> bool {
         let w = sub(q, o);
         let slack = -1e-9 * norm(w) - eps;
@@ -204,11 +124,9 @@ pub fn path_thickness(pts: &[V3], cap: f64) -> (Option<Thin>, Option<Thin>, usiz
     let mut close = 0;
     for i in 0..n {
         for j in i + 2..n {
-            // Neighbours across a loop's closing point are not a pair.
             if closed && i == 0 && j == n - 1 {
                 continue;
             }
-            // Boxes at least 2 cap apart hold no pair closer.
             let gap2: f64 = (0..3).map(|k| (lo[j][k] - hi[i][k]).max(lo[i][k] - hi[j][k]).max(0.0).powi(2)).sum();
             if gap2 >= 4.0 * cap * cap {
                 continue;
@@ -227,21 +145,15 @@ pub fn path_thickness(pts: &[V3], cap: f64) -> (Option<Thin>, Option<Thin>, usiz
     (bend, pair, close)
 }
 
-/// Parameters (s, t) in [0, 1] of the closest points of segments a + s da
-/// and b + t db. Parallel segments that overlap along their direction take
-/// the middle of the overlap, inside both, so a joint is not chosen where
-/// the inside of a segment is as close.
 fn closest(a: V3, da: V3, b: V3, db: V3) -> (f64, f64) {
     let r = sub(a, b);
     let (aa, ee, bb) = (dot(da, da), dot(db, db), dot(da, db));
     let (c, f) = (dot(da, r), dot(db, r));
-    // The difference of squared dot products loses the angle between
-    // nearly parallel segments. Their cross product keeps that angle.
+    // A cross product keeps the angle of near-parallel segments; a difference of squared dots loses it.
     let normal = cross(da, db);
     let den = dot(normal, normal);
     let t_of = |s: f64| ((bb * s + f) / ee).clamp(0.0, 1.0);
     if den == 0.0 {
-        // b's ends projected onto a, as parameters of a.
         let (p0, p1) = (-c / aa, (bb - c) / aa);
         let (lo, hi) = (p0.min(p1).max(0.0), p0.max(p1).min(1.0));
         let s = if lo <= hi {
@@ -266,7 +178,6 @@ fn closest(a: V3, da: V3, b: V3, db: V3) -> (f64, f64) {
 }
 
 impl Doc {
-    /// `(check TEST VALUE)` (see the module).
     pub(super) fn eval_check(&mut self, e: &Sexp, args: &[Sexp], env: &mut Env) -> R<Value> {
         let usage = "usage: (check TEST VALUE): VALUE, with a condition ink check reports when it fails; TEST is (value E CMP V), E a number \
                      of params and t, or (path-thickness PTS >= R), the thickness of the path PTS, a list of (vec x y z) or (vec x y)";
@@ -305,8 +216,6 @@ impl Doc {
         Ok(value)
     }
 
-    /// Keep a test, where it was stated. The same test stated again (a
-    /// part used twice) is one condition, reported where it was first.
     fn state(&mut self, test: Test, text: String) {
         if self.checks_seen.insert((test.kind(), test.nodes())) {
             let calls = self.calls.iter().filter(|c| c.0 != "lambda").map(|(f, file, line)| format!("{f} ({file}:{line})")).collect();
@@ -314,10 +223,6 @@ impl Doc {
         }
     }
 
-    /// `(offset F d)`: F's shape grown by d, everything within d of it
-    /// (shrunk for d < 0: what lies farther than -d inside it), as F - d
-    /// with F written to be the distance where it can be
-    /// (distance::exact); ink check warns where it is not.
     pub(super) fn eval_offset(&mut self, e: &Sexp, args: &[Sexp], env: &mut Env) -> R<Value> {
         let usage = "usage: (offset-shape F d): the shape of F grown by d, everything within d of it, or for d < 0 shrunk, what lies farther than -d inside \
                      it; d a number (constants, params, t). ink check warns where F's value is not the distance this reads";
@@ -332,20 +237,11 @@ impl Doc {
         Ok(Value::Field(out, None))
     }
 
-    /// The checks that fail at `ctx`, each as a warning saying where it was
-    /// stated, its values and, for a path, where it is thin. A path's
-    /// stretches may touch: they fail when they overlap by more than `tol`
-    /// (the model's accuracy), so the test is against R - tol / 2. A path
-    /// tested against several reaches (a hose's cover and bore) is reported
-    /// for the largest, which fails wherever a smaller one does. Checks
-    /// resting on a solve that failed at ctx (`failed`) are skipped: what
-    /// rests on it is refused already.
     pub fn check_failures(&self, ctx: &Ctx, tol: f64, failed: &[usize]) -> Vec<String> {
         let num = |n: NodeId| self.g.as_const(n).unwrap_or_else(|| self.scalar(n, ctx));
         let r3 = |v: V3| format!("({})", v.iter().map(|c| format!("{}", (c * 1e3).round() / 1e3)).collect::<Vec<_>>().join(", "));
         let r = |c: f64| (c * 1e3).round() / 1e3;
         let reported: Vec<&Check> = self.checks.iter().filter(|x| !self.solves_read(&x.test.nodes()).iter().any(|i| failed.contains(i))).collect();
-        // The largest reach each path is tested against.
         let mut largest: HashMap<&[[NodeId; 3]], f64> = HashMap::new();
         for x in &reported {
             if let Test::PathThickness { pts, v } = &x.test {
@@ -373,11 +269,7 @@ impl Doc {
                 }
                 Test::Offset { d, .. } if self.g.as_const(*d) == Some(0.0) => {}
                 Test::Offset { f, d } => {
-                    // The real amount and slope, bounded outward in the
-                    // context proofs use (ctx: its ranges and solves over
-                    // them): a float of a real expression may not be it.
-                    // Where it lacks a range the model has (no scope could
-                    // be made), what reads one has no bound.
+                    // Bounded outward in the proofs' context: a float of a real expression may not be its value.
                     let ranges = (0..self.params.len()).any(|k| self.has_range(k));
                     let unscoped = |n: NodeId| {
                         self.params_read(&[n])
@@ -437,9 +329,6 @@ impl Doc {
     }
 }
 
-/// What an offset gives, where it is not shown to be what it means:
-/// `grow`, its amount shown positive; `sampled`, the samples of a distance
-/// the field reads.
 fn offset_failure(g: ink_core::distance::Grows, grow: bool, slope: f64, sampled: &[std::sync::Arc<ink_core::grid::Source>]) -> Option<String> {
     use ink_core::distance::Grows;
     let fix = "ink shows a distance only from how it is built, of numbers written as constants: x, y and z moved by them, slabs, spheres, \
@@ -463,8 +352,6 @@ fn offset_failure(g: ink_core::distance::Grows, grow: bool, slope: f64, sampled:
     })
 }
 
-/// What an offset of samples of a distance (`sampled`) gives: the source's
-/// offset only to within their error and spacing.
 fn sampled_offset(grow: bool, sampled: &[std::sync::Arc<ink_core::grid::Source>]) -> String {
     let each: Vec<String> = sampled
         .iter()
