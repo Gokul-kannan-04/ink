@@ -242,6 +242,23 @@ fn grid(n: usize) -> (usize, usize) {
 }
 
 /// Longest caption that fits whole in a `panel` px view (glyphs 6k apart from 4k in, 2 px margin); empty if none.
+
+/// Drop rects contained in a larger one (nested projections of stacked
+/// regions, e.g. in top view) and exact duplicates, keeping the first.
+fn dedup_rects(rects: Vec<(f64, f64, f64, f64, f64)>) -> Vec<(f64, f64, f64, f64, f64)> {
+    let mut kept: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
+    for (i, r) in rects.iter().enumerate() {
+        let area = (r.2 - r.0) * (r.3 - r.1);
+        let contained = rects.iter().enumerate().any(|(j, o)| {
+            j != i && o.0 <= r.0 && o.1 <= r.1 && o.2 >= r.2 && o.3 >= r.3 && ((o.2 - o.0) * (o.3 - o.1) > area || (j < i && o.0 == r.0 && o.1 == r.1 && o.2 == r.2 && o.3 == r.3))
+        });
+        if !contained {
+            kept.push(*r);
+        }
+    }
+    kept
+}
+
 fn caption(boxed: bool, n: usize, panel: usize, k: usize) -> String {
     let fits = |s: &String| 4 * k + (s.chars().count() * 6).saturating_sub(1) * k + 2 <= panel;
     let s = if n == 1 { "" } else { "s" };
@@ -495,16 +512,27 @@ fn draw_with_ssaa(objects: &[Object], cam: &Camera, panel: usize, origin: [usize
     }
     let mut img = downsample(img_hi, panel, panel, ssaa);
     let half = panel as f64 / 2.0;
+    let mut rects: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
     for (lo, hi_box) in opts.left_out {
         let (sx0, sx1, sy0, sy1) = extent(&box_corners(*lo, *hi_box), right, upv);
         let (x0, x1, y0, y1) = (half + (sx0 - cx) * scale, half + (sx1 - cx) * scale, half - (sy1 - cy) * scale, half - (sy0 - cy) * scale);
         if !(x0.is_finite() && x1.is_finite() && y0.is_finite() && y1.is_finite()) {
             continue;
         }
+        let front = box_corners(*lo, *hi_box).iter().map(|c| dot(*c, eye)).fold(f64::NEG_INFINITY, f64::max);
+        rects.push((x0, y0, x1, y1, front));
+    }
+    for (x0, y0, x1, y1, front) in dedup_rects(rects) {
         let clampi = |v: f64| v.round().clamp(0.0, (panel - 1) as f64) as usize;
         for (d, color) in [(3.0, [40, 0, 40]), (2.0, LEFT_OUT), (1.0, LEFT_OUT)] {
             let (x0, x1, y0, y1) = (clampi(x0 - d), clampi(x1 + d), clampi(y0 - d), clampi(y1 + d));
-            let mut put = |x: usize, y: usize| img[(y * panel + x) * 3..][..3].copy_from_slice(&color);
+            let mut put = |x: usize, y: usize| {
+                let hx = (x * ssaa + ssaa / 2).min(hi - 1);
+                let hy = (y * ssaa + ssaa / 2).min(hi - 1);
+                if front >= zbuf[hy * hi + hx] - 0.01 {
+                    img[(y * panel + x) * 3..][..3].copy_from_slice(&color);
+                }
+            };
             for x in x0..=x1 {
                 put(x, y0);
                 put(x, y1);
@@ -1110,5 +1138,14 @@ mod tests {
         let cut = draw_with_ssaa(&[Object::plain(&m, &grey)], &top, 64, [0, 0], Options { section: Some((2, 0.5)), ..Options::default() }, 1).0;
         assert!(px(&cut, 24) < px(&plain, 24) && px(&cut, 25) == px(&plain, 25), "1× section face is hatched");
         assert_eq!(px(&cut, 8), px(&plain, 8), "1× floor off section plane is not hatched");
+    }
+
+    #[test]
+    fn dedup_rects_drops_contained_and_duplicate_rects() {
+        let rects = vec![(0.0, 0.0, 100.0, 100.0, 1.0), (10.0, 10.0, 50.0, 50.0, 2.0), (0.0, 0.0, 100.0, 100.0, 3.0), (200.0, 0.0, 260.0, 40.0, 4.0)];
+        let kept = dedup_rects(rects);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0], (0.0, 0.0, 100.0, 100.0, 1.0));
+        assert_eq!(kept[1], (200.0, 0.0, 260.0, 40.0, 4.0));
     }
 }
