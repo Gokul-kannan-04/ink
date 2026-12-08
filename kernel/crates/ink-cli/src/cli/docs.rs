@@ -469,7 +469,8 @@ mod tests {
             ("stiffness", Stiffness),
             ("inertia", Inertia),
         ];
-        let units = crate::SPEC.split_once("\n## Units\n").expect("a Units section").1;
+        let spec = crate::SPEC.replace("\r\n", "\n");
+        let units = spec.split_once("\n## Units\n").expect("a Units section").1;
         let block = units.split_once("\n```\n").expect("its table").1.split_once("\n```").expect("its table's end").0;
         let mut runs: Vec<(String, Vec<&str>)> = vec![];
         for line in block.lines() {
