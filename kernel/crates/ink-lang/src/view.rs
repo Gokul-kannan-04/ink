@@ -344,6 +344,10 @@ impl ModelView {
         Ok(())
     }
 
+    pub(crate) fn is_t_param(&self, k: u32) -> bool {
+        self.t_param == Some(k)
+    }
+
     pub fn t_param(&mut self) -> u32 {
         if let Some(k) = self.t_param {
             return k;
@@ -1356,8 +1360,12 @@ impl ModelView {
 
     pub fn prove_except(&mut self, f: u32, except: Option<(u32, u32)>, res: Option<f64>, tol: f64) -> (Proof, bool, Arc<Tape>) {
         let opts = self.proof_options(res, tol);
+        self.prove_except_with(f, except, &opts)
+    }
+
+    pub(crate) fn prove_except_with(&mut self, f: u32, except: Option<(u32, u32)>, opts: &ProofOptions) -> (Proof, bool, Arc<Tape>) {
         let Some(except) = except else {
-            let (p, whole) = self.prove_with(f, &opts);
+            let (p, whole) = self.prove_with(f, opts);
             return (p, whole, self.clipped(f));
         };
         let (a, b) = except;
@@ -1365,7 +1373,7 @@ impl ModelView {
         let clip = self.clip_to(f, r);
         let tape = Arc::new(Tape::new(&self.doc.g, clip));
         let e = ink_kernel::query::Except { a: self.clipped(a), b: Arc::new(Tape::new(&self.doc.g, b)) };
-        (prove_in(&tape, Some(&e), &self.ctx, r, &opts), r.whole, tape)
+        (prove_in(&tape, Some(&e), &self.ctx, r, opts), r.whole, tape)
     }
 
     pub fn prove_with(&mut self, f: u32, opts: &ProofOptions) -> (Proof, bool) {
