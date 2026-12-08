@@ -29,8 +29,35 @@ pub const MAX_TEXT: usize = 24_000;
 const VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
 const DESCRIBE: &str = "ink_describe";
+const CANVAS: &str = "ink_canvas";
+const MOTION: &str = "ink_motion";
+const REPAIR: &str = "ink_repair";
+const BUNDLE: &str = "ink_bundle";
 
-type Cache = Arc<Mutex<HashMap<String, String>>>;
+type Cache = Arc<Mutex<HashMap<String, (String, Option<J>)>>>;
+
+#[derive(Default, Clone)]
+struct SessionMem {
+    file: Option<String>,
+    source: Option<String>,
+    params: Vec<String>,
+}
+
+type Session = Arc<Mutex<SessionMem>>;
+
+fn session_record(session: &Session, args: &J, source_file: &Option<String>) {
+    let mut mem = session.lock().unwrap();
+    if let Some(params) = args["options"]["param"].as_array() {
+        mem.params = params.iter().filter_map(J::as_str).map(str::to_string).collect();
+    }
+    if source_file.is_some() {
+        mem.source = args["source"].as_str().map(str::to_string);
+        mem.file = None;
+    } else if let Some(f) = args["file"].as_str() {
+        mem.file = Some(f.to_string());
+        mem.source = None;
+    }
+}
 
 fn edit_distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
@@ -280,6 +307,7 @@ pub fn serve() -> i32 {
     }
     end_on_signal(running.clone(), dir.clone());
     let cache: Cache = Arc::new(Mutex::new(HashMap::new()));
+    let session: Session = Arc::new(Mutex::new(SessionMem::default()));
     let send = move |m: J| {
         let mut o = out.lock().unwrap();
         let _ = writeln!(o, "{m}").and_then(|_| o.flush());
@@ -312,9 +340,11 @@ pub fn serve() -> i32 {
             continue;
         };
         match method {
-            "tools/call" if p["name"] == READ || p["name"] == WRITE || p["name"] == DESCRIBE => {
+            "tools/call"
+                if p["name"] == READ || p["name"] == WRITE || p["name"] == DESCRIBE || p["name"] == CANVAS || p["name"] == MOTION || p["name"] == REPAIR || p["name"] == BUNDLE =>
+            {
                 running.lock().unwrap().insert(id.to_string(), None);
-                let (send, running, dir, cache) = (send.clone(), running.clone(), dir.clone(), cache.clone());
+                let (send, running, dir, cache, session) = (send.clone(), running.clone(), dir.clone(), cache.clone(), session.clone());
                 calls.retain(|c: &std::thread::JoinHandle<()>| !c.is_finished());
                 calls.push(std::thread::spawn(move || {
                     let token = p["_meta"]["progressToken"].clone();
@@ -326,9 +356,17 @@ pub fn serve() -> i32 {
                         }
                     };
                     let result = if p["name"] == DESCRIBE {
-                        describe(&p["arguments"], &id.to_string(), &running, &progress, &dir, &cache)
+                        describe(&p["arguments"], &id.to_string(), &running, &progress, &dir, &cache, &session)
+                    } else if p["name"] == CANVAS {
+                        canvas(&p["arguments"], &id.to_string(), &running, &progress, &dir, &cache, &session)
+                    } else if p["name"] == MOTION {
+                        motion(&p["arguments"], &id.to_string(), &running, &progress, &dir, &cache, &session)
+                    } else if p["name"] == REPAIR {
+                        repair(&p["arguments"], &id.to_string(), &running, &progress, &dir, &cache, &session)
+                    } else if p["name"] == BUNDLE {
+                        bundle(&p["arguments"], &id.to_string(), &running, &progress, &dir, &cache, &session)
                     } else {
-                        call(&p["arguments"], p["name"] == WRITE, &id.to_string(), &running, &progress, &dir, &cache)
+                        call(&p["arguments"], p["name"] == WRITE, &id.to_string(), &running, &progress, &dir, &cache, &session)
                     };
                     match result {
                         Some(Ok(r)) => send(json!({"jsonrpc": "2.0", "id": id, "result": r})),
@@ -337,7 +375,11 @@ pub fn serve() -> i32 {
                     }
                 }));
             }
-            "tools/call" => send(error(id, -32602, format!("unknown tool {}{}", p["name"], suggest(p["name"].as_str().unwrap_or(""), &[READ, WRITE, DESCRIBE])))),
+            "tools/call" => send(error(
+                id,
+                -32602,
+                format!("unknown tool {}{}", p["name"], suggest(p["name"].as_str().unwrap_or(""), &[READ, WRITE, DESCRIBE, CANVAS, MOTION, REPAIR, BUNDLE])),
+            )),
             "initialize" => {
                 let asked = p["protocolVersion"].as_str().unwrap_or("");
                 let version = VERSIONS.iter().find(|v| **v == asked).unwrap_or(&VERSIONS[0]);
@@ -349,7 +391,9 @@ pub fn serve() -> i32 {
                 }}));
             }
             "ping" => send(json!({"jsonrpc": "2.0", "id": id, "result": {}})),
-            "tools/list" => send(json!({"jsonrpc": "2.0", "id": id, "result": {"tools": [tool(false), tool(true), describe_tool()]}})),
+            "tools/list" => send(
+                json!({"jsonrpc": "2.0", "id": id, "result": {"tools": [tool(false), tool(true), describe_tool(), canvas_tool(), motion_tool(), repair_tool(), bundle_tool()]}}),
+            ),
             other => send(error(id, -32601, format!("unknown method {other}"))),
         }
     }
@@ -402,6 +446,155 @@ fn tool(write: bool) -> J {
     t
 }
 
+fn check_args(args: &J, allowed: &[&str]) -> Result<(), String> {
+    if let Some(k) = args.as_object().and_then(|a| a.keys().find(|k| !allowed.contains(&k.as_str()))) {
+        return Err(format!("unknown argument '{k}': allowed are {}", allowed.join(", ")));
+    }
+    Ok(())
+}
+
+/// Run a command through the normal call path (cache, session, timeouts)
+/// and return its parsed JSON answer, or None on error/cancel.
+#[allow(clippy::too_many_arguments)]
+fn run_sub(
+    args: &J,
+    cmd: &str,
+    extra: J,
+    options: J,
+    write: bool,
+    id: &str,
+    running: &Running,
+    progress: &dyn Fn(u64, &str),
+    dir: &Path,
+    cache: &Cache,
+    session: &Session,
+) -> Option<J> {
+    let mut sub = json!({"command": cmd});
+    if let Some(s) = args["source"].as_str() {
+        sub["source"] = json!(s);
+    } else if let Some(f) = args["file"].as_str() {
+        sub["file"] = json!(f);
+    }
+    if let Some(m) = extra.as_object() {
+        for (k, v) in m {
+            sub[k] = v.clone();
+        }
+    }
+    if !options.is_null() {
+        sub["options"] = options;
+    }
+    let sub_id = format!("{id}-{cmd}");
+    running.lock().unwrap().insert(sub_id.clone(), None);
+    let r = call(&sub, write, &sub_id, running, progress, dir, cache, session)?;
+    match r {
+        Ok(res) => {
+            let text = res["content"][0]["text"].as_str().unwrap_or("").to_string();
+            Some(serde_json::from_str(&text).unwrap_or(J::Null))
+        }
+        Err(_) => None,
+    }
+}
+
+/// Depth-shaded text grid from row-major ray depths (row 0 is the top,
+/// nearest hit is '@', deepest is '.', no hit is a space).
+fn format_canvas(depths: &[Option<f64>], w: usize, h: usize) -> String {
+    let hits: Vec<f64> = depths.iter().filter_map(|d| *d).collect();
+    if hits.is_empty() {
+        return String::new();
+    }
+    let tmin = hits.iter().copied().fold(f64::INFINITY, f64::min);
+    let tmax = hits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let span = (tmax - tmin).max(1e-9);
+    const CHARS: &[u8] = b".:-=+*#@";
+    let mut lines: Vec<String> = Vec::new();
+    for row in 0..h {
+        let mut line = String::new();
+        for col in 0..w {
+            match depths.get(row * w + col).copied().flatten() {
+                None => line.push(' '),
+                Some(t) => {
+                    let frac = 1.0 - (t - tmin) / span;
+                    let idx = (frac * 7.0).round() as usize;
+                    line.push(CHARS[idx.min(7)] as char);
+                }
+            }
+        }
+        lines.push(line.trim_end().to_string());
+    }
+    lines.join("\n")
+}
+
+fn simple_tool(name: &str, title: &str, description: &str, read_only: bool, props: J) -> J {
+    json!({
+        "name": name,
+        "title": title,
+        "description": description,
+        "annotations": {"title": title, "readOnlyHint": read_only, "destructiveHint": !read_only, "idempotentHint": true, "openWorldHint": false},
+        "inputSchema": {"type": "object", "properties": props, "required": [], "additionalProperties": false},
+    })
+}
+
+fn canvas_tool() -> J {
+    simple_tool(
+        CANVAS,
+        "See an ink model as text",
+        "Text canvas (ray grid from above, depth-shaded) plus semantic scene (describe + mass + bounds) so an agent can see the model without vision. Give file or source; grid_w/grid_h default 24x12.",
+        true,
+        json!({
+            "file": {"type": "string", "description": "The .ink file."},
+            "source": {"type": "string", "description": "Inline .ink source text instead of a file."},
+            "timeout_s": {"type": "number"},
+            "grid_w": {"type": "number", "description": "Canvas columns, 4 to 96 (default 24)."},
+            "grid_h": {"type": "number", "description": "Canvas rows, 4 to 48 (default 12)."},
+        }),
+    )
+}
+
+fn motion_tool() -> J {
+    simple_tool(
+        MOTION,
+        "Claim verdicts over motion",
+        "Sample require verdicts at moments across the file t-span (or t_span argument), compact per moment. Give file or source; moments defaults to 5.",
+        true,
+        json!({
+            "file": {"type": "string", "description": "The .ink file."},
+            "source": {"type": "string", "description": "Inline .ink source text instead of a file."},
+            "timeout_s": {"type": "number"},
+            "moments": {"type": "number", "description": "Moments to sample, 1 to 16 (default 5)."},
+            "t_span": {"type": "array", "description": "[lo, hi] seconds; defaults to the file t-span, else a single moment at 0."},
+        }),
+    )
+}
+
+fn repair_tool() -> J {
+    simple_tool(
+        REPAIR,
+        "Find param values that make failing claims pass",
+        "For each failing require claim, try nominal/endpoints/pairwise param combos (max 24 tries) for values that make it pass, and report the nearest passing set. Give file or source.",
+        true,
+        json!({
+            "file": {"type": "string", "description": "The .ink file."},
+            "source": {"type": "string", "description": "Inline .ink source text instead of a file."},
+            "timeout_s": {"type": "number"},
+        }),
+    )
+}
+
+fn bundle_tool() -> J {
+    simple_tool(
+        BUNDLE,
+        "Export a one-call bundle",
+        "Write mesh.glb, render.png, mass.json, require.json and bounds.json into out (a directory) and return a manifest with metrics. Give file or source and out.",
+        false,
+        json!({
+            "file": {"type": "string", "description": "The .ink file."},
+            "source": {"type": "string", "description": "Inline .ink source text instead of a file."},
+            "timeout_s": {"type": "number"},
+            "out": {"type": "string", "description": "Output directory (created if needed)."},
+        }),
+    )
+}
+
 fn describe_tool() -> J {
     json!({
         "name": DESCRIBE,
@@ -421,10 +614,20 @@ fn describe_tool() -> J {
     })
 }
 
-fn describe(args: &J, id: &str, running: &Running, progress: &dyn Fn(u64, &str), dir: &Path, cache: &Cache) -> Option<Result<J, String>> {
+fn describe(args: &J, id: &str, running: &Running, progress: &dyn Fn(u64, &str), dir: &Path, cache: &Cache, session: &Session) -> Option<Result<J, String>> {
     if let Some(k) = args.as_object().and_then(|a| a.keys().find(|k| !["file", "source", "timeout_s"].contains(&k.as_str()))) {
         return Some(Err(format!("unknown argument '{k}': ink_describe takes file, source and timeout_s")));
     }
+    let mut owned_args = args.clone();
+    if owned_args["file"].is_null() && owned_args["source"].is_null() {
+        let mem = session.lock().unwrap().clone();
+        if let Some(s) = &mem.source {
+            owned_args["source"] = json!(s);
+        } else if let Some(f) = &mem.file {
+            owned_args["file"] = json!(f);
+        }
+    }
+    let args = &owned_args;
     let source_file = match resolve_source(args, dir) {
         Ok(f) => f,
         Err(e) => return Some(Err(e)),
@@ -436,7 +639,7 @@ fn describe(args: &J, id: &str, running: &Running, progress: &dyn Fn(u64, &str),
     let sub_id = format!("{id}-describe");
     running.lock().unwrap().insert(sub_id.clone(), None);
     let sub_args = if args["timeout_s"].is_null() { json!({"command": "check", "file": file}) } else { json!({"command": "check", "file": file, "timeout_s": args["timeout_s"]}) };
-    let result = call(&sub_args, false, &sub_id, running, progress, dir, cache)?;
+    let result = call(&sub_args, false, &sub_id, running, progress, dir, cache, session)?;
     match result {
         Ok(r) => {
             let text = r["content"][0]["text"].as_str().unwrap_or("").to_string();
@@ -445,13 +648,210 @@ fn describe(args: &J, id: &str, running: &Running, progress: &dyn Fn(u64, &str),
                 return Some(Ok(r));
             }
             let described = describe_from_check(&check);
-            Some(Ok(json!({"content": [{"type": "text", "text": described.to_string()}], "isError": false})))
+            session_record(session, args, &args["source"].as_str().map(str::to_string));
+            let mut result = json!({"content": [{"type": "text", "text": described.to_string()}], "isError": false});
+            result["structuredContent"] = described;
+            Some(Ok(result))
         }
         Err(e) => Some(Err(e)),
     }
 }
 
-fn call(args: &J, write: bool, id: &str, running: &Running, progress: &dyn Fn(u64, &str), dir: &Path, cache: &Cache) -> Option<Result<J, String>> {
+fn canvas(args: &J, id: &str, running: &Running, progress: &dyn Fn(u64, &str), dir: &Path, cache: &Cache, session: &Session) -> Option<Result<J, String>> {
+    if let Err(e) = check_args(args, &["file", "source", "timeout_s", "grid_w", "grid_h"]) {
+        return Some(Err(e));
+    }
+    let w = args["grid_w"].as_u64().unwrap_or(24).clamp(4, 96) as usize;
+    let h = args["grid_h"].as_u64().unwrap_or(12).clamp(4, 48) as usize;
+    let bounds = run_sub(args, "bounds", J::Null, J::Null, false, id, running, progress, dir, cache, session)?;
+    let mass = run_sub(args, "mass", J::Null, J::Null, false, id, running, progress, dir, cache, session);
+    let check = run_sub(args, "check", J::Null, J::Null, false, id, running, progress, dir, cache, session)?;
+    let (mut minx, mut miny, mut maxx, mut maxy, mut maxz) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    if let Some(ts) = bounds["targets"].as_array() {
+        for t in ts {
+            if let (Some(lo), Some(hi)) = (t["min"].as_array(), t["max"].as_array()) {
+                minx = minx.min(lo[0].as_f64().unwrap_or(0.0));
+                miny = miny.min(lo[1].as_f64().unwrap_or(0.0));
+                maxx = maxx.max(hi[0].as_f64().unwrap_or(0.0));
+                maxy = maxy.max(hi[1].as_f64().unwrap_or(0.0));
+                maxz = maxz.max(hi[2].as_f64().unwrap_or(0.0));
+            }
+        }
+    }
+    if !minx.is_finite() {
+        return Some(Err("ink_canvas: bounds gave no targets".into()));
+    }
+    let origin_z = maxz + (maxz - miny).max(1.0);
+    let mut rays: Vec<J> = Vec::new();
+    for row in 0..h {
+        let y = maxy - (row as f64 + 0.5) / h as f64 * (maxy - miny);
+        for col in 0..w {
+            let x = minx + (col as f64 + 0.5) / w as f64 * (maxx - minx);
+            rays.push(json!([[x, y, origin_z], [0.0, 0.0, -1.0]]));
+        }
+    }
+    let ray_out = run_sub(args, "ray", J::Null, json!({"rays": rays, "keys": ["nearest.t"]}), false, id, running, progress, dir, cache, session)?;
+    let mut depths: Vec<Option<f64>> = Vec::new();
+    if let Some(rows) = ray_out["rays"]["rows"].as_array() {
+        for r in rows {
+            depths.push(r[0].as_f64());
+        }
+    }
+    while depths.len() < w * h {
+        depths.push(None);
+    }
+    let grid = format_canvas(&depths, w, h);
+    let mut out = json!({"scene": describe_from_check(&check), "grid": grid, "width": w, "height": h});
+    if let Some(m) = &mass {
+        out["mass"] = m["targets"].clone();
+    }
+    session_record(session, args, &args["source"].as_str().map(str::to_string));
+    let mut result = json!({"content": [{"type": "text", "text": out.to_string()}], "isError": false});
+    result["structuredContent"] = out;
+    Some(Ok(result))
+}
+
+fn motion(args: &J, id: &str, running: &Running, progress: &dyn Fn(u64, &str), dir: &Path, cache: &Cache, session: &Session) -> Option<Result<J, String>> {
+    if let Err(e) = check_args(args, &["file", "source", "timeout_s", "moments", "t_span"]) {
+        return Some(Err(e));
+    }
+    let check = run_sub(args, "check", J::Null, J::Null, false, id, running, progress, dir, cache, session)?;
+    let span: (f64, f64) = if let Some(s) = args["t_span"].as_array().filter(|s| s.len() == 2) {
+        (s[0].as_f64().unwrap_or(0.0), s[1].as_f64().unwrap_or(0.0))
+    } else if let Some(s) = check["t_span"].as_array().filter(|s| s.len() == 2) {
+        (s[0].as_f64().unwrap_or(0.0), s[1].as_f64().unwrap_or(0.0))
+    } else {
+        (0.0, 0.0)
+    };
+    let n = args["moments"].as_u64().unwrap_or(5).clamp(1, 16) as usize;
+    let mut moments: Vec<J> = Vec::new();
+    for i in 0..n {
+        let t = if n == 1 { span.0 } else { span.0 + (span.1 - span.0) * i as f64 / (n - 1) as f64 };
+        let req = run_sub(args, "require", json!({"summary": true}), json!({"t": t}), false, id, running, progress, dir, cache, session)?;
+        moments.push(json!({"t": t, "counts": req["counts"], "verdicts": req["verdicts"]}));
+    }
+    session_record(session, args, &args["source"].as_str().map(str::to_string));
+    let out = json!({"t_span": [span.0, span.1], "moments": moments});
+    let mut result = json!({"content": [{"type": "text", "text": out.to_string()}], "isError": false});
+    result["structuredContent"] = out.clone();
+    Some(Ok(result))
+}
+
+/// Candidate param overrides for repair: nominal (empty), per-param
+/// endpoints, then pairwise endpoint combos, capped at 24 candidates.
+fn repair_candidates(params: &[(String, f64, Option<(f64, f64)>)]) -> Vec<Vec<(String, f64)>> {
+    let mut out: Vec<Vec<(String, f64)>> = vec![Vec::new()];
+    let ranged: Vec<&(String, f64, Option<(f64, f64)>)> = params.iter().filter(|p| p.2.is_some()).collect();
+    for p in &ranged {
+        let (lo, hi) = p.2.unwrap();
+        out.push(vec![(p.0.clone(), lo)]);
+        out.push(vec![(p.0.clone(), hi)]);
+    }
+    for i in 0..ranged.len() {
+        for j in (i + 1)..ranged.len() {
+            for vi in [ranged[i].2.unwrap().0, ranged[i].2.unwrap().1] {
+                for vj in [ranged[j].2.unwrap().0, ranged[j].2.unwrap().1] {
+                    if out.len() >= 24 {
+                        return out;
+                    }
+                    out.push(vec![(ranged[i].0.clone(), vi), (ranged[j].0.clone(), vj)]);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn repair(args: &J, id: &str, running: &Running, progress: &dyn Fn(u64, &str), dir: &Path, cache: &Cache, session: &Session) -> Option<Result<J, String>> {
+    if let Err(e) = check_args(args, &["file", "source", "timeout_s"]) {
+        return Some(Err(e));
+    }
+    let check = run_sub(args, "check", J::Null, J::Null, false, id, running, progress, dir, cache, session)?;
+    let described = describe_from_check(&check);
+    let params: Vec<(String, f64, Option<(f64, f64)>)> = described["params"]
+        .as_array()
+        .map(|ps| {
+            ps.iter()
+                .filter_map(|p| {
+                    let name = p["name"].as_str()?.to_string();
+                    let nominal = p["value"].as_f64().unwrap_or(0.0);
+                    let ranged = p["band"].as_array().and_then(|r| Some((r[0].as_f64()?, r[1].as_f64()?))).or_else(|| p["ranged"].as_array().and_then(|r| Some((r[0].as_f64()?, r[1].as_f64()?))));
+                    Some((name, nominal, ranged))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let req = run_sub(args, "require", json!({"summary": true}), J::Null, false, id, running, progress, dir, cache, session)?;
+    let failing: Vec<String> = req["verdicts"]["no"].as_array().map(|a| a.iter().filter_map(J::as_str).map(str::to_string).collect()).unwrap_or_default();
+    let candidates = repair_candidates(&params);
+    let mut repairs: Vec<J> = Vec::new();
+    for claim in &failing {
+        let mut suggestion = J::Null;
+        let mut tried = 0usize;
+        for cand in candidates.iter().skip(1) {
+            tried += 1;
+            let param_opts: Vec<String> = cand.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            let mut opts = json!({"name": claim});
+            if !param_opts.is_empty() {
+                opts["param"] = json!(param_opts);
+            }
+            let r = run_sub(args, "require", json!({"summary": true}), opts, false, id, running, progress, dir, cache, session)?;
+            let verdict = r["requirements"].as_array().and_then(|a| a.first()).and_then(|x| x["verdict"].as_str()).unwrap_or("");
+            if verdict == "yes" {
+                let mut m = serde_json::Map::new();
+                for (k, v) in cand {
+                    m.insert(k.clone(), json!(v));
+                }
+                suggestion = json!({"params": m, "verdict": "yes"});
+                break;
+            }
+        }
+        repairs.push(json!({"claim": claim, "suggestion": suggestion, "tried": tried}));
+    }
+    session_record(session, args, &args["source"].as_str().map(str::to_string));
+    let out = json!({"repairs": repairs, "failing": failing.len()});
+    let mut result = json!({"content": [{"type": "text", "text": out.to_string()}], "isError": false});
+    result["structuredContent"] = out.clone();
+    Some(Ok(result))
+}
+
+fn bundle(args: &J, id: &str, running: &Running, progress: &dyn Fn(u64, &str), dir: &Path, cache: &Cache, session: &Session) -> Option<Result<J, String>> {
+    if let Err(e) = check_args(args, &["file", "source", "timeout_s", "out"]) {
+        return Some(Err(e));
+    }
+    let Some(out_dir) = args["out"].as_str() else {
+        return Some(Err("ink_bundle needs out (a directory path)".into()));
+    };
+    if let Err(e) = std::fs::create_dir_all(out_dir) {
+        return Some(Err(format!("ink_bundle: cannot make {out_dir}: {e}")));
+    }
+    let base = out_dir.trim_end_matches(['/', '\\']);
+    let mesh_path = format!("{base}/mesh.glb");
+    let render_path = format!("{base}/render.png");
+    run_sub(args, "mesh", J::Null, json!({"out": mesh_path}), true, id, running, progress, dir, cache, session)?;
+    run_sub(args, "render", J::Null, json!({"out": render_path}), true, id, running, progress, dir, cache, session)?;
+    let mass = run_sub(args, "mass", J::Null, J::Null, false, id, running, progress, dir, cache, session)?;
+    let req = run_sub(args, "require", json!({"summary": true}), J::Null, false, id, running, progress, dir, cache, session)?;
+    let bounds = run_sub(args, "bounds", J::Null, J::Null, false, id, running, progress, dir, cache, session)?;
+    let mut files: Vec<J> = Vec::new();
+    for (name, data) in [("mass.json", mass.to_string()), ("require.json", req.to_string()), ("bounds.json", bounds.to_string())] {
+        let p = format!("{base}/{name}");
+        if let Err(e) = std::fs::write(&p, data) {
+            return Some(Err(format!("ink_bundle: cannot write {p}: {e}")));
+        }
+        files.push(json!({"path": p, "bytes": std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0)}));
+    }
+    for p in [&mesh_path, &render_path] {
+        files.push(json!({"path": p, "bytes": std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)}));
+    }
+    session_record(session, args, &args["source"].as_str().map(str::to_string));
+    let out = json!({"out": base, "files": files, "mass": mass["targets"], "claims": req["counts"], "verdicts": req["verdicts"]});
+    let mut result = json!({"content": [{"type": "text", "text": out.to_string()}], "isError": false});
+    result["structuredContent"] = out.clone();
+    Some(Ok(result))
+}
+
+fn call(args: &J, write: bool, id: &str, running: &Running, progress: &dyn Fn(u64, &str), dir: &Path, cache: &Cache, session: &Session) -> Option<Result<J, String>> {
     let fail = |text: String| running.lock().unwrap().remove(id).map(|_| Ok(json!({"content": [{"type": "text", "text": text}], "isError": true})));
     let cmd = args["command"].as_str().unwrap_or("");
     if !commands().contains(&cmd) {
@@ -464,6 +864,16 @@ fn call(args: &J, write: bool, id: &str, running: &Running, progress: &dyn Fn(u6
     }
     let mut pos = Vec::new();
     let reads_words = crate::words(crate::registry(), cmd).is_some() || cmd == "help";
+    let mut owned_args = args.clone();
+    if owned_args["file"].is_null() && owned_args["source"].is_null() {
+        let mem = session.lock().unwrap().clone();
+        if let Some(s) = &mem.source {
+            owned_args["source"] = json!(s);
+        } else if let Some(f) = &mem.file {
+            owned_args["file"] = json!(f);
+        }
+    }
+    let args = &owned_args;
     let source_file = match resolve_source(args, dir) {
         Ok(f) => f,
         Err(e) => return fail(e),
@@ -510,6 +920,12 @@ fn call(args: &J, write: bool, id: &str, running: &Running, progress: &dyn Fn(u6
     if !NO_FILE.contains(&cmd) {
         opts.entry("compact").or_insert(json!(true));
     }
+    if !opts.contains_key("param") {
+        let mem_params = session.lock().unwrap().params.clone();
+        if !mem_params.is_empty() {
+            opts.insert("param".to_string(), json!(mem_params));
+        }
+    }
     let mut argv = vec![cmd.to_string()];
     for (k, v) in &opts {
         let repeated = v.as_array().filter(|l| l.iter().all(J::is_string));
@@ -530,9 +946,13 @@ fn call(args: &J, write: bool, id: &str, running: &Running, progress: &dyn Fn(u6
     }
     let cache_key = if write { None } else { Some(cache_key(cmd, file_text.as_deref().map(hash_file).unwrap_or(0), &opts, &pos.join(" "))) };
     if let Some(key) = &cache_key {
-        if let Some(hit) = cache.lock().unwrap().get(key).cloned() {
+        if let Some((hit, structured)) = cache.lock().unwrap().get(key).cloned() {
             running.lock().unwrap().remove(id);
-            return Some(Ok(json!({"content": [{"type": "text", "text": hit}], "isError": false})));
+            let mut result = json!({"content": [{"type": "text", "text": hit}], "isError": false});
+            if let Some(s) = structured {
+                result["structuredContent"] = s;
+            }
+            return Some(Ok(result));
         }
     }
     let temp = ((cmd, "out") == OWN_PICTURE && !a.opts.contains_key("out")).then(|| file(dir, "png"));
@@ -572,17 +992,24 @@ fn call(args: &J, write: bool, id: &str, running: &Running, progress: &dyn Fn(u6
                 let answer = serde_json::from_str(&text).unwrap_or(J::Null);
                 let (answer, compacted) = maybe_compact(cmd, args["summary"] == true, &answer);
                 let owned = answer.to_string();
+                let structured = answer.clone();
                 let shown = shorten(if compacted { &owned } else { &text }, answer, MAX_TEXT, dir);
                 if ok {
+                    session_record(session, args, &args["source"].as_str().map(str::to_string));
                     if let Some(key) = &cache_key {
                         let mut c = cache.lock().unwrap();
                         if c.len() > 64 {
                             c.clear();
                         }
-                        c.insert(key.clone(), shown.clone());
+                        let stored = if structured.is_object() { Some(structured.clone()) } else { None };
+                        c.insert(key.clone(), (shown.clone(), stored));
                     }
                 }
-                Ok(json!({"content": [{"type": "text", "text": shown}], "isError": !ok}))
+                let mut result = json!({"content": [{"type": "text", "text": shown}], "isError": !ok});
+                if structured.is_object() {
+                    result["structuredContent"] = structured;
+                }
+                Ok(result)
             }
             Err(e) => Err(format!("ink {cmd} crashed (panicked): {}", e.downcast_ref::<String>().map_or_else(|| e.downcast_ref::<&str>().copied().unwrap_or(""), String::as_str))),
         });
@@ -685,12 +1112,14 @@ fn call(args: &J, write: bool, id: &str, running: &Running, progress: &dyn Fn(u6
     let owned = answer.to_string();
     let shown = shorten(if compacted { &owned } else { &text }, answer.clone(), MAX_TEXT, dir);
     if ok {
+        session_record(session, args, &args["source"].as_str().map(str::to_string));
         if let Some(key) = &cache_key {
             let mut c = cache.lock().unwrap();
             if c.len() > 64 {
                 c.clear();
             }
-            c.insert(key.clone(), shown.clone());
+            let stored = if answer.is_object() { Some(answer.clone()) } else { None };
+            c.insert(key.clone(), (shown.clone(), stored));
         }
     }
     let mut content = vec![json!({"type": "text", "text": shown})];
@@ -702,7 +1131,11 @@ fn call(args: &J, write: bool, id: &str, running: &Running, progress: &dyn Fn(u6
         }
     }
     cleanup();
-    Some(Ok(json!({"content": content, "isError": !ok})))
+    let mut result = json!({"content": content, "isError": !ok});
+    if answer.is_object() {
+        result["structuredContent"] = answer.clone();
+    }
+    Some(Ok(result))
 }
 
 fn crash_reason(status: std::process::ExitStatus, _err: &str) -> Option<String> {
@@ -1102,5 +1535,24 @@ mod tests {
         b.insert("x".to_string(), json!(1));
         assert_eq!(cache_key("check", 7, &a, "q"), cache_key("check", 7, &b, "q"));
         assert_ne!(cache_key("check", 7, &a, "q"), cache_key("check", 8, &a, "q"));
+    }
+
+    #[test]
+    fn canvas_formats_depths_near_to_far() {
+        let depths = vec![Some(0.0), None, Some(10.0), Some(5.0)];
+        assert_eq!(format_canvas(&depths, 2, 2), "@\n.+");
+        assert_eq!(format_canvas(&[None, None], 2, 1), "");
+    }
+
+    #[test]
+    fn repair_candidates_start_nominal_then_endpoints() {
+        let params = vec![("w".to_string(), 40.0, Some((38.0, 42.0))), ("hole".to_string(), 6.6, None), ("h".to_string(), 5.0, Some((4.0, 6.0)))];
+        let c = repair_candidates(&params);
+        assert!(c[0].is_empty(), "{c:?}");
+        assert_eq!(c[1], vec![("w".to_string(), 38.0)]);
+        assert_eq!(c[2], vec![("w".to_string(), 42.0)]);
+        assert_eq!(c[3], vec![("h".to_string(), 4.0)]);
+        assert!(c.len() <= 24, "{}", c.len());
+        assert!(c.iter().any(|v| v.len() == 2), "{c:?}");
     }
 }
