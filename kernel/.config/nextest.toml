@@ -1,0 +1,6 @@
+# nextest profiles. The default profile is unchanged; CI uses the ci
+# profile, which additionally writes a JUnit report to
+# target/nextest/ci/junit.xml for the artifact upload and job summary
+# in .github/workflows/ci.yml (see scripts/test-summary.py).
+[profile.ci]
+junit.path = "junit.xml"

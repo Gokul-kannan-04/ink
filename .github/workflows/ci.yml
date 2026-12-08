@@ -27,6 +27,29 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  # Fast first signal (single Linux/1.95 leg): formatting, clippy and a
+  # compile check only, so contributors and agents learn about fmt/lint/
+  # compile errors in a couple of minutes instead of waiting for the full
+  # matrix below. Shares the rust-cache key with the 1.95 check legs.
+  gate:
+    name: gate (fmt, clippy, check)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: kernel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          rustup toolchain install 1.95 --profile minimal --component rustfmt,clippy
+          rustup override set 1.95
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kernel
+          key: "1.95"
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo check --workspace --all-targets
   check:
     name: ${{ matrix.os }}, Rust ${{ matrix.rust }}
     runs-on: ${{ matrix.os }}
@@ -54,7 +77,23 @@ jobs:
       # Warnings fail on 1.95. On stable a new lint only warns.
       - run: cargo clippy --workspace --all-targets ${{ matrix.rust == '1.95' && '-- -D warnings' || '' }}
       - run: cargo build --release
-      - run: cargo test
+      # nextest (the standard Rust test runner) runs each test in its own
+      # process, so a panic on a rayon worker still reports properly, and
+      # its ci profile (kernel/.config/nextest.toml) emits JUnit XML.
+      - uses: taiki-e/install-action@nextest
+      - run: cargo nextest run --profile ci --cargo-profile test
+      # nextest does not run doctests; keep them on cargo test.
+      - run: cargo test --doc
+      - name: Upload test results (JUnit)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-${{ matrix.os }}-${{ matrix.rust }}
+          path: kernel/target/nextest/ci/junit.xml
+          if-no-files-found: ignore
+      - name: Summarize test results
+        if: always()
+        run: python3 scripts/test-summary.py
 
   validation:
     name: validation (benchmarks/run.sh)
