@@ -24,8 +24,54 @@ pub(super) fn shallow(v: &mut ModelView, f: u32, tol: f64, res: Option<f64>) -> 
     shallow_except(v, f, None, tol, res)
 }
 
+const PROBE_BOXES: usize = 1 << 14;
+
 pub(super) fn shallow_except(v: &mut ModelView, f: u32, except: Option<(u32, u32)>, tol: f64, res: Option<f64>) -> Check {
-    let (p, whole, tape) = v.prove_except(f, except, res, tol);
+    let ranged: Vec<(u32, (f64, f64))> =
+        if v.motion.is_none() && v.ctx.t_span.is_none() { v.ranged_reads(&[f]).into_iter().filter(|&(k, (lo, hi))| lo < hi && !v.is_t_param(k)).collect() } else { Vec::new() };
+    let (p, whole, tape) = if ranged.is_empty() {
+        v.prove_except(f, except, res, tol)
+    } else {
+        let mut probe_opts = v.proof_options(res, tol);
+        probe_opts.boxes = probe_opts.boxes.min(PROBE_BOXES);
+        let remaining: Vec<(usize, (f64, f64))> = v.ctx.p_spans.iter().filter(|s| !s.derived && !ranged.iter().any(|&(k, _)| k == s.k)).map(|s| (s.k as usize, s.span)).collect();
+        let saved_params = v.ctx.params.clone();
+        let nominal_val = |k: u32, (lo, hi): (f64, f64)| {
+            let val = saved_params.get(k as usize).copied().unwrap_or(f64::NAN);
+            if (lo..=hi).contains(&val) { val } else { ink_core::eval::span_mid((lo, hi)) }
+        };
+        let found = v.at_point(v.ctx.clone(), |v| {
+            for &(k, span) in &ranged {
+                v.ctx.params[k as usize] = nominal_val(k, span);
+            }
+            if v.set_param_spans(&remaining).is_err() {
+                return None;
+            }
+            let probe = v.prove_except_with(f, except, &probe_opts);
+            if probe.0.disproven() {
+                return Some(probe);
+            }
+            for &(k, (plo, phi)) in &ranged {
+                let nom = nominal_val(k, (plo, phi));
+                for end in [plo, phi] {
+                    if end == nom {
+                        continue;
+                    }
+                    v.ctx.params[k as usize] = end;
+                    if v.set_param_spans(&remaining).is_err() {
+                        continue;
+                    }
+                    let probe = v.prove_except_with(f, except, &probe_opts);
+                    if probe.0.disproven() {
+                        return Some(probe);
+                    }
+                }
+                v.ctx.params[k as usize] = nom;
+            }
+            None
+        });
+        found.unwrap_or_else(|| v.prove_except(f, except, res, tol))
+    };
     let points = if p.exact { Vec::new() } else { Held::scoped(&p, &tape, &v.ctx) };
     let held = Some(Held::confirmed_at(p.exact, points, &tape, &v.ctx));
     Check { held, ..emptied(p, whole) }
