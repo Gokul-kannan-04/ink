@@ -129,6 +129,9 @@ pub struct Options<'a> {
     pub section: Option<(usize, f64)>,
     /// Boxes (world) where a mesh may leave material out, outlined in magenta unless `clean`.
     pub left_out: &'a [(V3, V3)],
+    /// Regions counted in the caption but not boxed: seam/undecided-only
+    /// regions (no thin material or gap found), plus all regions when `clean`.
+    pub unboxed: usize,
     /// `(cos_angle, bed_cutoff_z)`: downward faces above `bed_cutoff_z` whose
     /// outward normal satisfies `-n[2] > cos_angle` blend vivid red-orange.
     pub overhang_cos: Option<(f64, f64)>,
@@ -138,7 +141,7 @@ pub struct Options<'a> {
 
 /// Views in a row-major grid `size` px across; transmission composites in depth order (no refraction).
 pub fn render(objects: &[Object], cameras: &[Camera], size: usize, section: Option<(usize, f64)>, left_out: &[(V3, V3)]) -> (Vec<u8>, usize, usize, Vec<View>) {
-    render_with(objects, cameras, size, Options { section, left_out, overhang_cos: None, clean: false })
+    render_with(objects, cameras, size, Options { section, left_out, unboxed: 0, overhang_cos: None, clean: false })
 }
 
 pub fn render_with(objects: &[Object], cameras: &[Camera], size: usize, opts: Options) -> (Vec<u8>, usize, usize, Vec<View>) {
@@ -167,8 +170,10 @@ pub fn render_with(objects: &[Object], cameras: &[Camera], size: usize, opts: Op
         }
     }
     let k = (panel / 256).max(1);
-    if !opts.left_out.is_empty() {
-        let caption = caption(!opts.clean, opts.left_out.len(), panel, k);
+    let boxed_n = if opts.clean { 0 } else { opts.left_out.len() };
+    let caption_n = if boxed_n > 0 { boxed_n } else { opts.left_out.len() + opts.unboxed };
+    if caption_n > 0 {
+        let caption = caption(boxed_n > 0, caption_n, panel, k);
         for (_, v) in &drawn {
             text(&mut img, w, [v.origin[0] + 4 * k, v.origin[1] + panel - 12 * k], v.origin[0] + panel - 2, &caption, k, LEFT_OUT);
         }

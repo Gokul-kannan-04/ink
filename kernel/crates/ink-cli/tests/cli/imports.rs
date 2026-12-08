@@ -550,7 +550,7 @@ fn render_meshes_a_thin_long_part_finer_until_it_leaves_nothing_out() {
 fn render_meshes_a_thin_walled_tube_at_the_res_under_its_walls() {
     let s = Scratch::new("render-tube");
     let tube = s.model("tube.ink", "(import \"std\")\n(body tube (shape (subtract (box 50.8 25.4 635) (box 47.625 22.225 640))))\n");
-    let d = s.ink(["render", &tube, "--out", &s.path("tube.png")]).ok();
+    let d = s.ink(["render", &tube, "--out", &s.path("tube.png"), "--size", "1024"]).ok();
     let b = &d["legend"][0];
     let res = b["res"].as_f64().unwrap();
     assert!(b["triangles"].as_u64().unwrap() > 0 && b["unresolved"]["material"] == 0 && 0.79 < res && res < 1.59, "{}", pretty(b));
@@ -565,7 +565,7 @@ fn render_does_not_mesh_again_for_a_speck_left_out() {
         (vec -18 17.8844) (vec -18 -18) (vec -40 -18))) -17 17) (at (rot -0.57735 -0.57735 -0.57735 120)))\n\
         (extrude-z (move (circle-2d 1.143) 12.7 0 0) -31 -18))))\n",
     );
-    let d = s.ink(["render", &crest, "--out", &s.path("crest.png")]).ok();
+    let d = s.ink(["render", &crest, "--out", &s.path("crest.png"), "--size", "1024"]).ok();
     let b = &d["legend"][0];
     assert!(b["res"].as_f64().unwrap() > 0.2 && b["triangles"].as_u64().unwrap() < 500_000, "{}", pretty(b));
 }
@@ -636,7 +636,7 @@ fn render_meshes_again_for_a_foil_seen_face_on() {
 fn render_meshes_a_body_by_its_box_and_a_glb_by_its_surface() {
     let s = Scratch::new("render-plate");
     let plate = s.model("plate.ink", "(import \"std\")\n(body plate (shape (box 200 200 1)))\n");
-    let r = s.ink(["render", &plate, "--out", &s.path("plate.png")]).ok();
+    let r = s.ink(["render", &plate, "--out", &s.path("plate.png"), "--size", "1024"]).ok();
     let g = s.ink(["mesh", &plate, "--out", &s.path("plate.glb")]).ok();
     let (picture, glb) = (r["legend"][0]["res"].as_f64().unwrap(), g["objects"][0]["res"].as_f64().unwrap());
     assert!(picture >= 1.4 * glb, "render res {picture}, GLB res {glb}: {}\n{}", pretty(&r["legend"]), pretty(&g["objects"]));
@@ -822,7 +822,7 @@ fn what_a_meshs_res_cannot_tell_is_said() {
     assert!(d["left_out"][0]["target"] == "a" && d["left_out"][0]["what"].as_str().is_some_and(|w| w.contains("it may miss features there")), "{}", pretty(&d));
     let boxed = |png: &str, size: usize| -> usize { png_rows(png).2[..size - 14].iter().map(|r| r[1..].chunks(3).filter(|p| *p == [230, 0, 230]).count()).sum() };
     let magenta = boxed(&s.path("cone.png"), 256);
-    assert!(magenta > 20, "{magenta} magenta pixels");
+    assert_eq!(magenta, 0, "{magenta} magenta pixels: cone regions hold no thin material (undecided/seam only), so they are counted in the caption, not boxed");
     let n = d["left_out"][0]["regions"].as_u64().unwrap();
     let plural = if n == 1 { "" } else { "s" };
     let clean = s.path("clean.png");
@@ -838,6 +838,17 @@ fn what_a_meshs_res_cannot_tell_is_said() {
     let d = s.ink(["components", &gap]).ok();
     assert!(d["targets"][0]["solids"] == 1 && d["warnings"][0].as_str().is_some_and(|w| w.contains("hold a gap thinner than res that it closes")), "{}", pretty(&d));
     assert_eq!(s.ink(["components", &gap, "--res", "0.02"]).ok()["targets"][0]["solids"], 2);
+}
+
+#[test]
+fn thin_material_is_boxed_in_magenta() {
+    let s = Scratch::new("thin-material-boxed");
+    let plate = s.model("tube.ink", "(import \"std\")\n(body a (shape (subtract (cylinder-z 10.3 50) (cylinder-z 10 60))))\n");
+    let d = s.ink(["render", &plate, "--out", &s.path("tube.png"), "--size", "256", "--view", "top", "--res", "2"]).ok();
+    assert!(d["left_out"][0]["target"] == "a", "{}", pretty(&d));
+    let boxed = |png: &str, size: usize| -> usize { png_rows(png).2[..size - 14].iter().map(|r| r[1..].chunks(3).filter(|p| *p == [230, 0, 230]).count()).sum() };
+    let magenta = boxed(&s.path("tube.png"), 256);
+    assert!(magenta > 20, "{magenta} magenta pixels");
 }
 
 #[test]
