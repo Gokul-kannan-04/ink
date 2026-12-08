@@ -9,6 +9,10 @@ use ink::lang::look::Look;
 use rayon::prelude::*;
 use std::borrow::Cow;
 
+fn boxed_region(r: &ink::mesh::Region) -> bool {
+    r.material > 0 || r.gaps > 0 || r.thinnest > 0.0
+}
+
 pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
     let out = a.get("out").map(str::to_string).unwrap_or(format!("out/{}.png", s.stem()));
     if !out.to_ascii_lowercase().ends_with(".png") {
@@ -47,10 +51,12 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
         Some(c) => Some(cut_items(s, &mut items, c, cameras[0].eye)?),
         None => None,
     };
-    let size = (a.f64("size")?.unwrap_or(1024.0) as usize).clamp(64, 4096);
+    let default_size = if cameras.len() > 1 { 2048.0 } else { 1024.0 };
+    let size = (a.f64("size")?.unwrap_or(default_size) as usize).clamp(64, 4096);
     let all: Vec<(V3, V3, f64)> = items.iter().filter_map(|it| s.item_bounds(it)).collect();
     let finest = union_bounds(&all).map_or(0.0, |(lo, hi)| render::mm_per_px(lo, hi, &cameras, size) / 2.0);
-    let (meshed, _) = mesh_items(s, a, &items, MeshHow { finest, by_area: false, ..SEEN })?;
+    let div = SEEN.div * (size as f64 / 1024.0).max(1.0);
+    let (meshed, _) = mesh_items(s, a, &items, MeshHow { finest, by_area: false, div, ..SEEN })?;
     let worlds: Vec<Mesh> = meshed.iter().map(|m| m.world()).collect();
     let z_min = worlds.iter().flat_map(|m| m.verts.iter().map(|v| v[2])).fold(f64::INFINITY, f64::min);
     let overhang_cos = overhangs.map(|o| (o.max_angle_deg.to_radians().sin(), z_min + 0.5 * o.layer_h));
@@ -107,8 +113,11 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
             }),
         })
         .collect();
-    let marks: Vec<(V3, V3)> = meshed.iter().flat_map(|m| m.quality.unresolved.regions.iter().map(move |r| m.place.map_or((r.lo, r.hi), |p| p.aabb(r.lo, r.hi)))).collect();
-    let (img, w, hh, views) = render::render_with(&objs, &cameras, size, render::Options { section: cut.as_ref().map(|c| (c.axis, c.at)), left_out: &marks, overhang_cos, clean });
+    let marks: Vec<(V3, V3)> =
+        meshed.iter().flat_map(|m| m.quality.unresolved.regions.iter().filter(|r| boxed_region(r)).map(move |r| m.place.map_or((r.lo, r.hi), |p| p.aabb(r.lo, r.hi)))).collect();
+    let unboxed = meshed.iter().map(|m| m.quality.unresolved.regions.len()).sum::<usize>() - marks.len();
+    let (img, w, hh, views) =
+        render::render_with(&objs, &cameras, size, render::Options { section: cut.as_ref().map(|c| (c.axis, c.at)), left_out: &marks, unboxed, overhang_cos, clean });
     export::write(&out, &export::png(w, hh, &img)).map_err(|e| InkError::msg(format!("cannot write {out}: {e}")))?;
     let vj: Vec<J> = views.iter().map(|v| json!({"view": v.name, "camera_from": v3(v.eye)})).collect();
     let legend: Vec<J> = meshed
@@ -281,4 +290,27 @@ fn no_material(tape: &Tape, ctx: &ink::eval::Ctx, lo: V3, hi: V3) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::boxed_region;
+    use ink::mesh::Region;
+
+    #[test]
+    fn only_regions_with_thin_material_or_gaps_are_boxed() {
+        let mut seam_only = Region::default();
+        seam_only.undecided = 290;
+        seam_only.seams = 286;
+        assert!(!boxed_region(&seam_only));
+        let mut thin = Region::default();
+        thin.material = 3;
+        assert!(boxed_region(&thin));
+        let mut gap = Region::default();
+        gap.gaps = 1;
+        assert!(boxed_region(&gap));
+        let mut thinnest = Region::default();
+        thinnest.thinnest = 0.01;
+        assert!(boxed_region(&thinnest));
+    }
 }
