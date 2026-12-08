@@ -4077,33 +4077,51 @@ fn motion_models_hold_or_fail_as_declared() {
         Ok::<_, ink::InkError>(v)
     };
     use rayon::prelude::*;
+    // Collect failures instead of asserting inside par_iter: a panic on a rayon
+    // worker loses its message in CI (libtest capture is per test thread).
+    let failures = std::sync::Mutex::new(Vec::new());
     files.par_iter().for_each(|f| {
-        let text = std::fs::read_to_string(f).unwrap();
+        let push = |msg: String| failures.lock().unwrap().push(msg);
+        let text = match std::fs::read_to_string(f) {
+            Ok(t) => t,
+            Err(e) => return push(format!("{f:?}: {e}")),
+        };
         let mut v = match load(f) {
             Ok(v) => v,
             Err(e) if e.message.ends_with("not in this build") => return,
-            Err(e) => panic!("{f:?}: {e:?}"),
+            Err(e) => return push(format!("{f:?}: {e:?}")),
         };
-        assert!(v.motion.is_some(), "{f:?} declares its motion");
-        let r = run_asserts(&mut v, None, false, ClaimOptions::default()).unwrap();
+        if v.motion.is_none() {
+            return push(format!("{f:?} declares its motion"));
+        }
+        let r = match run_asserts(&mut v, None, false, ClaimOptions::default()) {
+            Ok(r) => r,
+            Err(e) => return push(format!("{f:?}: {e:?}")),
+        };
         for a in &r.asserts {
             let want = text.lines().find_map(|l| l.strip_prefix(&format!("; expect-status: {} ", a.name))).map(str::trim);
             let st = a.check.status;
             let estimate = st != ink::claims::Status::Unknown && a.check.accuracy.is_none();
             let got = if estimate { format!("{} estimate", st.as_str()) } else { st.as_str().to_string() };
             match want {
-                Some(w) => assert_eq!(got, w, "{f:?} {}: {:?}", a.name, a.check),
-                None => assert!(a.check.holds_guaranteed(), "{f:?} {}: {:?}", a.name, a.check),
+                Some(w) if got != w => return push(format!("{f:?} {}: {:?} (got {got}, want {w})", a.name, a.check)),
+                Some(_) => {}
+                None if !a.check.holds_guaranteed() => return push(format!("{f:?} {}: {:?}", a.name, a.check)),
+                None => {}
             }
             if matches!(a.check.evidence, ink::claims::Evidence::Outside(_)) {
                 continue;
             }
-            let m = a.check.motion.as_ref().unwrap_or_else(|| panic!("{f:?} {} was stepped", a.name));
-            if estimate {
-                assert!(!m.bound || a.check.inexact.any(), "{f:?} {}: {:?}", a.name, a.check);
+            let Some(m) = a.check.motion.as_ref() else {
+                return push(format!("{f:?} {} was stepped", a.name));
+            };
+            if estimate && m.bound && !a.check.inexact.any() {
+                return push(format!("{f:?} {}: {:?}", a.name, a.check));
             }
         }
     });
+    let failures = failures.into_inner().unwrap();
+    assert!(failures.is_empty(), "motion models failed:\n{}", failures.join("\n"));
     let mut v = load(&dir.join("spin-arm.ink")).unwrap();
     let r = run_asserts(&mut v, Some("sweeps-post"), false, ClaimOptions::default()).unwrap();
     let t = r.asserts[0].check.motion.as_ref().unwrap().motion.t.unwrap();
