@@ -87,6 +87,11 @@ pub const COMMANDS: &[(&str, &str, &[Opt])] = &[
         "FDM advice from each target's print mesh as placed, +z up: bed contact, overhangs past max-overhang, floating islands and rings. Fast, not proof.",
         &[Opt::reads("target"), Opt::reads("max-overhang"), Opt::reads("layer-height"), Opt::reads("bead-width"), Opt::reads("res")],
     ),
+    (
+        "dfm",
+        "Manufacturability from the mesh: overhang area fraction vs --angle and wall thickness sampled along inward normals.",
+        &[Opt::reads("target"), Opt::reads("axis"), Opt::reads("angle"), Opt::reads("res")],
+    ),
     ("spec", "The language reference: its headings, a section, or all of it.", &[Opt::reads("contents"), Opt::reads("section"), Opt::reads("all")]),
     ("std", "The standard library: sections and signatures, a section or named definitions, or all of it.", &[Opt::reads("contents"), Opt::reads("section"), Opt::reads("all")]),
     ("mcp", "Serve these commands over MCP (stdio): claude mcp add ink -- ink mcp", &[]),
@@ -111,6 +116,7 @@ pub const OPTION_HELP: &[(&str, &str, &str)] = &[
     ("points", "[[0, 0, 0]]", "Points [[x,y,z],...], or @file.json, or - (stdin)."),
     ("density", r#""1.24g/cm3""#, "A density (a number, g/mm3 unless it gives a unit) or the attribute naming one."),
     ("axis", r#""z""#, "The plane's normal: x, y or z."),
+    ("angle", "45", "dfm: steepest underside angle from horizontal that prints without support, degrees."),
     ("at", "5", "The plane's position along axis, mm (default the middle)."),
     (
         "accuracy",
@@ -583,6 +589,7 @@ fn run_command(s: &mut Session, a: &Args) -> Result<J, InkError> {
         "interfere" => cmd_interfere(s, a),
         "render" => cmd_render(s, a),
         "print-check" => cmd_print_check(s, a),
+        "dfm" => cmd_dfm(s, a),
         "ray" => cmd_ray(s, a),
         "mass" => cmd_mass(s, a),
         "distance" => cmd_distance(s, a),

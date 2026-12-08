@@ -852,6 +852,16 @@ fn thin_material_is_boxed_in_magenta() {
 }
 
 #[test]
+fn dfm_reports_thickness_and_overhang() {
+    let s = Scratch::new("dfm-plate");
+    let plate = s.model("plate.ink", "(import \"std\")\n(body a (shape (box 100 100 0.3)))\n");
+    let d = s.ink(["dfm", &plate]).ok();
+    let t = &d["targets"][0];
+    assert!(t["thickness"]["min_mm"].as_f64().is_some_and(|v| v < 0.6 && v > 0.1), "{}", pretty(&d));
+    assert!(t["overhang"]["area_fraction"].as_f64().is_some_and(|v| v > 0.4), "{}", pretty(&d));
+}
+
+#[test]
 fn render_a_cover_just_proud_of_a_block_shows_in_a_large_scene() {
     let s = Scratch::new("render-cover");
     let cover = s.model(
