@@ -28,10 +28,120 @@ pub const MAX_TEXT: usize = 24_000;
 /// MCP protocol versions served; the first answers a client asking for another.
 const VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
+const DESCRIBE: &str = "ink_describe";
+
+type Cache = Arc<Mutex<HashMap<String, String>>>;
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        let mut prev = row[0];
+        row[0] = i;
+        for j in 1..=b.len() {
+            let cur = row[j];
+            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            row[j] = (row[j] + 1).min(row[j - 1] + 1).min(prev + cost);
+            prev = cur;
+        }
+    }
+    row[b.len()]
+}
+
+fn suggest(name: &str, candidates: &[&str]) -> String {
+    let mut best: Option<&str> = None;
+    let mut best_d = usize::MAX;
+    for c in candidates {
+        let d = edit_distance(name, c);
+        if d < best_d {
+            best_d = d;
+            best = Some(c);
+        }
+    }
+    match best {
+        Some(c) if best_d <= 3 || c.starts_with(name) || name.starts_with(c) => format!(" (did you mean '{c}'?)"),
+        _ => String::new(),
+    }
+}
+
+fn compact_require(answer: &J) -> J {
+    let Some(reqs) = answer["requirements"].as_array() else { return answer.clone() };
+    let mut verdicts: serde_json::Map<String, J> = serde_json::Map::new();
+    let mut claims: Vec<J> = Vec::new();
+    for r in reqs {
+        let verdict = r["verdict"].as_str().unwrap_or("unknown").to_string();
+        let list = verdicts.entry(verdict).or_insert_with(|| json!([]));
+        if let Some(a) = list.as_array_mut() {
+            a.push(r["name"].clone());
+        }
+        claims.push(json!({"name": r["name"], "verdict": r["verdict"], "status": r["status"], "strength": r["strength"]}));
+    }
+    json!({"ok": answer["ok"], "all_yes": answer["all_yes"], "all_proven": answer["all_proven"], "counts": answer["counts"], "param_spans": answer["param_spans"], "verdicts": verdicts, "requirements": claims})
+}
+
+fn maybe_compact(cmd: &str, summary: bool, answer: &J) -> (J, bool) {
+    if summary && cmd == "require" && answer["requirements"].is_array() { (compact_require(answer), true) } else { (answer.clone(), false) }
+}
+
+fn describe_from_check(check: &J) -> J {
+    let claim_names: Vec<String> = check["requirements"].as_array().map(|rs| rs.iter().filter_map(|r| r["name"].as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let is_internal = |name: &str| match name.rsplit_once(' ') {
+        Some((base, suffix)) => !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) && claim_names.iter().any(|n| n == base),
+        None => false,
+    };
+    let params: Vec<J> = check["params"].as_array().map(|ps| ps.iter().filter(|p| !p["name"].as_str().map_or(false, is_internal)).cloned().collect()).unwrap_or_default();
+    let bodies: Vec<J> = check["bodies"].as_array().map(|bs| bs.iter().map(|b| json!({"name": b["name"], "material": b["attrs"]["material"]})).collect()).unwrap_or_default();
+    let assemblies: Vec<J> =
+        check["assemblies"].as_array().map(|xs| xs.iter().map(|x| if x["name"].is_null() { x.clone() } else { json!({"name": x["name"]}) }).collect()).unwrap_or_default();
+    let claims: Vec<J> = check["requirements"].as_array().map(|rs| rs.iter().map(|r| json!({"name": r["name"], "source": r["source"]})).collect()).unwrap_or_default();
+    json!({"file": check["file"], "params": params, "bodies": bodies, "assemblies": assemblies, "claims": claims, "imports": check["imports"], "t_span": check["t_span"], "default_target": check["default_target"], "warnings": check["warnings"]})
+}
+
+fn hash_file(path: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    match std::fs::read(path) {
+        Ok(bytes) => bytes.hash(&mut h),
+        Err(_) => path.hash(&mut h),
+    }
+    h.finish()
+}
+
+fn cache_key(cmd: &str, file_hash: u64, opts: &serde_json::Map<String, J>, query: &str) -> String {
+    let mut keys: Vec<&String> = opts.keys().collect();
+    keys.sort();
+    let mut key = format!("{cmd}|{file_hash}|{query}");
+    for k in keys {
+        key.push_str(&format!("|{k}={}", opts[k]));
+    }
+    key
+}
+
+fn resolve_source(args: &J, dir: &Path) -> Result<Option<String>, String> {
+    match args["source"].as_str() {
+        None => Ok(None),
+        Some(src) => {
+            if args["file"].as_str().is_some() {
+                return Err("give file or source, not both: source is inline .ink text written to a temp file".into());
+            }
+            let p = file(dir, "ink");
+            std::fs::write(&p, src).map_err(|e| format!("cannot write source temp file: {e}"))?;
+            Ok(Some(p.to_string_lossy().into_owned()))
+        }
+    }
+}
+
 fn instructions() -> String {
     const TOOL: &str = r#"The `ink` tool runs ink's commands on .ink files you write with your file tools. {"command": "require", "file": "plate.ink", "options": {"param": ["hole=6.2"]}} runs `ink require plate.ink --param hole=6.2`. Options go in options, never beside it. true sets a flag ({"options": {"imports": true}}); a list of strings repeats an option."#;
     let words = if reads_words() { r#" A command that reads words, not a file, takes {"query": "WORDS"}."# } else { "" };
-    format!("{TOOL}{words} {} Below is spec section Tour.\n\n{}", to_write(), crate::cli::tour())
+    let tour = crate::cli::tour();
+    let headings: Vec<&str> = tour.lines().filter(|l| l.starts_with("## ")).collect();
+    format!(
+        "{TOOL}{words} {} Spec sections, fetched on demand with {{\"command\": \"spec\", \"query\": \"HEADING\"}} via the `{READ}` tool (the full tour is not loaded into every session):\n{}",
+        to_write(),
+        headings.join("\n")
+    )
 }
 
 fn reads_words() -> bool {
@@ -91,7 +201,11 @@ fn description(write: bool) -> String {
     for c in crate::registry().commands().filter(|c| mine.contains(&c.name)) {
         d += &format!("\n{}: {}", c.name, c.tool);
     }
-    if write { d } else { d + "\nhelp: what each option does." }
+    if write {
+        d
+    } else {
+        d + "\nhelp: what each option does. ink_describe describes a file in one compact call; source passes inline .ink text instead of file; summary=true compacts require answers by verdict."
+    }
 }
 
 type Running = Arc<Mutex<HashMap<String, Option<Child>>>>;
@@ -165,6 +279,7 @@ pub fn serve() -> i32 {
         return 1;
     }
     end_on_signal(running.clone(), dir.clone());
+    let cache: Cache = Arc::new(Mutex::new(HashMap::new()));
     let send = move |m: J| {
         let mut o = out.lock().unwrap();
         let _ = writeln!(o, "{m}").and_then(|_| o.flush());
@@ -197,9 +312,9 @@ pub fn serve() -> i32 {
             continue;
         };
         match method {
-            "tools/call" if p["name"] == READ || p["name"] == WRITE => {
+            "tools/call" if p["name"] == READ || p["name"] == WRITE || p["name"] == DESCRIBE => {
                 running.lock().unwrap().insert(id.to_string(), None);
-                let (send, running, dir) = (send.clone(), running.clone(), dir.clone());
+                let (send, running, dir, cache) = (send.clone(), running.clone(), dir.clone(), cache.clone());
                 calls.retain(|c: &std::thread::JoinHandle<()>| !c.is_finished());
                 calls.push(std::thread::spawn(move || {
                     let token = p["_meta"]["progressToken"].clone();
@@ -210,14 +325,19 @@ pub fn serve() -> i32 {
                             }}));
                         }
                     };
-                    match call(&p["arguments"], p["name"] == WRITE, &id.to_string(), &running, &progress, &dir) {
+                    let result = if p["name"] == DESCRIBE {
+                        describe(&p["arguments"], &id.to_string(), &running, &progress, &dir, &cache)
+                    } else {
+                        call(&p["arguments"], p["name"] == WRITE, &id.to_string(), &running, &progress, &dir, &cache)
+                    };
+                    match result {
                         Some(Ok(r)) => send(json!({"jsonrpc": "2.0", "id": id, "result": r})),
                         Some(Err(e)) => send(error(id, -32603, e)),
                         None => {}
                     }
                 }));
             }
-            "tools/call" => send(error(id, -32602, format!("unknown tool {}", p["name"]))),
+            "tools/call" => send(error(id, -32602, format!("unknown tool {}{}", p["name"], suggest(p["name"].as_str().unwrap_or(""), &[READ, WRITE, DESCRIBE])))),
             "initialize" => {
                 let asked = p["protocolVersion"].as_str().unwrap_or("");
                 let version = VERSIONS.iter().find(|v| **v == asked).unwrap_or(&VERSIONS[0]);
@@ -229,7 +349,7 @@ pub fn serve() -> i32 {
                 }}));
             }
             "ping" => send(json!({"jsonrpc": "2.0", "id": id, "result": {}})),
-            "tools/list" => send(json!({"jsonrpc": "2.0", "id": id, "result": {"tools": [tool(false), tool(true)]}})),
+            "tools/list" => send(json!({"jsonrpc": "2.0", "id": id, "result": {"tools": [tool(false), tool(true), describe_tool()]}})),
             other => send(error(id, -32601, format!("unknown method {other}"))),
         }
     }
@@ -257,6 +377,8 @@ fn tool(write: bool) -> J {
                 "file": {"type": "string", "description": if reads_words() { "The .ink file (none for help, spec, std and commands that read words)." } else { "The .ink file (none for help, spec and std)." }},
                 "query": {"type": "string", "description": "The words for a command that reads words, not a file."},
                 "options": {"type": "object", "description": "The command's options, as in the examples. true sets a flag; a list of strings repeats an option."},
+                "source": {"type": "string", "description": "Inline .ink source text, written to a temp file server-side and used as the file. Give source or file, not both."},
+                "summary": {"type": "boolean", "description": "For require: group answers by verdict and keep only name/verdict/status/strength per claim."},
                 "timeout_s": {"type": "number", "description": format!("Seconds until the call stops (default {TIMEOUT_S}). It then answers with what finished.")},
             },
             "required": ["command"],
@@ -280,20 +402,74 @@ fn tool(write: bool) -> J {
     t
 }
 
-fn call(args: &J, write: bool, id: &str, running: &Running, progress: &dyn Fn(u64, &str), dir: &Path) -> Option<Result<J, String>> {
+fn describe_tool() -> J {
+    json!({
+        "name": DESCRIBE,
+        "title": "Describe an ink model",
+        "description": "One compact call describing a .ink file: its params (internal claim-search params filtered out), bodies with materials, assemblies, claims with sources, imports, t_span and warnings. Give file or inline source. Use this first on an unfamiliar file instead of separate check and require calls.",
+        "annotations": {"title": "Describe an ink model", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file": {"type": "string", "description": "The .ink file to describe."},
+                "source": {"type": "string", "description": "Inline .ink source text instead of a file."},
+                "timeout_s": {"type": "number", "description": format!("Seconds until the call stops (default {TIMEOUT_S}).")},
+            },
+            "required": [],
+            "additionalProperties": false,
+        },
+    })
+}
+
+fn describe(args: &J, id: &str, running: &Running, progress: &dyn Fn(u64, &str), dir: &Path, cache: &Cache) -> Option<Result<J, String>> {
+    if let Some(k) = args.as_object().and_then(|a| a.keys().find(|k| !["file", "source", "timeout_s"].contains(&k.as_str()))) {
+        return Some(Err(format!("unknown argument '{k}': ink_describe takes file, source and timeout_s")));
+    }
+    let source_file = match resolve_source(args, dir) {
+        Ok(f) => f,
+        Err(e) => return Some(Err(e)),
+    };
+    let file = source_file.or_else(|| args["file"].as_str().map(str::to_string));
+    let Some(file) = file else {
+        return Some(Err("ink_describe needs a file (or source)".into()));
+    };
+    let sub_id = format!("{id}-describe");
+    running.lock().unwrap().insert(sub_id.clone(), None);
+    let sub_args = if args["timeout_s"].is_null() { json!({"command": "check", "file": file}) } else { json!({"command": "check", "file": file, "timeout_s": args["timeout_s"]}) };
+    let result = call(&sub_args, false, &sub_id, running, progress, dir, cache)?;
+    match result {
+        Ok(r) => {
+            let text = r["content"][0]["text"].as_str().unwrap_or("").to_string();
+            let check: J = serde_json::from_str(&text).unwrap_or(J::Null);
+            if check["ok"] == false {
+                return Some(Ok(r));
+            }
+            let described = describe_from_check(&check);
+            Some(Ok(json!({"content": [{"type": "text", "text": described.to_string()}], "isError": false})))
+        }
+        Err(e) => Some(Err(e)),
+    }
+}
+
+fn call(args: &J, write: bool, id: &str, running: &Running, progress: &dyn Fn(u64, &str), dir: &Path, cache: &Cache) -> Option<Result<J, String>> {
     let fail = |text: String| running.lock().unwrap().remove(id).map(|_| Ok(json!({"content": [{"type": "text", "text": text}], "isError": true})));
     let cmd = args["command"].as_str().unwrap_or("");
     if !commands().contains(&cmd) {
-        return fail(format!("unknown command '{cmd}'; one of: {}", commands().join(", ")));
+        return fail(format!("unknown command '{cmd}'{}; one of: {}", suggest(cmd, &commands()), commands().join(", ")));
     }
-    const ARGS: [&str; 5] = ["command", "file", "query", "options", "timeout_s"];
+    const ARGS: [&str; 7] = ["command", "file", "query", "options", "timeout_s", "source", "summary"];
     if let Some(k) = args.as_object().and_then(|a| a.keys().find(|k| !ARGS.contains(&k.as_str()))) {
         let args: Vec<&str> = ARGS.into_iter().filter(|&a| a != "query" || reads_words()).collect();
         return fail(format!("unknown argument '{k}': the arguments are {}; a command's options go in options ({{\"options\": {{\"{k}\": ...}}}})", args.join(", ")));
     }
     let mut pos = Vec::new();
     let reads_words = crate::words(crate::registry(), cmd).is_some() || cmd == "help";
-    match args["file"].as_str() {
+    let source_file = match resolve_source(args, dir) {
+        Ok(f) => f,
+        Err(e) => return fail(e),
+    };
+    let file_text = source_file.or_else(|| args["file"].as_str().map(str::to_string));
+    match file_text.as_deref() {
         Some(f) => pos.push(f.to_string()),
         None if !crate::no_file(crate::registry(), cmd) => return fail(format!("'{cmd}' needs a file")),
         None => {}
@@ -321,6 +497,16 @@ fn call(args: &J, write: bool, id: &str, running: &Running, progress: &dyn Fn(u6
     if let Some(k) = opts.keys().find(|k| !k.starts_with(|c: char| c.is_ascii_lowercase()) || !k.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')) {
         return fail(format!("'{k}' is no option name: options are named as `ink help {cmd}` names them"));
     }
+    {
+        let mut allowed: Vec<&str> = opts_of(cmd).iter().map(|o| o.name).collect();
+        allowed.extend(crate::OPTION_HELP.iter().map(|(n, _, _)| *n));
+        if let Some(k) = opts.keys().find(|k| !allowed.contains(&k.as_str())) {
+            let mut names: Vec<&str> = allowed.clone();
+            names.sort();
+            names.dedup();
+            return fail(format!("'{k}' is not an option of '{cmd}'{}; options are named as `ink help {cmd}` names them", suggest(k, &names)));
+        }
+    }
     if !NO_FILE.contains(&cmd) {
         opts.entry("compact").or_insert(json!(true));
     }
@@ -341,6 +527,13 @@ fn call(args: &J, write: bool, id: &str, running: &Running, progress: &dyn Fn(u6
         (true, false) => return fail(format!("ink {cmd} writes a file here: call the `{WRITE}` {REFUSED}")),
         (false, true) => return fail(format!("ink {cmd} writes no file here: call the `{READ}` {REFUSED}")),
         _ => {}
+    }
+    let cache_key = if write { None } else { Some(cache_key(cmd, file_text.as_deref().map(hash_file).unwrap_or(0), &opts, &pos.join(" "))) };
+    if let Some(key) = &cache_key {
+        if let Some(hit) = cache.lock().unwrap().get(key).cloned() {
+            running.lock().unwrap().remove(id);
+            return Some(Ok(json!({"content": [{"type": "text", "text": hit}], "isError": false})));
+        }
     }
     let temp = ((cmd, "out") == OWN_PICTURE && !a.opts.contains_key("out")).then(|| file(dir, "png"));
     if let Some(p) = &temp {
@@ -377,7 +570,19 @@ fn call(args: &J, write: bool, id: &str, running: &Running, progress: &dyn Fn(u6
         return Some(match printed {
             Ok((text, ok)) => {
                 let answer = serde_json::from_str(&text).unwrap_or(J::Null);
-                Ok(json!({"content": [{"type": "text", "text": shorten(&text, answer, MAX_TEXT, dir)}], "isError": !ok}))
+                let (answer, compacted) = maybe_compact(cmd, args["summary"] == true, &answer);
+                let owned = answer.to_string();
+                let shown = shorten(if compacted { &owned } else { &text }, answer, MAX_TEXT, dir);
+                if ok {
+                    if let Some(key) = &cache_key {
+                        let mut c = cache.lock().unwrap();
+                        if c.len() > 64 {
+                            c.clear();
+                        }
+                        c.insert(key.clone(), shown.clone());
+                    }
+                }
+                Ok(json!({"content": [{"type": "text", "text": shown}], "isError": !ok}))
             }
             Err(e) => Err(format!("ink {cmd} crashed (panicked): {}", e.downcast_ref::<String>().map_or_else(|| e.downcast_ref::<&str>().copied().unwrap_or(""), String::as_str))),
         });
@@ -476,7 +681,19 @@ fn call(args: &J, write: bool, id: &str, running: &Running, progress: &dyn Fn(u6
         text = format!("ink {} failed: {err}", argv.join(" "));
     }
     let answer: J = serde_json::from_str(&text).unwrap_or(J::Null);
-    let mut content = vec![json!({"type": "text", "text": shorten(&text, answer.clone(), MAX_TEXT, dir)})];
+    let (answer, compacted) = maybe_compact(cmd, args["summary"] == true, &answer);
+    let owned = answer.to_string();
+    let shown = shorten(if compacted { &owned } else { &text }, answer.clone(), MAX_TEXT, dir);
+    if ok {
+        if let Some(key) = &cache_key {
+            let mut c = cache.lock().unwrap();
+            if c.len() > 64 {
+                c.clear();
+            }
+            c.insert(key.clone(), shown.clone());
+        }
+    }
+    let mut content = vec![json!({"type": "text", "text": shown})];
     for p in [&answer["out"], &answer["render"]["out"]].into_iter().filter_map(J::as_str) {
         if p.to_lowercase().ends_with(".png")
             && let Ok(png) = std::fs::read(p)
@@ -836,5 +1053,54 @@ mod tests {
         let f = Finished::read(&log).unwrap();
         let _ = std::fs::remove_file(&log);
         assert_eq!(f.json()["finished"]["running_when_stopped"], json!(["a", "b"]));
+    }
+
+    #[test]
+    fn suggest_finds_the_close_command_and_option() {
+        assert_eq!(edit_distance("chek", "check"), 1);
+        assert_eq!(edit_distance("require", "require"), 0);
+        assert_eq!(suggest("chek", &["check", "require"]), " (did you mean 'check'?)");
+        assert_eq!(suggest("zzzzzz", &["check", "require"]), "");
+    }
+
+    #[test]
+    fn compact_require_groups_by_verdict() {
+        let answer = json!({"ok": true, "all_yes": false, "all_proven": true, "counts": {"yes": 2, "no": 1}, "param_spans": {}, "requirements": [
+            {"name": "a", "verdict": "yes", "status": "holds", "strength": "proven", "covers": {"x": "every value"}},
+            {"name": "b", "verdict": "no", "status": "fails", "strength": "proven"},
+            {"name": "c", "verdict": "yes", "status": "holds", "strength": "proven"},
+        ]});
+        let c = compact_require(&answer);
+        assert_eq!(c["verdicts"]["yes"], json!(["a", "c"]));
+        assert_eq!(c["verdicts"]["no"], json!(["b"]));
+        assert_eq!(c["requirements"][0]["covers"], J::Null);
+        assert_eq!(c["requirements"][0]["name"], "a");
+    }
+
+    #[test]
+    fn describe_filters_internal_claim_params() {
+        let check = json!({"file": "x.ink", "params": [
+            {"name": "w", "default": 40.0, "value": 40.0},
+            {"name": "fit 0", "default": 0.0, "value": 0.0},
+            {"name": "hole", "default": 6.6, "value": 6.6, "ranged": [6.0, 7.0]},
+        ], "bodies": [{"name": "plate", "attrs": {"material": "aluminum-6061"}}], "assemblies": [], "requirements": [{"name": "fit", "source": "x.ink:9"}], "imports": [], "t_span": null, "default_target": "all bodies", "warnings": []});
+        let d = describe_from_check(&check);
+        assert_eq!(d["params"].as_array().map(Vec::len), Some(2));
+        assert_eq!(d["params"][0]["name"], "w");
+        assert_eq!(d["bodies"][0]["material"], "aluminum-6061");
+        assert_eq!(d["claims"][0]["name"], "fit");
+        assert_eq!(d["claims"][0]["source"], "x.ink:9");
+    }
+
+    #[test]
+    fn cache_key_ignores_option_order() {
+        let mut a = serde_json::Map::new();
+        a.insert("x".to_string(), json!(1));
+        a.insert("y".to_string(), json!(true));
+        let mut b = serde_json::Map::new();
+        b.insert("y".to_string(), json!(true));
+        b.insert("x".to_string(), json!(1));
+        assert_eq!(cache_key("check", 7, &a, "q"), cache_key("check", 7, &b, "q"));
+        assert_ne!(cache_key("check", 7, &a, "q"), cache_key("check", 8, &a, "q"));
     }
 }
