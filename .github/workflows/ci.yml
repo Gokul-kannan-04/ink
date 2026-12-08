@@ -10,9 +10,12 @@
 name: ci
 
 on:
-  # Branches only: a release's tag is a commit main's push already checked.
   push:
     branches: ['**']
+    # Release tags get the full check too: a tag can point at a commit that
+    # was never pushed as a branch tip (e.g. a [skip ci] commit), and the
+    # validation job must run on the exact code being released (#4).
+    tags: ['v*']
   pull_request:
 
 permissions:

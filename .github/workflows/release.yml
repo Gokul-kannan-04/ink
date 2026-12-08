@@ -1,0 +1,53 @@
+# Publishes a GitHub release for a version tag, but only after the slow
+# validation set (kernel/benchmarks/run.sh) passes on the tagged commit.
+# This closes the hole from #4: v0.2.0-v0.2.2 shipped while validation was
+# red on main, and the v0.2.0 tag pointed at a [skip ci] commit that was
+# never checked at all. Tagging vX.Y.Z now runs validation first; if it
+# fails, no release is published and the tag can be moved after a fix.
+# The ci workflow also runs on tags (see ci.yml), so a red validation is
+# visible as a failed check on the tag as well as blocking this release.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  validation:
+    name: validation (benchmarks/run.sh)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: kernel
+    steps:
+      - uses: actions/checkout@v5
+      - name: Toolchain
+        run: |
+          rustup toolchain install 1.95 --profile minimal
+          rustup override set 1.95
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kernel
+          key: validation
+      - run: benchmarks/run.sh
+
+  release:
+    name: publish GitHub release
+    needs: validation
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Create release (skip if one already exists for this tag)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
+            echo "Release ${{ github.ref_name }} already exists, skipping."
+          else
+            gh release create "${{ github.ref_name }}" --generate-notes --title "${{ github.ref_name }}"
+          fi
