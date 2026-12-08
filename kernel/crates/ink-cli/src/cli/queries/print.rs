@@ -6,7 +6,7 @@ use ink::mesh::printability::{PrintCheckOpts, check};
 pub(crate) fn cmd_print_check(s: &mut Session, a: &Args) -> Result<J, InkError> {
     let opts = print_opts(a)?;
     let items = s.items(a)?;
-    let how = MeshHow { div: 256.0, tol_per_res: EXPORT_TOL_PER_RES, measure: false, budget: 0.0, by_area: false, finest: 0.0, seen: false };
+    let how = MeshHow { div: 256.0, tol_per_res: EXPORT_TOL_PER_RES, measure: false, budget: 0.0, by_area: false, finest: 0.0, seen: false, local_refine: false };
     let (meshed, _) = mesh_items(s, a, &items, how)?;
     let targets: Vec<J> = meshed
         .iter()

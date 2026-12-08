@@ -45,6 +45,11 @@ pub struct MeshHow {
     pub by_area: bool,
     pub finest: f64,
     pub seen: bool,
+    /// Re-mesh only unresolved region boxes in the refinement loop. Render only:
+    /// patch seams would read as false crease edges in a drawing export, and
+    /// measured deviations must come from one uniform mesh. Never enable
+    /// for export/drawing paths.
+    pub local_refine: bool,
 }
 
 pub(super) fn mesh_items(s: &mut Session, a: &Args, items: &[Item], how: MeshHow) -> Result<(Vec<Meshed>, Option<Budget>), InkError> {
@@ -247,7 +252,57 @@ pub fn make_meshes(s: &mut Session, a: &Args, plan: Plan, how: &MeshHow) -> Resu
             }
             total += again.len();
             ink::claims::progress(json!({"total": total, "of": "meshes", "kept": true}));
-            let finer: Vec<_> = again.par_iter().map(|&(j, h, _, _)| (j, mesh(j, h))).collect();
+            let finer: Vec<_> = again
+                .par_iter()
+                .map(|&(j, h, _, _)| {
+                    if how.local_refine && !how.measure {
+                        let (lo, hi, _, _) = boxes[j];
+                        let (old_mesh, old_normals, old_q, old_paint) = &made[j];
+                        let expand = 2.0 * old_q.res;
+                        let subs: Vec<(V3, V3)> = old_q
+                            .unresolved
+                            .regions
+                            .iter()
+                            .map(|r| (std::array::from_fn(|a| (r.lo[a] - expand).max(lo[a])), std::array::from_fn(|a| (r.hi[a] + expand).min(hi[a]))))
+                            .filter(|(slo, shi)| slo.iter().zip(shi).all(|(l, h)| l < h))
+                            .collect();
+                        if subs.is_empty() {
+                            (j, mesh(j, h))
+                        } else {
+                            let inside = |p: V3| subs.iter().any(|(slo, shi)| (0..3).all(|a| p[a] >= slo[a] && p[a] <= shi[a]));
+                            let mut verts = old_mesh.verts.clone();
+                            let mut normals = old_normals.clone();
+                            let mut paint_at = old_paint.clone();
+                            let mut tris: Vec<[u32; 3]> = old_mesh
+                                .tris
+                                .iter()
+                                .copied()
+                                .filter(|t| {
+                                    let c = std::array::from_fn(|a| (old_mesh.verts[t[0] as usize][a] + old_mesh.verts[t[1] as usize][a] + old_mesh.verts[t[2] as usize][a]) / 3.0);
+                                    !inside(c)
+                                })
+                                .collect();
+                            let mut cost = 0.0;
+                            let mut unresolved = mesh::Unresolved::default();
+                            for (slo, shi) in &subs {
+                                let v = drawn(&tapes[j], &paints[j], ctx, *slo, *shi, seen_how(j, h), labels[j]);
+                                cost += work(&v);
+                                let (m, n, q, p) = viewed(v);
+                                unresolved = merge_unresolved(&unresolved, &q.unresolved);
+                                let off = verts.len() as u32;
+                                verts.extend(m.verts);
+                                normals.extend(n);
+                                paint_at.extend(p);
+                                tris.extend(m.tris.iter().map(|t| t.map(|i| i + off)));
+                            }
+                            let quality = Quality { res: h, tol: old_q.tol, uniform_triangles: tris.len(), moved: old_q.moved, deviation: None, unresolved };
+                            (j, ((Mesh { verts, tris }, normals, quality, paint_at), cost))
+                        }
+                    } else {
+                        (j, mesh(j, h))
+                    }
+                })
+                .collect();
             for (j, (m, c)) in finer {
                 spent += c;
                 (made[j], own[j]) = (m, c);
@@ -294,6 +349,47 @@ pub fn drawn(tape: &Arc<Tape>, paint: &[Arc<Tape>], ctx: &ink::eval::Ctx, lo: V3
     let v = ink::seen::mesh(tape, paint, ctx, lo, hi, how);
     reported(&format!("{label} at res {}", measured(how.res)), v.cached, t);
     v
+}
+
+/// Sum two unresolved reports (local-refine patches): counts add, regions
+/// concat (largest first, capped at MAX_REGIONS), thinnest is the smallest
+/// positive thickness found.
+fn merge_unresolved(a: &mesh::Unresolved, b: &mesh::Unresolved) -> mesh::Unresolved {
+    let thinnest = match (a.thinnest, b.thinnest) {
+        (0.0, y) => y,
+        (x, 0.0) => x,
+        (x, y) => x.min(y),
+    };
+    let whole_within = match (a.whole_within, b.whole_within) {
+        (0.0, y) => y,
+        (x, 0.0) => x,
+        (x, y) => x.min(y),
+    };
+    let mut regions = a.regions.clone();
+    regions.extend(b.regions.iter().cloned());
+    regions.sort_by_key(|r| std::cmp::Reverse(r.cells));
+    regions.truncate(mesh::MAX_REGIONS);
+    mesh::Unresolved {
+        cells: a.cells + b.cells,
+        material: a.material + b.material,
+        thinnest,
+        undecided: a.undecided + b.undecided,
+        beside: a.beside + b.beside,
+        away: a.away + b.away,
+        at: a.at.or(b.at),
+        searched: a.searched + b.searched,
+        cost: a.cost + b.cost,
+        refused: a.refused + b.refused,
+        read: a.read + b.read,
+        sampled: a.sampled + b.sampled,
+        regions,
+        seams: a.seams + b.seams,
+        thinner_than: a.thinner_than.min(b.thinner_than),
+        tapes: a.tapes + b.tapes,
+        untried: a.untried + b.untried,
+        whole: a.whole + b.whole,
+        whole_within,
+    }
 }
 
 fn viewed(v: ink::seen::Viewed) -> (Mesh, Vec<[f32; 3]>, Quality, Vec<V3>) {

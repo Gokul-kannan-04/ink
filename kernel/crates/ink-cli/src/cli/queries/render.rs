@@ -50,7 +50,8 @@ pub(crate) fn cmd_render(s: &mut Session, a: &Args) -> Result<J, InkError> {
     let size = (a.f64("size")?.unwrap_or(1024.0) as usize).clamp(64, 4096);
     let all: Vec<(V3, V3, f64)> = items.iter().filter_map(|it| s.item_bounds(it)).collect();
     let finest = union_bounds(&all).map_or(0.0, |(lo, hi)| render::mm_per_px(lo, hi, &cameras, size) / 2.0);
-    let (meshed, _) = mesh_items(s, a, &items, MeshHow { finest, by_area: false, ..SEEN })?;
+    let div = SEEN.div * (size as f64 / 1024.0).max(1.0);
+    let (meshed, _) = mesh_items(s, a, &items, MeshHow { finest, by_area: false, div, local_refine: true, ..SEEN })?;
     let worlds: Vec<Mesh> = meshed.iter().map(|m| m.world()).collect();
     let z_min = worlds.iter().flat_map(|m| m.verts.iter().map(|v| v[2])).fold(f64::INFINITY, f64::min);
     let overhang_cos = overhangs.map(|o| (o.max_angle_deg.to_radians().sin(), z_min + 0.5 * o.layer_h));

@@ -26,6 +26,21 @@ pub(super) fn shallow(v: &mut ModelView, f: u32, tol: f64, res: Option<f64>) -> 
 
 const PROBE_BOXES: usize = 1 << 14;
 
+const PRIMES: [usize; 16] = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53];
+
+/// Radical inverse of `index` in `base`: the Halton sequence point in (0, 1).
+fn halton(index: usize, base: usize) -> f64 {
+    let mut f = 1.0;
+    let mut r = 0.0;
+    let mut i = index;
+    while i > 0 {
+        f /= base as f64;
+        r += f * (i % base) as f64;
+        i /= base;
+    }
+    r
+}
+
 pub(super) fn shallow_except(v: &mut ModelView, f: u32, except: Option<(u32, u32)>, tol: f64, res: Option<f64>) -> Check {
     let ranged: Vec<(u32, (f64, f64))> =
         if v.motion.is_none() && v.ctx.t_span.is_none() { v.ranged_reads(&[f]).into_iter().filter(|&(k, (lo, hi))| lo < hi && !v.is_t_param(k)).collect() } else { Vec::new() };
@@ -67,6 +82,19 @@ pub(super) fn shallow_except(v: &mut ModelView, f: u32, except: Option<(u32, u32
                     }
                 }
                 v.ctx.params[k as usize] = nom;
+            }
+            for i in 1..=8usize {
+                for (d, &(k, (plo, phi))) in ranged.iter().enumerate() {
+                    let u = halton(i, PRIMES[d % PRIMES.len()]);
+                    v.ctx.params[k as usize] = plo + u * (phi - plo);
+                }
+                if v.set_param_spans(&remaining).is_err() {
+                    continue;
+                }
+                let probe = v.prove_except_with(f, except, &probe_opts);
+                if probe.0.disproven() {
+                    return Some(probe);
+                }
             }
             None
         });
@@ -308,4 +336,20 @@ pub fn distance(v: &mut ModelView, fa: u32, fb: u32, opts: ClaimOptions) -> Resu
     let stopped = found.ended == Some(query::Ended::Stopped);
     let undecided = matches!(found.ended, Some(query::Ended::Finest | query::Ended::Limit)).then(|| found.upper.map_or(far, |u| u.0) - tol);
     Ok(Distance { lower: if proven { found.lower } else { 0.0 }, upper: found.upper, undecided, boxes: found.tested, stopped })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::halton;
+
+    #[test]
+    fn halton_points_cover_the_unit_interval() {
+        assert_eq!(halton(1, 2), 0.5);
+        assert_eq!(halton(2, 2), 0.25);
+        assert_eq!(halton(3, 2), 0.75);
+        assert_eq!(halton(4, 2), 0.125);
+        assert!((halton(1, 3) - 1.0 / 3.0).abs() < 1e-12);
+        assert!((halton(2, 3) - 2.0 / 3.0).abs() < 1e-12);
+        assert!((halton(3, 3) - 1.0 / 9.0).abs() < 1e-12);
+    }
 }
