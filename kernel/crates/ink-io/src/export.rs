@@ -215,7 +215,7 @@ pub fn png(w: usize, h: usize, rgb: &[u8]) -> Vec<u8> {
         raw.push(0);
         raw.extend_from_slice(row);
     }
-    let idat = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6);
+    let idat = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 1); // fast level: previews trade file size for encode time
     let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     let mut chunk = |kind: &[u8], data: &[u8]| {
         out.extend_from_slice(&(data.len() as u32).to_be_bytes());

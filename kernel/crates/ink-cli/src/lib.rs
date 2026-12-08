@@ -417,7 +417,90 @@ fn status(a: &Args, v: &J) -> i32 {
 /// `ink require` exit code when a requirement is not yes; 1 stays an error, 0 all yes.
 pub const NOT_ALL_YES: i32 = 3;
 
+/// Disk cache for pure-JSON read-only commands: repeat calls skip re-meshing/proving.
+/// Keyed by file bytes + args + binary version; files with non-std imports are never cached
+/// (their content is not in the key). Disable with INK_NO_CACHE=1.
+const CACHEABLE: &[&str] = &["check", "require", "mass", "bounds", "dfm", "distance", "components"];
+const CACHE_DIR: &str = "ink-cache-v1";
+
+fn disk_cache_key(a: &Args) -> Option<String> {
+    if std::env::var_os("INK_NO_CACHE").is_some() || !CACHEABLE.contains(&a.cmd.as_str()) {
+        return None;
+    }
+    let file = a.file.as_deref()?;
+    let bytes = std::fs::read(file).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut rest = text.as_ref();
+    while let Some(i) = rest.find("(import") {
+        let after = &rest[i + 7..];
+        let name = after.split('"').nth(1)?;
+        if name != "std" {
+            return None;
+        }
+        rest = after;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    CACHE_DIR.hash(&mut h);
+    VERSION.hash(&mut h);
+    a.cmd.hash(&mut h);
+    bytes.hash(&mut h);
+    let mut opts: Vec<(&String, &Vec<String>)> = a.opts.iter().collect();
+    opts.sort_by(|x, y| x.0.cmp(y.0));
+    for (k, vs) in opts {
+        if k == "compact" || k == "timeout" {
+            continue;
+        }
+        k.hash(&mut h);
+        vs.hash(&mut h);
+    }
+    a.extra.hash(&mut h);
+    Some(format!("{:016x}", h.finish()))
+}
+
+fn disk_cache_get(key: &str) -> Option<J> {
+    let path = std::env::temp_dir().join(CACHE_DIR).join(format!("{key}.json"));
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn disk_cache_put(key: &str, v: &J) {
+    if v["plain"].is_string() || v["stopped"] == json!(true) {
+        return;
+    }
+    let dir = std::env::temp_dir().join(CACHE_DIR);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let tmp = dir.join(format!("{key}.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, serde_json::to_string(v).unwrap_or_default()).is_ok() {
+        let _ = std::fs::rename(&tmp, dir.join(format!("{key}.json")));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn disk_cache_key_ignores_compact_and_timeout() {
+    let dir = std::env::temp_dir().join(format!("ink-cache-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("t.ink");
+    std::fs::write(&file, "(import \"std\")\n(body a (shape (box 1 1 1)))\n").unwrap();
+    let f = file.to_string_lossy().to_string();
+    let base = disk_cache_key(&Args::parse(&["mass".into(), f.clone()]));
+    let decorated = disk_cache_key(&Args::parse(&["mass".into(), f.clone(), "--compact".into(), "--timeout".into(), "5".into()]));
+    let other = disk_cache_key(&Args::parse(&["mass".into(), f.clone(), "--param".into(), "x=2".into()]));
+    assert!(base.is_some() && base == decorated && base != other);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn answer(a: &Args, t0: Instant, stop: &(dyn Fn() -> bool + Sync)) -> (String, i32) {
+    let cache_key = disk_cache_key(a);
+    if let Some(k) = &cache_key {
+        if let Some(v) = disk_cache_get(k) {
+            let code = status(a, &v);
+            return (format!("{}\n", publish(v, a, t0.elapsed().as_secs_f64() * 1e3)), code);
+        }
+    }
     let answer = match words(registry(), &a.cmd) {
         Some(Command { run: Run::Words { run, .. }, .. }) => run(registry(), a, stop),
         _ => dispatch(registry(), a),
@@ -425,6 +508,9 @@ fn answer(a: &Args, t0: Instant, stop: &(dyn Fn() -> bool + Sync)) -> (String, i
     match answer {
         Ok(v) if v["plain"].is_string() => (v["plain"].as_str().unwrap_or_default().to_string(), status(a, &v)),
         Ok(v) => {
+            if let Some(k) = &cache_key {
+                disk_cache_put(k, &v);
+            }
             let code = status(a, &v);
             (format!("{}\n", publish(v, a, t0.elapsed().as_secs_f64() * 1e3)), code)
         }
