@@ -191,14 +191,14 @@ pub fn make_meshes(s: &mut Session, a: &Args, plan: Plan, how: &MeshHow) -> Resu
     let ctx = &s.ctx;
     let labels: Vec<&str> = jobs.iter().map(|(it, _)| it.label.as_str()).collect();
     let free = |j: usize| sized && tol.is_none() && boxes[j].2 < coarsest;
-    let limit = |j: usize| {
-        let planned = at_1[j] / (boxes[j].2 * boxes[j].2);
+    let limit = |j: usize, h: f64| {
+        let planned = at_1[j] / (h * h);
         match how.seen {
             true => mesh::Limit { bricks: mesh::Limit::bricks_for(how.budget), search: mesh::Limit::samples_for(planned.min(how.budget)) },
             false => mesh::Limit { bricks: usize::MAX, search: mesh::Limit::samples_for(planned) },
         }
     };
-    let seen_how = |j: usize, h: f64| ink::seen::How { res: h, limit: limit(j), tol, tol_per_res: how.tol_per_res, bend: boxes[j].3, export: !how.seen };
+    let seen_how = |j: usize, h: f64| ink::seen::How { res: h, limit: limit(j, h), tol, tol_per_res: how.tol_per_res, bend: boxes[j].3, export: !how.seen };
     let mesh = |j: usize, h: f64| {
         let (lo, hi, _, _) = boxes[j];
         let v = drawn(&tapes[j], &paints[j], ctx, lo, hi, seen_how(j, h), labels[j]);
@@ -230,9 +230,11 @@ pub fn make_meshes(s: &mut Session, a: &Args, plan: Plan, how: &MeshHow) -> Resu
                 .filter_map(|j| {
                     let q = &made[j].2;
                     let u = &q.unresolved;
-                    let h = ladder(u.thinnest.min(q.res) / 2f64.powf(0.25)).max(how.finest).max(ladder(max_extent(boxes[j].0, boxes[j].1) / 20000.0));
-                    let drawn = 2.0 * u.material as f64 * q.res * q.res;
-                    (free(j) && u.thinnest > 0.0 && u.refused == 0.0 && h < q.res).then(|| (j, h, (times[j] * own[j] * (q.res / h).powi(2)).max(at_1[j] / (h * h)), drawn))
+                    let target = ladder(u.thinnest.min(q.res) / 2f64.powf(0.25)).max(how.finest).max(ladder(max_extent(boxes[j].0, boxes[j].1) / 20000.0));
+                    let h = ladder(q.res / 2f64.powf(0.25)).max(target);
+                    let drawn = 2.0 * (2.0 * u.material as f64 + u.undecided as f64 + u.seams as f64) * q.res * q.res;
+                    let wanted = u.thinnest > 0.0;
+                    (free(j) && wanted && u.refused == 0.0 && h < q.res).then(|| (j, h, (times[j] * own[j] * (q.res / h).powi(2)).max(at_1[j] / (h * h)), drawn))
                 })
                 .collect();
             again.sort_by(|a, b| (a.2 / a.3).total_cmp(&(b.2 / b.3)));
