@@ -142,7 +142,8 @@ pub(crate) fn cmd_mesh(s: &mut Session, a: &Args) -> Result<J, InkError> {
     let t0 = Instant::now();
     let out = a.get("out").map(str::to_string).unwrap_or(format!("out/{}.3mf", s.stem()));
     let glb = out.ends_with(".glb");
-    let how = if glb { SEEN } else { MeshHow { div: 256.0, tol_per_res: EXPORT_TOL_PER_RES, measure: true, budget: 0.0, by_area: false, finest: 0.0, seen: false } };
+    let how =
+        if glb { SEEN } else { MeshHow { div: 256.0, tol_per_res: EXPORT_TOL_PER_RES, measure: true, budget: 0.0, by_area: false, finest: 0.0, seen: false, local_refine: false } };
     let items = s.items(a)?;
     let (meshed, budget) = mesh_items(s, a, &items, how)?;
     let mesh_ms = t0.elapsed().as_secs_f64() * 1e3;
