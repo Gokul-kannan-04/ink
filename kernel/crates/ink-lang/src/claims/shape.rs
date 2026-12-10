@@ -62,9 +62,21 @@ pub(super) fn shallow_except(v: &mut ModelView, f: u32, except: Option<(u32, u32
             if v.set_param_spans(&remaining).is_err() {
                 return None;
             }
-            let probe = v.prove_except_with(f, except, &probe_opts);
-            if probe.0.disproven() {
-                return Some(probe);
+            let mut probe = v.prove_except_with(f, except, &probe_opts);
+            {
+                let accepted = match &mut probe.0.verdict {
+                    ink_kernel::query::Verdict::Disproven { value, params, .. } if *value < -tol => {
+                        params.retain(|(k, _)| !ranged.iter().any(|&(rk, _)| rk == *k));
+                        for &(rk, _) in &ranged {
+                            params.push((rk, v.ctx.params[rk as usize]));
+                        }
+                        true
+                    }
+                    _ => false,
+                };
+                if accepted {
+                    return Some(probe);
+                }
             }
             for &(k, (plo, phi)) in &ranged {
                 let nom = nominal_val(k, (plo, phi));
@@ -76,9 +88,21 @@ pub(super) fn shallow_except(v: &mut ModelView, f: u32, except: Option<(u32, u32
                     if v.set_param_spans(&remaining).is_err() {
                         continue;
                     }
-                    let probe = v.prove_except_with(f, except, &probe_opts);
-                    if probe.0.disproven() {
-                        return Some(probe);
+                    let mut probe = v.prove_except_with(f, except, &probe_opts);
+                    {
+                        let accepted = match &mut probe.0.verdict {
+                            ink_kernel::query::Verdict::Disproven { value, params, .. } if *value < -tol => {
+                                params.retain(|(k, _)| !ranged.iter().any(|&(rk, _)| rk == *k));
+                                for &(rk, _) in &ranged {
+                                    params.push((rk, v.ctx.params[rk as usize]));
+                                }
+                                true
+                            }
+                            _ => false,
+                        };
+                        if accepted {
+                            return Some(probe);
+                        }
                     }
                 }
                 v.ctx.params[k as usize] = nom;
@@ -91,9 +115,21 @@ pub(super) fn shallow_except(v: &mut ModelView, f: u32, except: Option<(u32, u32
                 if v.set_param_spans(&remaining).is_err() {
                     continue;
                 }
-                let probe = v.prove_except_with(f, except, &probe_opts);
-                if probe.0.disproven() {
-                    return Some(probe);
+                let mut probe = v.prove_except_with(f, except, &probe_opts);
+                {
+                    let accepted = match &mut probe.0.verdict {
+                        ink_kernel::query::Verdict::Disproven { value, params, .. } if *value < -tol => {
+                            params.retain(|(k, _)| !ranged.iter().any(|&(rk, _)| rk == *k));
+                            for &(rk, _) in &ranged {
+                                params.push((rk, v.ctx.params[rk as usize]));
+                            }
+                            true
+                        }
+                        _ => false,
+                    };
+                    if accepted {
+                        return Some(probe);
+                    }
                 }
             }
             None
