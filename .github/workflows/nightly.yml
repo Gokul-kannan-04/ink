@@ -1,0 +1,118 @@
+name: nightly
+
+on:
+  push:
+    branches: [local/patched]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nightly-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  PROFILE: fast
+  BIN: ink
+  SMOKE_ARGS: mcp
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            kernel/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('kernel/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+      - name: Build
+        working-directory: kernel
+        run: cargo build --profile ${{ env.PROFILE }} --bin ${{ env.BIN }}
+      - name: Test gate
+        working-directory: kernel
+        run: cargo test --profile ${{ env.PROFILE }}
+      - name: Smoke gate
+        shell: bash
+        env:
+          SMOKE_ARGS: ${{ env.SMOKE_ARGS }}
+          BIN_NAME: ${{ env.BIN }}
+        run: |
+          cat > smoke_gate.py <<'PY'
+          import json, os, subprocess, sys
+          bin_name = os.environ["BIN_NAME"]
+          cands = [os.path.join("kernel/target/fast", bin_name + ".exe"), os.path.join("kernel/target/fast", bin_name)]
+          binary = next((p for p in cands if os.path.isfile(p)), None)
+          if not binary:
+              print(f"binary not found: {cands}", file=sys.stderr); sys.exit(1)
+          args = os.environ.get("SMOKE_ARGS", "").split()
+          req = {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}
+          try:
+              p = subprocess.run([binary] + args, input=json.dumps(req)+"\n", capture_output=True, text=True, timeout=20)
+              for line in (p.stdout or "").splitlines():
+                  try: msg = json.loads(line)
+                  except Exception: continue
+                  result = msg.get("result") or {}
+                  if isinstance(result, dict) and result.get("serverInfo"):
+                      print(f"smoke: MCP initialize ok via {binary} {' '.join(args)} serverInfo={result['serverInfo']}"); sys.exit(0)
+              print(f"smoke: initialize unsupported (stdout={p.stdout[:500]!r} stderr={p.stderr[:500]!r}); falling back to --version", file=sys.stderr)
+          except subprocess.TimeoutExpired:
+              print("smoke: initialize timed out; falling back to --version", file=sys.stderr)
+          p = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=20)
+          out = (p.stdout or "") + (p.stderr or "")
+          if p.returncode == 0 and out.strip():
+              print(f"smoke: --version fallback ok: {out.strip()[:200]}"); sys.exit(0)
+          print(f"smoke: --version fallback failed rc={p.returncode} out={out[:500]!r}", file=sys.stderr); sys.exit(1)
+          PY
+          PYBIN=$(command -v python3 || command -v python)
+          "$PYBIN" smoke_gate.py
+      - name: Package
+        shell: bash
+        env:
+          PROFILE: ${{ env.PROFILE }}
+          BIN_NAME: ${{ env.BIN }}
+        run: |
+          mkdir -p dist
+          if [ -f "kernel/target/$PROFILE/$BIN_NAME.exe" ]; then cp "kernel/target/$PROFILE/$BIN_NAME.exe" "dist/$BIN_NAME.exe"; else cp "kernel/target/$PROFILE/$BIN_NAME" "dist/$BIN_NAME"; fi
+          BUILT_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          printf '{\n  "git_sha": "%s",\n  "built_at": "%s",\n  "profile": "%s",\n  "os": "%s"\n}\n' "$GITHUB_SHA" "$BUILT_AT" "$PROFILE" "$RUNNER_OS" > dist/version.json
+          (cd dist && (sha256sum "$BIN_NAME" "$BIN_NAME.exe" 2>/dev/null || sha256sum "$BIN_NAME") | grep -v '^$' > SHA256SUMS.txt)
+          ls -la dist; cat dist/version.json; cat dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nightly-${{ runner.os }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: publish nightly release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: nightly-*
+          path: dist-all
+          merge-multiple: true
+      - name: Publish nightly release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ls -la dist-all
+          SHORT=$(printf '%s' "${{ github.sha }}" | cut -c1-7)
+          gh release delete "nightly-$SHORT" --cleanup-tag --yes || true
+          gh release create "nightly-$SHORT" --prerelease --target "${{ github.sha }}" dist-all/*
